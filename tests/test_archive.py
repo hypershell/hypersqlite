@@ -249,3 +249,29 @@ def test_stale_plan_never_recreates_a_collected_chunk(site: Site, two_chunks, cl
     with pytest.raises(HyperError, match='plan again'):
         stale.read()
     assert not chunk_path(site.path, 'events', chunk_id).exists()
+
+
+def test_second_archiver_never_removes_the_first_ones_file(
+    site: Site, two_chunks, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two archivers race on one chunk: the loser raises, and the winner's file survives."""
+    chunk_id, keys = two_chunks
+    other = Site.open(site.path, clock=clock)
+    try:
+        real = other._chunk_row
+        calls = iter([('sealed', 'sqlite', 0)])  # the loser's check before the lock is stale
+
+        def stale_then_real(table: str, chunk: uuid.UUID) -> tuple[str, str, int]:
+            return next(calls, None) or real(table, chunk)
+
+        monkeypatch.setattr(other, '_chunk_row', stale_then_real)
+        target = site.archive('events', chunk_id)  # the winner flips first
+        with pytest.raises(HyperError, match='changed before archive'):
+            other.archive('events', chunk_id)
+        assert target.exists()
+        with closing(ref_of(site, chunk_id).read()) as conn:
+            ids = sorted(r[0] for r in conn.execute('SELECT id FROM events').fetchall())
+        assert ids == sorted(keys)
+        assert not [p for p in (site.path / 'events').iterdir() if p.suffix == '.tmp']
+    finally:
+        other.close()

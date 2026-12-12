@@ -406,6 +406,9 @@ class Site:
         self._chunks = ChunkCache(cache_size, busy_timeout=busy_timeout)
         self._duck: duckdb.DuckDBPyConnection | None = None
         self._duck_lock = threading.Lock()
+        # Guards the shared index connection on the read path, so threads reading chunks at
+        # once (a parallel map over a plan) don't interleave statements on it.
+        self._index_lock = threading.RLock()
         self._duck_temp = path / f'.duckdb-{os.getpid()}-{uuid.uuid4().hex[:8]}'
 
     @classmethod
@@ -466,7 +469,8 @@ class Site:
 
     def info(self, table: str) -> HyperInfo:
         """A hyper table's registration."""
-        return load_hyper(self.index, table)
+        with self._index_lock:
+            return load_hyper(self.index, table)
 
     def _duckdb(self) -> duckdb.DuckDBPyConnection:
         """A DuckDB cursor: the one way this library reaches DuckDB.
@@ -497,15 +501,17 @@ class Site:
     def _ensure_file(self, table: str, chunk_id: uuid.UUID) -> None:
         """Create an empty chunk's file (a catalog row with no file yet is an empty chunk)."""
         if not chunk_path(self.path, table, chunk_id).exists():
-            _state, fmt, _dirty = self._chunk_row(table, chunk_id)
-            if fmt != 'sqlite':  # archived, and the old file collected: plan again
-                raise HyperError(f'chunk {chunk_id} has been archived; plan again')
-            self._open_chunk(self.info(table), chunk_id).close()
+            with self._index_lock:
+                _state, fmt, _dirty = self._chunk_row(table, chunk_id)
+                if fmt != 'sqlite':  # archived, and the old file collected: plan again
+                    raise HyperError(f'chunk {chunk_id} has been archived; plan again')
+                self._open_chunk(self.info(table), chunk_id).close()
 
     def _chunk_row(self, table: str, chunk_id: uuid.UUID) -> tuple[str, str, int]:
-        row = self.index.execute(
-            f'SELECT state, format, dirty FROM {quote(table)} WHERE id = ?', (chunk_id.bytes,)
-        ).fetchone()
+        with self._index_lock:
+            row = self.index.execute(
+                f'SELECT state, format, dirty FROM {quote(table)} WHERE id = ?', (chunk_id.bytes,)
+            ).fetchone()
         if row is None:
             raise KeyError(f'no chunk {chunk_id} in {table!r}')
         return row
@@ -838,11 +844,18 @@ class Site:
             )
         source = chunk_path(self.path, table, chunk_id)
         target = chunk_path(self.path, table, chunk_id, 'parquet')
-        staged = target.with_name(target.name + '.tmp')
+        staged = target.with_name(f'{target.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp')
         name = quote(table)
         with self._chunk(info, chunk_id) as conn:
             conn.execute('BEGIN IMMEDIATE')  # writers wait until the flip is committed
             try:
+                # Check again under the chunk's lock: another archiver may have flipped it while
+                # we waited, and its registered file must never be replaced or unlinked here.
+                # Only a holder of this lock can flip the row, so past this check the target
+                # file is ours until the flip commits.
+                state, fmt, dirty = self._chunk_row(table, chunk_id)
+                if fmt != 'sqlite' or state != 'sealed' or dirty:
+                    raise HyperError(f'chunk {chunk_id} changed before archive (now {state})')
                 with closing(self._duckdb()) as duck:
                     write_parquet(duck, conn, info, chunk_id, staged)
                 os.replace(staged, target)

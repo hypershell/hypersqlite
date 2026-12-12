@@ -196,4 +196,6 @@ def test_duckdb_never_opens_a_sqlite_file(
     assert '.db' not in text
     assert 'sqlite' not in text.lower() and 'attach' not in text.lower()
     paths = [part for part in text.replace("'", ' ').split() if str(site.path) in part]
-    assert paths and all(path.endswith(('.pq', '.pq.tmp')) for path in paths)
+    assert paths and all(
+        path.endswith('.pq') or (path.endswith('.tmp') and '.pq.' in path) for path in paths
+    )

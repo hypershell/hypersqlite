@@ -58,7 +58,9 @@ def build(path: Path) -> None:
         for hour in range(CHUNKS):
             clock.now = START + timedelta(hours=hour, minutes=1)
             with writer.insert() as conn:
-                conn.executemany(INSERT, (row[1:] for _, row in zip(range(CHUNK_ROWS), rows)))
+                conn.executemany(
+                    INSERT, (row[1:] for _, row in zip(range(CHUNK_ROWS), rows, strict=False))
+                )
         clock.now = NOW
         with writer.insert() as conn:
             conn.executemany(INSERT, [row[1:] for row in task_rows(10, seed=7)])

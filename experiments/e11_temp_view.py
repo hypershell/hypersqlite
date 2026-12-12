@@ -266,7 +266,9 @@ def part_b(path: Path) -> tuple[str, str]:
                 scope.install(conn, form)
             plans_rows.append((label, form, query_plan(conn, form, scope, app, args, tail)))
             results[form] = run(conn, form, scope, app, args, tail)
-            timings[form] = median_time(lambda: run(conn, form, scope, app, args, tail))
+            timings[form] = median_time(
+                lambda c=conn, f=form, s=scope, a=app, g=args, t=tail: run(c, f, s, a, g, t)
+            )
         same = all(results[f] == results['template'] for f in FORMS)
         time_rows.append(
             (

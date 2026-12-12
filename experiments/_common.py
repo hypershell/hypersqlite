@@ -3,7 +3,7 @@
 
 """Shared helpers for the experiments: scratch, connections, the task fixture, timing, results.
 
-The experiments use stdlib `sqlite3`, `duckdb` and `hypothesis` directly and never import
+Most experiments use stdlib `sqlite3`, `duckdb` and `hypothesis` directly; E4 and E6 import
 `hypersqlite`. Environment variables:
 
 - `HYPERSQLITE_SCRATCH`: directory for data (a fresh temporary directory when unset).

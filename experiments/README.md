@@ -13,7 +13,7 @@ Data goes under a scratch directory on local disk: `$HYPERSQLITE_SCRATCH`, or a 
 directory when that is unset. DuckDB loads its `sqlite` extension from
 `$HYPERSQLITE_DUCKDB_EXTENSIONS` when set, and never installs anything on its own.
 
-E1–E3, E5 and E7–E9 use stdlib `sqlite3`, `duckdb` and `hypothesis` directly; E4 and E6 measure
+E1–E3, E5 and E7–E10 use stdlib `sqlite3`, `duckdb` and `hypothesis` directly; E4 and E6 measure
 the library itself and import `hypersqlite`. Shared helpers (scratch space, DuckDB connections that never install or autoload,
 the task-chunk fixture, timing, result writing) live in `_common.py`. Large fixtures are built
 once under `$HYPERSQLITE_SCRATCH/fixtures/` and reused; delete that directory to rebuild them.
@@ -31,5 +31,6 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e7_bounds.py` | Cost of per-column min, max and NULL count at seal | `E7_ROWS` |
 | `e8_conversion.py` | SQLite to Parquet and back; type inference; one view over both | `E8_ROWS` |
 | `e9_offline.py` | Loading the sqlite extension with no network | |
+| `e10_replicas.py` | Parquet replicas: refreshing a live chunk by each route, many chunks in parallel, one view over 50 | `E10_LIVE_ROWS`, `E10_REPEATS`, `E10_CHUNKS`, `E10_CHUNK_ROWS`, `E10_PROCS`, `E10_FILES`, `E10_VIEW_ROWS` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

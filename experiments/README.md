@@ -13,8 +13,8 @@ Data goes under a scratch directory on local disk: `$HYPERSQLITE_SCRATCH`, or a 
 directory when that is unset. DuckDB loads its `sqlite` extension from
 `$HYPERSQLITE_DUCKDB_EXTENSIONS` when set, and never installs anything on its own.
 
-E1–E3, E5 and E7–E10 use stdlib `sqlite3`, `duckdb` and `hypothesis` directly; E4 and E6 measure
-the library itself and import `hypersqlite`. Shared helpers (scratch space, DuckDB connections that never install or autoload,
+E1–E3, E5, E7–E10 and E11 use stdlib `sqlite3`, `duckdb` and `hypothesis` directly (E11 borrows
+the library's chunk URI and SQL functions); E4, E6 and E12 measure the library itself. Shared helpers (scratch space, DuckDB connections that never install or autoload,
 the task-chunk fixture, timing, result writing) live in `_common.py`. Large fixtures are built
 once under `$HYPERSQLITE_SCRATCH/fixtures/` and reused; delete that directory to rebuild them.
 `HYPERSQLITE_STORAGE` sets the disk description printed in each result's environment table.
@@ -32,5 +32,7 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e8_conversion.py` | SQLite to Parquet and back; type inference; one view over both | `E8_ROWS` |
 | `e9_offline.py` | Loading the sqlite extension with no network | |
 | `e10_replicas.py` | Parquet replicas: refreshing a live chunk by each route, many chunks in parallel, one view over 50 | `E10_LIVE_ROWS`, `E10_REPEATS`, `E10_CHUNKS`, `E10_CHUNK_ROWS`, `E10_PROCS`, `E10_FILES`, `E10_VIEW_ROWS` |
+| `e11_temp_view.py` | Can a TEMP view per chunk connection hide the table and carry the plan's predicate? Index use, cost, literal rendering | `E11_ROWS`, `E11_CHECK_ROWS`, `E11_PAIRS`, `E11_OPENS`, `E11_VALUES` |
+| `e12_maintenance_thread.py` | Does refreshing replicas in a thread of the writing process stall its inserts? | `E12_CHUNKS`, `E12_CHUNK_ROWS`, `E12_SECONDS`, `E12_BATCH` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

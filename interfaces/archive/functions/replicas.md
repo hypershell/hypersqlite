@@ -2,7 +2,7 @@
 
 Every chunk keeps its `.db`, and Parquet is a replica behind `duckdb()`. The mechanics, the
 refresh route and the measurements are common to the three proposals:
-[../replicas.md](../replicas.md). This page covers what changes in functions' shape. Where it
+[../../replicas.md](../../replicas.md). This page covers what changes in functions' shape. Where it
 and the pages before it disagree, this page wins.
 
 ## What changes in this proposal

@@ -3,8 +3,8 @@
 Added after the gate, with the design's replica ruling. Every chunk keeps its `.db` for life:
 it is the copy of record. Parquet is a replica that the library builds beside it, an
 optimization for large analytical queries. Each proposal's own `replicas.md` puts this into
-its shape: [store](store/replicas.md), [tables](tables/replicas.md),
-[functions](functions/replicas.md). Where the addendum and the earlier pages disagree, the
+its shape: [store](archive/store/replicas.md), [tables](tables/replicas.md),
+[functions](archive/functions/replicas.md). Where the addendum and the earlier pages disagree, the
 addendum wins.
 
 ## What the ruling removes

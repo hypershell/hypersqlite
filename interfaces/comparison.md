@@ -1,7 +1,7 @@
 # Comparing the three proposals
 
 Three proposals, all running the same three worked examples against prototypes over the same
-engine: [store](store/README.md), [tables](tables/README.md) and [functions](functions/README.md).
+engine: [store](archive/store/README.md), [tables](tables/README.md) and [functions](archive/functions/README.md).
 Each answers the open questions in its own `questions.md`. This page sets them side by side and
 recommends one. The proposals' *shape* (how code looks) and their *answers* to the open questions
 are separate choices: any answer below can go with any shape.

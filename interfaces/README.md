@@ -4,6 +4,11 @@ HyperSQLite's engine works (see `src/hypersqlite/` and `experiments/`), but its 
 is not chosen yet. This folder holds the candidates, each written as the documentation a user would
 read, so they can be compared line for line before any of them becomes final code.
 
+> **Chosen: [tables](tables/README.md)**, at the interface gate (2026-12-12), with the
+> recommendations in [comparison.md](comparison.md) on every open question. The library is being
+> built on it. The store and functions proposals are kept for the record in
+> [archive/](archive/README.md) and are no longer maintained.
+
 Every proposal sits on the same engine and keeps the same principles:
 
 - A library, not a server. The application plans its reads against files other programs can open.

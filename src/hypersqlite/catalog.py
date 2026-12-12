@@ -1,0 +1,197 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The index database: library tables, tracking tables, and connection settings."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+from cmdkit.logging import Rotation
+
+from hypersqlite.ids import register_functions
+
+__all__ = [
+    'quote',
+    'connect',
+    'immediate',
+    'HyperInfo',
+    'load_hyper',
+    'tracking_ddl',
+    'bound_columns',
+    'SCHEMA_VERSION',
+    'STATES',
+    'FORMATS',
+]
+
+SCHEMA_VERSION = 1
+STATES = ('active', 'closing', 'sealed', 'archived')
+FORMATS = ('sqlite', 'parquet')
+
+LIBRARY_TABLES = (
+    """CREATE TABLE IF NOT EXISTS "_hyper" (
+        name TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
+        rotation TEXT NOT NULL,
+        stats TEXT NOT NULL,
+        grace REAL NOT NULL,
+        archive_after REAL,
+        schema_version INTEGER NOT NULL,
+        ddl TEXT NOT NULL,
+        created TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS "_deferred" (
+        path TEXT PRIMARY KEY,
+        after TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS "_lease" (
+        name TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        expires TEXT NOT NULL)""",
+)
+
+# Declared type of a bound column, by the declared type of the STRICT source column.
+# Matching the affinity makes `c_min < ?` convert its parameter exactly as `c < ?` does on rows.
+BOUND_TYPES = {
+    'INT': 'INTEGER',
+    'INTEGER': 'INTEGER',
+    'REAL': 'REAL',
+    'TEXT': 'TEXT',
+    'BLOB': '',
+    'ANY': '',
+}
+
+
+def quote(name: str) -> str:
+    """Quote an SQL identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def connect(
+    path: Path | str, *, busy_timeout: float = 30.0, uri: bool = False, wal: bool = True
+) -> sqlite3.Connection:
+    """Open a database in autocommit mode, WAL, with a busy timeout, and ts() registered."""
+    conn = sqlite3.connect(
+        str(path), timeout=busy_timeout, isolation_level=None, uri=uri, check_same_thread=False
+    )
+    conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')
+    if wal:
+        conn.execute('PRAGMA journal_mode = WAL')
+    register_functions(conn)
+    return conn
+
+
+def open_index(path: Path, *, busy_timeout: float = 30.0) -> sqlite3.Connection:
+    """Open index.db and create the library tables if missing."""
+    conn = connect(path, busy_timeout=busy_timeout)
+    with immediate(conn):
+        for statement in LIBRARY_TABLES:
+            conn.execute(statement)
+    return conn
+
+
+@contextmanager
+def immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """A write transaction: BEGIN IMMEDIATE, COMMIT on exit, ROLLBACK on error."""
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        yield conn
+    except BaseException:
+        conn.execute('ROLLBACK')
+        raise
+    conn.execute('COMMIT')
+
+
+@dataclass(frozen=True)
+class HyperInfo:
+    """One row of _hyper."""
+
+    name: str
+    key: str
+    rotation: Rotation
+    stats: tuple[str, ...]  # the key first
+    grace: float
+    archive_after: float | None
+    schema_version: int
+    ddl: tuple[str, ...]  # CREATE TABLE first, then CREATE INDEX
+    created: str
+    types: dict[str, str]  # declared type of each stats column
+
+
+def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
+    """Read one hyper table's registration."""
+    row = conn.execute(
+        'SELECT name, key, rotation, stats, grace, archive_after, schema_version, '
+        'ddl, created FROM "_hyper" WHERE name = ?',
+        (name,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f'not a hyper table: {name!r}')
+    stats = tuple(json.loads(row[3]))
+    ddl = tuple(json.loads(row[7]))
+    return HyperInfo(
+        name=row[0],
+        key=row[1],
+        rotation=Rotation(row[2]),
+        stats=stats,
+        grace=row[4],
+        archive_after=row[5],
+        schema_version=row[6],
+        ddl=ddl,
+        created=row[8],
+        types=declared_types(ddl[0], stats),
+    )
+
+
+@lru_cache(maxsize=256)
+def declared_types(create_table: str, columns: tuple[str, ...]) -> dict[str, str]:
+    """Declared types of some columns, read by building the table in memory."""
+    scratch = sqlite3.connect(':memory:')
+    try:
+        scratch.execute(create_table)
+        name = scratch.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchone()[0]
+        found = {
+            row[1]: row[2].upper() for row in scratch.execute(f'PRAGMA table_info({quote(name)})')
+        }
+    finally:
+        scratch.close()
+    return {column: found[column] for column in columns}
+
+
+def bound_columns(column: str) -> tuple[str, str, str]:
+    """Names of the min, max, and null-count columns for a stats column."""
+    return f'{column}_min', f'{column}_max', f'{column}_nulls'
+
+
+def tracking_ddl(name: str, stats: Sequence[str], types: dict[str, str]) -> list[str]:
+    """The CREATE statements for a tracking table and its one-active index."""
+    columns = [
+        'id BLOB PRIMARY KEY',
+        "state TEXT NOT NULL CHECK (state IN ('active','closing','sealed','archived'))",
+        "format TEXT NOT NULL CHECK (format IN ('sqlite','parquet'))",
+        'dirty INTEGER NOT NULL DEFAULT 0',
+        'rows INTEGER',
+        'bytes INTEGER',
+        'created TEXT NOT NULL',
+        'closing TEXT',
+        'sealed TEXT',
+        'archived TEXT',
+    ]
+    for column in stats:
+        low, high, nulls = bound_columns(column)
+        kind = BOUND_TYPES.get(types[column], '')
+        columns += [
+            f'{quote(low)} {kind}'.rstrip(),
+            f'{quote(high)} {kind}'.rstrip(),
+            f'{quote(nulls)} INTEGER',
+        ]
+    body = ',\n    '.join(columns)
+    return [
+        f'CREATE TABLE {quote(name)} (\n    {body})',
+        f'CREATE UNIQUE INDEX {quote(name + "_one_active")} ON {quote(name)}(state) '
+        "WHERE state = 'active'",
+    ]

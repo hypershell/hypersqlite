@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""UUIDv7 keys: minting, time floors, conversions, and the SQL ts() function."""
+
+from __future__ import annotations
+
+import secrets
+import sqlite3
+import uuid
+from datetime import UTC, datetime, timedelta
+
+__all__ = [
+    'new_id',
+    'id_floor',
+    'id_time',
+    'as_blob',
+    'as_uuid',
+    'register_functions',
+    'format_time',
+    'parse_time',
+]
+
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MILLISECOND = timedelta(milliseconds=1)
+VERSION_BITS = 0x7 << 76
+VARIANT_BITS = 0b10 << 62
+
+type IdLike = uuid.UUID | bytes | str
+
+
+def new_id(when: datetime | None = None) -> uuid.UUID:
+    """A fresh UUIDv7: stdlib uuid7(), or at a given time with random low bits."""
+    if when is None:
+        return uuid.uuid7()
+    random = secrets.randbits(74)  # 12 bits of rand_a, 62 of rand_b
+    return uuid.UUID(int=id_floor(when).int | (random >> 62) << 64 | (random & ((1 << 62) - 1)))
+
+
+def _aware(when: datetime) -> datetime:
+    """Treat a naive datetime as UTC."""
+    return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
+
+
+def id_floor(when: datetime) -> uuid.UUID:
+    """The smallest UUIDv7 at a time (Unix milliseconds; all random bits zero)."""
+    millis = (_aware(when) - EPOCH) // MILLISECOND
+    if not 0 <= millis < 1 << 48:
+        raise ValueError(f'time out of range for a UUIDv7: {when!r}')
+    return uuid.UUID(int=(millis << 80) | VERSION_BITS | VARIANT_BITS)
+
+
+def id_time(value: IdLike) -> datetime:
+    """The time in a UUIDv7, aware UTC, to the millisecond."""
+    return EPOCH + (as_uuid(value).int >> 80) * MILLISECOND
+
+
+def as_uuid(value: IdLike) -> uuid.UUID:
+    """A UUID from a UUID, 16 bytes, or text."""
+    if isinstance(value, uuid.UUID):
+        return value
+    if isinstance(value, bytes | bytearray | memoryview):
+        data = bytes(value)
+        if len(data) != 16:
+            raise ValueError(f'expected 16 bytes for a UUID, not {len(data)}')
+        return uuid.UUID(bytes=data)
+    if isinstance(value, str):
+        return uuid.UUID(value)
+    raise TypeError(f'expected a UUID, 16 bytes, or text, not {type(value).__name__}')
+
+
+def as_blob(value: IdLike) -> bytes:
+    """The 16 bytes of a UUID given as a UUID, 16 bytes, or text."""
+    return as_uuid(value).bytes
+
+
+def format_time(when: datetime) -> str:
+    """ISO-8601 UTC text with milliseconds and Z (sorts as text in time order)."""
+    when = _aware(when)
+    return when.strftime('%Y-%m-%dT%H:%M:%S.') + f'{when.microsecond // 1000:03d}Z'
+
+
+def parse_time(text: str) -> datetime:
+    """Read text written by format_time (or any ISO-8601 time) as aware UTC."""
+    return _aware(datetime.fromisoformat(text))
+
+
+def _ts(value: bytes | None) -> str | None:
+    """SQL ts(id): the time in a UUIDv7 key as text."""
+    if value is None:
+        return None
+    return format_time(id_time(value))
+
+
+def register_functions(conn: sqlite3.Connection) -> None:
+    """Register the SQL function ts(id) on a connection."""
+    conn.create_function('ts', 1, _ts, deterministic=True)

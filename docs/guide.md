@@ -210,9 +210,14 @@ where it suits your program: from its main loop, from a CmdKit command using the
 
 > **Ruled, not yet built (2026-12-12).** Maintenance will run itself by default.
 >
-> - An insert checks whether a pass is due, first in the process and then against the lease.
-> - The process that wins starts a thread that runs that one pass and exits; the insert returns at
->   once.
+> - When a pass ends, it records the next due time on the `maintain` lease row in `index.db`. Every
+>   process reads that one time, so at most one pass runs per interval across all of them, and no
+>   process tries for the lease before it. A per-process memo of the time only saves the read on
+>   each insert; it does not decide when a pass is due.
+> - Once the time has passed, the insert takes the lease itself, synchronously, then starts a
+>   thread that runs one pass, renews the lease while it works, gives the lease back and exits.
+>   The insert returns at once. A flag in the process keeps a second insert from starting a second
+>   thread while one runs.
 > - Where DuckDB's sqlite extension is missing, the pass runs in a subprocess instead, or inline if
 >   one cannot start. Streaming rows through Python in a thread stalls the inserts (E12).
 > - The library keeps no standing thread.

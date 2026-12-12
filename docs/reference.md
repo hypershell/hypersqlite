@@ -269,8 +269,10 @@ class Serve(Application, MaintainedDatabase):
 - **Reads:** every chunk connection a read opens is seeded with a TEMP view named like the table,
   carrying the plan's predicate, so chunk SQL needs no `{where}`. `main.<table>` bypasses the view,
   and write contexts use the table itself. Whether `{where}` stays is open.
-- **Maintenance:** automatic by default, triggered by inserts under the lease. One pass runs in a
-  short-lived thread, or in a subprocess without the DuckDB sqlite extension; there is no standing
+- **Maintenance:** automatic by default, triggered by inserts under the lease. A pass records the
+  next due time in a new column on `_lease`; every process skips the lease until then, so at most
+  one pass runs per interval. The insert takes the lease synchronously, and an in-process flag
+  stops a second thread from starting. One pass runs in a short-lived thread, or in a subprocess without the DuckDB sqlite extension; there is no standing
   thread. A store-level switch, not yet named, turns it off, handing maintenance to `db maintain`
   or `store.maintain()`. Rotation stays on the insert path. On network filesystems, turn it off and
   run one maintainer.

@@ -491,7 +491,10 @@ use the same types.
 > **Ruled 2026-12-12: automatic by default, triggered by inserts, under the lease.** One pass runs
 > in a short-lived thread on the extension route, or in a subprocess (inline if that cannot start)
 > on the streaming route. There is no standing thread. A store-level switch turns it off for
-> `db maintain` from cron or the API. Rotation stays on the insert path. Not yet built.
+> `db maintain` from cron or the API. Rotation stays on the insert path. A pass records the next
+> due time in a column on `_lease`, which every process reads before trying for the lease, so at
+> most one pass runs per interval; the insert takes the lease synchronously, and an in-process
+> flag stops a second thread. Not yet built.
 
 Rotation of idle tables, sealing, replica warming and garbage collection run where the
 application lets them. Evidence: [E12](../experiments/e12_maintenance_thread.md).

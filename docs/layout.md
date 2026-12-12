@@ -115,5 +115,7 @@ version and the registration.
   the lease after each table. The single steps (`rotate_due`, `seal_due`, `warm_due`, `gc`) do not
   take the lease. Writers and readers never need it. A pass renews the lease between chunks, and
   a process that finds it held elsewhere reads that without taking the write lock.
-- Ruled, not yet built (2026-12-12): automatic maintenance triggered by inserts. It relies on
+- Ruled, not yet built (2026-12-12): automatic maintenance triggered by inserts. `_lease` gains a
+  column for the next due time, written when a pass ends and read by every process before it
+  tries for the lease, so at most one pass runs per interval. It relies on
   SQLite's file locking, so on a network filesystem it is turned off and one maintainer runs.

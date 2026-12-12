@@ -50,7 +50,10 @@ def open_chunk(
         str(path), timeout=busy_timeout, isolation_level=None, check_same_thread=False
     )
     conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')
-    conn.execute('PRAGMA auto_vacuum = INCREMENTAL')  # only takes effect before any table
+    if conn.execute('PRAGMA page_count').fetchone()[0] == 0:
+        # Only takes effect before any table. On an existing file the pragma writes the
+        # header and so waits for the chunk's write lock, which would stall a rotation.
+        conn.execute('PRAGMA auto_vacuum = INCREMENTAL')
     conn.execute('PRAGMA journal_mode = WAL')
     register_functions(conn)
     ensure_schema(conn, info, chunk_id)

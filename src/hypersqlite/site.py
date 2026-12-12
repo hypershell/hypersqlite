@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +38,7 @@ from hypersqlite.catalog import (
 )
 from hypersqlite.chunk import (
     Bounds,
+    ChunkCache,
     chunk_path,
     chunk_uri,
     compute_bounds,
@@ -46,22 +49,31 @@ from hypersqlite.chunk import (
     rebound,
     seal,
 )
-from hypersqlite.errors import ArchivedChunkError, HyperError
+from hypersqlite.errors import ArchivedChunkError, ChunkBusyError, HyperError
 from hypersqlite.ids import (
     as_blob,
     as_uuid,
     format_time,
     id_floor,
+    id_time,
     new_id,
     parse_time,
     register_functions,
 )
+from hypersqlite.parquet import (
+    duckdb_connect,
+    load_parquet,
+    parquet_bounds,
+    parquet_metadata,
+    write_parquet,
+)
 from hypersqlite.predicate import Col, Pred, prune_sql, row_sql
 
-__all__ = ['Site', 'Writer', 'ChunkRef', 'Plan', 'CheckReport']
+__all__ = ['Site', 'Writer', 'ChunkRef', 'Plan', 'CheckReport', 'DropReport']
 
 INDEX = 'index.db'
 RETRIES = 10
+CACHE_SIZE = 32
 
 type Clock = Callable[[], datetime]
 type Duration = str | float | timedelta
@@ -74,11 +86,6 @@ def _utc_now() -> datetime:
 def _seconds(value: Duration) -> float:
     """Seconds in a length of time given as text ('60s'), a number, or a timedelta."""
     return TimeDelta(value).total_seconds()
-
-
-def _literal(text: str | Path) -> str:
-    """A quoted SQL string literal (for DuckDB statements that cannot take parameters)."""
-    return "'" + str(text).replace("'", "''") + "'"
 
 
 def _naive(when: datetime) -> datetime:
@@ -97,6 +104,50 @@ def _bounds_update(info: HyperInfo, bounds: Bounds) -> tuple[str, list[Any]]:
     return ', '.join(sets), params
 
 
+def _swap_active(
+    index: sqlite3.Connection, table: str, old: bytes, new: uuid.UUID, stamp: str
+) -> None:
+    """Inside an index transaction: the active chunk becomes closing, a new one active."""
+    name = quote(table)
+    index.execute(
+        f"UPDATE {name} SET state = 'closing', closing = ? WHERE id = ? AND state = 'active'",
+        (stamp, old),
+    )
+    added = index.execute(
+        f'INSERT OR IGNORE INTO {name} (id, state, format, created) '
+        "VALUES (?, 'active', 'sqlite', ?)",
+        (new.bytes, stamp),
+    )
+    if added.rowcount != 1:
+        raise HyperError(f'chunk {new} already exists in {table!r}')
+
+
+def _unlink_database(path: Path) -> None:
+    """Remove a private SQLite file and its journal, if present."""
+    for suffix in ('', '-journal', '-wal', '-shm'):
+        Path(f'{path}{suffix}').unlink(missing_ok=True)
+
+
+def _belongs(meta: dict[str, Any], table: str, chunk_id: uuid.UUID, default: bool = False) -> bool:
+    """Whether a chunk file's own metadata names this table and chunk (absent: `default`)."""
+    if 'table' not in meta or 'chunk' not in meta:
+        return default
+    return meta['table'] == table and meta['chunk'] == str(chunk_id)
+
+
+@dataclass
+class _Found:
+    """A chunk file rebuild_index will register."""
+
+    id: uuid.UUID
+    state: str
+    format: str
+    bounds: Bounds
+    rows: int
+    size: int | None
+    stale_db: bool  # an archived chunk whose old .db is still there
+
+
 @dataclass
 class ChunkRef:
     """One chunk of a hyper table, as a plan returns it."""
@@ -112,31 +163,37 @@ class ChunkRef:
     def path(self) -> Path:
         return chunk_path(self.site.path, self.table, self.id, self.format)
 
-    def read_sqlite(self) -> sqlite3.Connection:
-        """A read-only connection to the chunk, with index.db attached read-only as idx."""
-        if self.format != 'sqlite':
-            raise HyperError(f'chunk {self.id} is archived; read it with read_duckdb()')
-        self.site._ensure_file(self.table, self.id)
-        conn = sqlite3.connect(
-            chunk_uri(self.path, 'ro'),
-            uri=True,
-            timeout=self.site.busy_timeout,
-            isolation_level=None,
-        )
-        register_functions(conn)
-        conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(self.site.path / INDEX, 'ro'),))
-        return conn
+    def read(self, where: Pred | None = None) -> sqlite3.Connection:
+        """A read-only SQLite connection holding this chunk's rows; the caller closes it.
 
-    def read_duckdb(self) -> duckdb.DuckDBPyConnection:
-        """A DuckDB connection with a view named after the table over this chunk."""
+        The table has its usual name, index.db is attached read-only as idx, and ts() is
+        registered, so the same SQLite-dialect query runs on any chunk. A live chunk is opened
+        read-only in place (`where` is not needed there). An archived chunk is loaded into a
+        private in-memory database: DuckDB reads the Parquet file and pushes down what it can
+        of `where`, so pass the predicate (plan.predicate) to load only rows that may match;
+        without one the whole chunk loads. Run the full predicate on the result either way:
+        the pushdown may keep extra rows.
+        """
         if self.format == 'sqlite':
             self.site._ensure_file(self.table, self.id)
-            source = f'sqlite_scan({_literal(self.path)}, {_literal(self.table)})'
+            conn = sqlite3.connect(
+                chunk_uri(self.path, 'ro'),
+                uri=True,
+                timeout=self.site.busy_timeout,
+                isolation_level=None,
+            )
         else:
-            source = f'read_parquet({_literal(self.path)})'
-        conn = self.site._duckdb()
-        conn.execute(f'ATTACH {_literal(self.site.path / INDEX)} AS idx (TYPE sqlite, READ_ONLY)')
-        conn.execute(f'CREATE VIEW {quote(self.table)} AS SELECT * FROM {source}')
+            conn = sqlite3.connect(':memory:', uri=True, isolation_level=None)
+            try:
+                info = self.site.info(self.table)
+                conn.execute(info.ddl[0])
+                self.site._load_archived(info, self.id, conn, where)
+                conn.execute('PRAGMA query_only = ON')
+            except BaseException:
+                conn.close()
+                raise
+        register_functions(conn)
+        conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(self.site.path / INDEX, 'ro'),))
         return conn
 
 
@@ -183,6 +240,16 @@ class Plan:
 
 
 @dataclass
+class DropReport:
+    """What drop_before() did."""
+
+    table: str
+    dropped: list[uuid.UUID] = field(default_factory=list)  # unregistered whole
+    trimmed: dict[uuid.UUID, int] = field(default_factory=dict)  # rows deleted, by chunk
+    skipped: list[uuid.UUID] = field(default_factory=list)  # archived, claimed by a rewrite
+
+
+@dataclass
 class CheckReport:
     """What check() found."""
 
@@ -199,7 +266,10 @@ class CheckReport:
 
 
 class Writer:
-    """Inserts into one hyper table's active chunk, rotating it by the table's policy."""
+    """Inserts into one hyper table's active chunk, rotating it by the table's policy.
+
+    The chunk connection is borrowed from the site's per-thread cache on each use.
+    """
 
     def __init__(self, site: Site, table: str) -> None:
         self.site = site
@@ -209,13 +279,9 @@ class Writer:
         self.active: uuid.UUID | None = None
         self.created: datetime | None = None
         self.deadline: datetime | None = None
-        self.conn: sqlite3.Connection | None = None
         self._version: int | None = None
 
     def close(self) -> None:
-        if self.conn is not None:
-            self.conn.close()
-            self.conn = None
         self.index.close()
 
     def _data_version(self) -> int:
@@ -229,20 +295,17 @@ class Writer:
             raise HyperError(f'hyper table {self.table!r} has no active chunk')
         return row
 
+    def _chunk(self) -> AbstractContextManager[sqlite3.Connection]:
+        """Borrow the active chunk's connection."""
+        assert self.info is not None and self.active is not None
+        return self.site._chunk(self.info, self.active)
+
     def _adopt(self, info: HyperInfo, row: tuple[bytes, str]) -> None:
         """Make a chunk the cached active one, and work out its deadline."""
         self.info = info
-        chunk_id = as_uuid(row[0])
-        if chunk_id != self.active or self.conn is None:
-            if self.conn is not None:
-                self.conn.close()
-            self.conn = open_chunk(
-                chunk_path(self.site.path, self.table, chunk_id),
-                info,
-                chunk_id,
-                busy_timeout=self.site.busy_timeout,
-            )
-            self.active = chunk_id
+        self.active = as_uuid(row[0])
+        with self._chunk():  # creates the chunk file and schema if needed
+            pass
         self.created = parse_time(row[1])
         schedule = info.rotation.schedule
         if schedule is None:
@@ -259,10 +322,11 @@ class Writer:
         self._adopt(load_hyper(self.index, self.table), self._active_row())
 
     def _due(self, now: datetime) -> bool:
-        assert self.info is not None and self.conn is not None
+        assert self.info is not None
         size = self.info.rotation.size
         if size is not None:
-            return live_size(self.conn) >= size
+            with self._chunk() as conn:
+                return live_size(conn) >= size
         assert self.deadline is not None
         return now >= self.deadline
 
@@ -279,7 +343,6 @@ class Writer:
     def _rotate(self) -> None:
         """Close the active chunk and register a new one, if still due and still ours."""
         now = self.site.clock()
-        name = quote(self.table)
         with immediate(self.index):
             seen = self.active
             info = load_hyper(self.index, self.table)
@@ -294,18 +357,7 @@ class Writer:
             else:
                 new = new_id(now)
             stamp = format_time(now)
-            self.index.execute(
-                f"UPDATE {name} SET state = 'closing', closing = ? "
-                "WHERE id = ? AND state = 'active'",
-                (stamp, row[0]),
-            )
-            added = self.index.execute(
-                f'INSERT OR IGNORE INTO {name} (id, state, format, created) '
-                "VALUES (?, 'active', 'sqlite', ?)",
-                (new.bytes, stamp),
-            )
-            if added.rowcount != 1:
-                raise HyperError(f'chunk {new} already exists in {self.table!r}')
+            _swap_active(self.index, self.table, row[0], new, stamp)
         self._version = version
         self._adopt(info, (new.bytes, stamp))
 
@@ -316,21 +368,20 @@ class Writer:
             self._refresh()
             if self._due(self.site.clock()):
                 self._rotate()
-            conn = self.conn
-            assert conn is not None
-            conn.execute('BEGIN IMMEDIATE')
-            if meta_state(conn) != 'sealed':
-                break
-            conn.execute('ROLLBACK')  # sealed under us since we last looked
-            self._version = None
-        else:
-            raise HyperError(f'could not find a writable active chunk for {self.table!r}')
-        try:
-            yield conn
-        except BaseException:
-            conn.execute('ROLLBACK')
-            raise
-        conn.execute('COMMIT')
+            with self._chunk() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                if meta_state(conn) == 'sealed':  # sealed under us since we last looked
+                    conn.execute('ROLLBACK')
+                    self._version = None
+                    continue
+                try:
+                    yield conn
+                except BaseException:
+                    conn.execute('ROLLBACK')
+                    raise
+                conn.execute('COMMIT')
+                return
+        raise HyperError(f'could not find a writable active chunk for {self.table!r}')
 
 
 class Site:
@@ -344,6 +395,7 @@ class Site:
         busy_timeout: float,
         extension_directory: Path | None,
         clock: Clock,
+        cache_size: int = CACHE_SIZE,
     ) -> None:
         self.path = path
         self.index = index
@@ -351,6 +403,10 @@ class Site:
         self.extension_directory = extension_directory
         self.clock = clock
         self._writers: list[Writer] = []
+        self._chunks = ChunkCache(cache_size, busy_timeout=busy_timeout)
+        self._duck: duckdb.DuckDBPyConnection | None = None
+        self._duck_lock = threading.Lock()
+        self._duck_temp = path / f'.duckdb-{os.getpid()}-{uuid.uuid4().hex[:8]}'
 
     @classmethod
     def open(
@@ -361,8 +417,13 @@ class Site:
         busy_timeout: float = 30.0,
         extension_directory: str | os.PathLike[str] | None = None,
         clock: Clock | None = None,
+        cache_size: int = CACHE_SIZE,
     ) -> Self:
-        """Open a site directory, creating it if allowed."""
+        """Open a site directory, creating it if allowed.
+
+        `cache_size` bounds the open chunk write connections kept per thread.
+        `extension_directory` is passed to DuckDB; no extension is loaded today.
+        """
         site = Path(path)
         if create:
             site.mkdir(parents=True, exist_ok=True)
@@ -375,12 +436,19 @@ class Site:
             busy_timeout=busy_timeout,
             extension_directory=None if extension_directory is None else Path(extension_directory),
             clock=clock or _utc_now,
+            cache_size=cache_size,
         )
 
     def close(self) -> None:
         for writer in self._writers:
             writer.close()
         self._writers.clear()
+        self._chunks.close()
+        with self._duck_lock:
+            if self._duck is not None:
+                self._duck.close()
+                self._duck = None
+        shutil.rmtree(self._duck_temp, ignore_errors=True)
         self.index.close()
 
     def __enter__(self) -> Self:
@@ -401,15 +469,22 @@ class Site:
         return load_hyper(self.index, table)
 
     def _duckdb(self) -> duckdb.DuckDBPyConnection:
-        config: dict[str, Any] = {
-            'autoinstall_known_extensions': False,
-            'autoload_known_extensions': False,
-        }
-        if self.extension_directory is not None:
-            config['extension_directory'] = str(self.extension_directory)
-        conn = duckdb.connect(config=config)
-        conn.execute('LOAD sqlite')
-        return conn
+        """A DuckDB cursor: the one way this library reaches DuckDB.
+
+        All cursors share one in-memory connection, made offline (no extension installs or
+        autoloads), with a private spill directory. DuckDB only ever opens Parquet files and
+        its own temporary files, never a SQLite file (E2). The caller closes the cursor.
+        """
+        with self._duck_lock:
+            if self._duck is None:
+                self._duck = duckdb_connect(self.extension_directory, self._duck_temp)
+            return self._duck.cursor()
+
+    def _chunk(
+        self, info: HyperInfo, chunk_id: uuid.UUID
+    ) -> AbstractContextManager[sqlite3.Connection]:
+        """Borrow this thread's cached write connection to a live chunk."""
+        return self._chunks.use(chunk_path(self.path, info.name, chunk_id), info, chunk_id)
 
     def _open_chunk(self, info: HyperInfo, chunk_id: uuid.UUID) -> sqlite3.Connection:
         return open_chunk(
@@ -422,6 +497,9 @@ class Site:
     def _ensure_file(self, table: str, chunk_id: uuid.UUID) -> None:
         """Create an empty chunk's file (a catalog row with no file yet is an empty chunk)."""
         if not chunk_path(self.path, table, chunk_id).exists():
+            _state, fmt, _dirty = self._chunk_row(table, chunk_id)
+            if fmt != 'sqlite':  # archived, and the old file collected: plan again
+                raise HyperError(f'chunk {chunk_id} has been archived; plan again')
             self._open_chunk(self.info(table), chunk_id).close()
 
     def _chunk_row(self, table: str, chunk_id: uuid.UUID) -> tuple[str, str, int]:
@@ -431,6 +509,22 @@ class Site:
         if row is None:
             raise KeyError(f'no chunk {chunk_id} in {table!r}')
         return row
+
+    def _load_archived(
+        self, info: HyperInfo, chunk_id: uuid.UUID, out: sqlite3.Connection, where: Pred | None
+    ) -> int:
+        """Load an archived chunk's rows (those `where` may match) into a stdlib table."""
+        with closing(self._duckdb()) as duck:
+            return load_parquet(
+                duck, chunk_path(self.path, info.name, chunk_id, 'parquet'), info, out, where
+            )
+
+    def _defer(self, relative: str, now: datetime, grace: float) -> None:
+        """Inside an index transaction: queue a file for deletion once grace has passed."""
+        self.index.execute(
+            'INSERT OR REPLACE INTO "_deferred" (path, after) VALUES (?, ?)',
+            (relative, format_time(now + timedelta(seconds=grace))),
+        )
 
     # ---------------------------------------------------------------- make_hyper
 
@@ -564,6 +658,27 @@ class Site:
         self._writers.append(writer)
         return writer
 
+    def rotate(self, table: str) -> uuid.UUID:
+        """Rotate the active chunk now, whatever the policy; returns the new chunk's id.
+
+        Same transaction as a policy rotation: the active chunk becomes closing (sealed once
+        grace has passed) and a new one becomes active. A size-rotated table gets a fresh id.
+        A schedule-rotated table names the new chunk id_floor(now): an off-schedule boundary,
+        after which the schedule carries on from the next scheduled time.
+        """
+        now = self.clock()
+        stamp = format_time(now)
+        with immediate(self.index):
+            info = load_hyper(self.index, table)
+            row = self.index.execute(
+                f"SELECT id FROM {quote(table)} WHERE state = 'active'"
+            ).fetchone()
+            if row is None:
+                raise HyperError(f'hyper table {table!r} has no active chunk')
+            new = id_floor(now) if info.rotation.schedule is not None else new_id(now)
+            _swap_active(self.index, table, row[0], new, stamp)
+        return new
+
     @contextmanager
     def update(self, table: str, row_id: uuid.UUID | bytes | str) -> Iterator[sqlite3.Connection]:
         """A write connection on the chunk holding a row, inside a transaction."""
@@ -579,12 +694,9 @@ class Site:
             if fmt == 'parquet':
                 archived.append(chunk_id)
                 continue
-            path = chunk_path(self.path, table, chunk_id)
-            if not path.exists():
+            if not chunk_path(self.path, table, chunk_id).exists():
                 continue
-            with closing(
-                sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
-            ) as conn:
+            with self._chunk(info, chunk_id) as conn:
                 hit = conn.execute(
                     f'SELECT 1 FROM {quote(table)} WHERE {quote(info.key)} = ?', (key,)
                 ).fetchone()
@@ -607,31 +719,24 @@ class Site:
         """A write connection on one chunk inside a transaction, under one dirty cycle."""
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
-        conn: sqlite3.Connection | None = None
         for _ in range(RETRIES):
             state, fmt, _dirty = self._chunk_row(table, chunk_id)
             if fmt == 'parquet':
                 raise ArchivedChunkError(f'chunk {chunk_id} is archived (read-only)')
             if state != 'active':
                 break
-            conn = self._open_chunk(info, chunk_id)
-            conn.execute('BEGIN IMMEDIATE')
-            if meta_state(conn) != 'sealed':
-                break
-            conn.execute('ROLLBACK')  # sealed since we read the catalog: go round again
-            conn.close()
-            conn = None
-        if conn is not None:  # the active chunk: no bounds to keep yet
-            try:
-                yield conn
-            except BaseException:
-                conn.execute('ROLLBACK')
-                raise
-            else:
+            with self._chunk(info, chunk_id) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                if meta_state(conn) == 'sealed':  # sealed since we read the catalog: again
+                    conn.execute('ROLLBACK')
+                    continue
+                try:  # the active chunk: no bounds to keep yet
+                    yield conn
+                except BaseException:
+                    conn.execute('ROLLBACK')
+                    raise
                 conn.execute('COMMIT')
-            finally:
-                conn.close()
-            return
+                return
         yield from self._dirty_cycle(info, chunk_id)
 
     def _dirty_cycle(self, info: HyperInfo, chunk_id: uuid.UUID) -> Iterator[sqlite3.Connection]:
@@ -643,23 +748,30 @@ class Site:
                 (chunk_id.bytes,),
             )
             if marked.rowcount != 1:
-                raise ArchivedChunkError(f'chunk {chunk_id} is archived (read-only)')
-        conn = None
+                raise ArchivedChunkError(f'chunk {chunk_id} is archived or no longer registered')
+        released = False
         try:
-            conn = self._open_chunk(info, chunk_id)
-            with immediate(conn):
-                yield conn
+            with self._chunk(info, chunk_id) as conn:
+                try:
+                    with immediate(conn):
+                        yield conn
+                finally:
+                    with immediate(self.index):
+                        # Read _bounds under the index lock, so the last writer copies the widest.
+                        self._release(info, chunk_id, read_bounds(conn))
+                    released = True
         finally:
-            with immediate(self.index):
-                # Read _bounds under the index lock, so the last writer copies the widest.
-                bounds = read_bounds(conn) if conn is not None else None
-                sets, params = _bounds_update(info, bounds or {})
-                sets = f'{sets}, dirty = dirty - 1' if sets else 'dirty = dirty - 1'
-                self.index.execute(
-                    f'UPDATE {name} SET {sets} WHERE id = ?', [*params, chunk_id.bytes]
-                )
-            if conn is not None:
-                conn.close()
+            if not released:  # failed before the release: release without copying bounds
+                with immediate(self.index):
+                    self._release(info, chunk_id, None)
+
+    def _release(self, info: HyperInfo, chunk_id: uuid.UUID, bounds: Bounds | None) -> None:
+        """Inside an index transaction: copy bounds into the tracking row and dirty - 1."""
+        sets, params = _bounds_update(info, bounds or {})
+        sets = f'{sets}, dirty = dirty - 1' if sets else 'dirty = dirty - 1'
+        self.index.execute(
+            f'UPDATE {quote(info.name)} SET {sets} WHERE id = ?', [*params, chunk_id.bytes]
+        )
 
     # ---------------------------------------------------------------- reading
 
@@ -695,7 +807,7 @@ class Site:
             )
         ]
         for chunk_id in due:
-            with closing(self._open_chunk(info, chunk_id)) as conn:
+            with self._chunk(info, chunk_id) as conn:
                 rows = seal(conn, info)  # bounds computed outside the index lock
                 size = live_size(conn)
                 with immediate(self.index):
@@ -708,7 +820,12 @@ class Site:
         return due
 
     def archive(self, table: str, chunk_id: uuid.UUID | bytes | str) -> Path:
-        """Convert a clean sealed chunk to Parquet, sorted by key; queue the .db for deletion."""
+        """Convert a clean sealed chunk to Parquet, sorted by key; queue the .db for deletion.
+
+        Rows stream from the chunk (read under its write lock, so writers wait for the flip)
+        through Python into DuckDB, which writes the Parquet file (zstd, key as UUID).
+        DuckDB never opens the chunk file.
+        """
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
         state, fmt, dirty = self._chunk_row(table, chunk_id)
@@ -722,20 +839,12 @@ class Site:
         source = chunk_path(self.path, table, chunk_id)
         target = chunk_path(self.path, table, chunk_id, 'parquet')
         staged = target.with_name(target.name + '.tmp')
-        copy = source.with_name(source.name + '.copy')
         name = quote(table)
-        with closing(self._open_chunk(info, chunk_id)) as conn:
+        with self._chunk(info, chunk_id) as conn:
             conn.execute('BEGIN IMMEDIATE')  # writers wait until the flip is committed
             try:
-                # DuckDB reads a private copy: a second SQLite library in this process must
-                # never open a file that sqlite3 holds locks on (POSIX locks are per process).
-                self._copy_rows(conn, info, copy)
                 with closing(self._duckdb()) as duck:
-                    duck.execute(
-                        f'COPY (SELECT * FROM sqlite_scan({_literal(copy)}, '
-                        f'{_literal(table)}) ORDER BY {quote(info.key)}) '
-                        f'TO {_literal(staged)} (FORMAT parquet)'
-                    )
+                    write_parquet(duck, conn, info, chunk_id, staged)
                 os.replace(staged, target)
                 now = self.clock()
                 try:
@@ -748,35 +857,15 @@ class Site:
                         )
                         if flipped.rowcount != 1:
                             raise HyperError(f'chunk {chunk_id} changed during archive')
-                        self.index.execute(
-                            'INSERT OR REPLACE INTO "_deferred" (path, after) VALUES (?, ?)',
-                            (
-                                f'{table}/{source.name}',
-                                format_time(now + timedelta(seconds=info.grace)),
-                            ),
-                        )
+                        self._defer(f'{table}/{source.name}', now, info.grace)
                 except BaseException:
                     target.unlink(missing_ok=True)
                     raise
             finally:
                 conn.execute('ROLLBACK')
                 staged.unlink(missing_ok=True)
-                copy.unlink(missing_ok=True)
+        self._chunks.discard(source)
         return target
-
-    def _copy_rows(self, conn: sqlite3.Connection, info: HyperInfo, copy: Path) -> None:
-        """Copy a chunk's rows (as this connection sees them) into a fresh private file."""
-        copy.unlink(missing_ok=True)
-        name = quote(info.name)
-        with closing(sqlite3.connect(str(copy), isolation_level=None)) as out:
-            out.execute(info.ddl[0])
-            width = len(out.execute(f'PRAGMA table_info({name})').fetchall())
-            marks = ', '.join('?' * width)
-            out.execute('BEGIN')
-            out.executemany(
-                f'INSERT INTO {name} VALUES ({marks})', conn.execute(f'SELECT * FROM {name}')
-            )
-            out.execute('COMMIT')
 
     def archive_due(self, table: str) -> list[uuid.UUID]:
         """Archive every clean sealed chunk sealed longer ago than archive_after."""
@@ -796,9 +885,256 @@ class Site:
             self.archive(table, chunk_id)
         return due
 
-    def rewrite(self, table: str, chunk_id: uuid.UUID | bytes | str) -> None:
-        """Thaw, edit, and freeze an archived chunk. Not built in this pass."""
-        raise NotImplementedError('archive rewrite is not built yet')
+    @contextmanager
+    def rewrite(
+        self, table: str, chunk_id: uuid.UUID | bytes | str
+    ) -> Iterator[sqlite3.Connection]:
+        """Thaw, edit, and freeze an archived chunk.
+
+        Claims the chunk (dirty 0 to 1, refused with ChunkBusyError unless it is archived and
+        unclaimed), loads its rows into a private SQLite file built from the recorded DDL, and
+        yields a write connection to that file inside a transaction. On a clean exit the edit
+        commits, fresh bounds are computed, a new Parquet file replaces the old one, and the
+        bounds and dirty = 0 are recorded in one index transaction. On error the copy is
+        discarded, the old file stays, and dirty goes back to 0. While claimed, every plan
+        keeps the chunk.
+        """
+        info = self.info(table)
+        chunk_id = as_uuid(chunk_id)
+        name = quote(table)
+        with immediate(self.index):
+            claimed = self.index.execute(
+                f"UPDATE {name} SET dirty = 1 WHERE id = ? AND state = 'archived' AND dirty = 0",
+                (chunk_id.bytes,),
+            )
+            if claimed.rowcount != 1:
+                raise ChunkBusyError(
+                    f'chunk {chunk_id} of {table!r} is not an unclaimed archived chunk'
+                )
+        target = chunk_path(self.path, table, chunk_id, 'parquet')
+        staged = target.with_name(target.name + '.tmp')
+        copy = target.with_suffix('.rewrite')
+        replaced = False
+        conn: sqlite3.Connection | None = None
+        try:
+            _unlink_database(copy)
+            conn = sqlite3.connect(str(copy), timeout=self.busy_timeout, isolation_level=None)
+            conn.execute('PRAGMA synchronous = OFF')  # private, and thrown away on a crash
+            for statement in info.ddl:
+                conn.execute(statement)
+            register_functions(conn)
+            self._load_archived(info, chunk_id, conn, None)
+            with immediate(conn):
+                yield conn
+            bounds, rows = compute_bounds(conn, info)
+            with closing(self._duckdb()) as duck:
+                write_parquet(duck, conn, info, chunk_id, staged)
+            conn.close()
+            conn = None
+            os.replace(staged, target)
+            replaced = True
+            with immediate(self.index):
+                sets, params = _bounds_update(info, bounds)
+                self.index.execute(
+                    f'UPDATE {name} SET {sets}, rows = ?, dirty = 0 WHERE id = ?',
+                    [*params, rows, chunk_id.bytes],
+                )
+        except BaseException:
+            if not replaced:  # the old file stands, and its recorded bounds with it
+                with immediate(self.index):
+                    self.index.execute(
+                        f'UPDATE {name} SET dirty = 0 WHERE id = ?', (chunk_id.bytes,)
+                    )
+            # Replaced but not recorded: leave dirty = 1, so plans keep the chunk and
+            # check(repair=True) recomputes its bounds.
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+            staged.unlink(missing_ok=True)
+            _unlink_database(copy)
+
+    def drop_before(self, table: str, when: datetime) -> DropReport:
+        """Remove every row whose key is older than id_floor(when).
+
+        Sealed and archived chunks wholly before the cutoff (id_max below it, or empty and
+        named before it) are unregistered in one index transaction, their files queued for
+        deletion after grace. Every other chunk that may hold older rows (active, closing,
+        dirty, or straddling the cutoff) has them deleted through the normal write paths:
+        write_chunk for a live chunk, rewrite for an archived one. An archived chunk claimed
+        by another rewrite is skipped and reported.
+        """
+        info = self.info(table)
+        name = quote(table)
+        cutoff = id_floor(when)
+        high = quote(bound_columns(info.key)[1])
+        report = DropReport(table)
+        now = self.clock()
+        with immediate(self.index):
+            whole = self.index.execute(
+                f"SELECT id, format FROM {name} WHERE state IN ('sealed', 'archived') "
+                f'AND dirty = 0 AND ({high} < ? OR ({high} IS NULL AND id < ?)) ORDER BY id',
+                (cutoff.bytes, cutoff.bytes),
+            ).fetchall()
+            for chunk_bytes, fmt in whole:
+                chunk_id = as_uuid(chunk_bytes)
+                self.index.execute(f'DELETE FROM {name} WHERE id = ?', (chunk_bytes,))
+                self._defer(
+                    f'{table}/{chunk_path(self.path, table, chunk_id, fmt).name}', now, info.grace
+                )
+                report.dropped.append(chunk_id)
+        for chunk_id in report.dropped:
+            self._chunks.discard(chunk_path(self.path, table, chunk_id))
+        sql, params = prune_sql(Col(info.key) < cutoff, info.stats)
+        straddlers = self.index.execute(
+            f'SELECT id, format FROM {name} WHERE {sql} ORDER BY id', params
+        ).fetchall()
+        delete = f'DELETE FROM {name} WHERE {quote(info.key)} < ?'
+        for chunk_bytes, fmt in straddlers:
+            chunk_id = as_uuid(chunk_bytes)
+            if fmt == 'sqlite':
+                try:
+                    with self.write_chunk(table, chunk_id) as conn:
+                        count = conn.execute(delete, (cutoff.bytes,)).rowcount
+                except ArchivedChunkError:  # archived since we looked
+                    fmt = 'parquet'
+                except KeyError:  # dropped since we looked
+                    continue
+            if fmt == 'parquet':
+                try:
+                    with self.rewrite(table, chunk_id) as conn:
+                        count = conn.execute(delete, (cutoff.bytes,)).rowcount
+                except ChunkBusyError:
+                    report.skipped.append(chunk_id)
+                    continue
+            if count:
+                report.trimmed[chunk_id] = count
+        return report
+
+    def rebuild_index(self, table: str) -> list[uuid.UUID]:
+        """Register chunk files the tracking table has lost; returns the chunks added.
+
+        Walks {site}/{table}/. A .db chunk is read through its _meta (its state, and that it
+        belongs to this table) and, if sealed, its _bounds; a .pq chunk through its metadata,
+        with fresh bounds from the file. Rows already in the tracking table are left alone
+        (it is created if missing). The newest unsealed .db becomes active if no chunk is,
+        the others closing as of now, so they seal after grace. If no chunk is active at the
+        end, a new one is registered. Times the files do not record (closing, sealed,
+        archived) are set to now; created comes from the chunk id. The _hyper row must exist.
+        """
+        info = self.info(table)
+        name = quote(table)
+        folder = self.path / table
+        deferred = {row[0] for row in self.index.execute('SELECT path FROM "_deferred"')}
+        files: dict[uuid.UUID, dict[str, Path]] = {}
+        for path in sorted(folder.iterdir()) if folder.exists() else []:
+            if path.suffix not in ('.db', '.pq') or f'{table}/{path.name}' in deferred:
+                continue  # queued for deletion (archived or dropped): not a chunk any more
+            try:
+                chunk_id = uuid.UUID(path.stem)
+            except ValueError:
+                continue
+            files.setdefault(chunk_id, {})[path.suffix] = path
+        exists = self.index.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        known = (
+            {as_uuid(row[0]) for row in self.index.execute(f'SELECT id FROM {name}')}
+            if exists
+            else set()
+        )
+        found: list[_Found] = []
+        for chunk_id, paths in sorted(files.items()):
+            if chunk_id in known:
+                continue
+            if '.pq' in paths:
+                with closing(self._duckdb()) as duck:
+                    meta = parquet_metadata(duck, paths['.pq'])
+                    if not _belongs(meta, table, chunk_id, default=True):
+                        continue
+                    bounds, rows = parquet_bounds(duck, paths['.pq'], info)
+                found.append(
+                    _Found(chunk_id, 'archived', 'parquet', bounds, rows, None, '.db' in paths)
+                )
+            else:
+                with closing(
+                    sqlite3.connect(
+                        chunk_uri(paths['.db'], 'ro'), uri=True, timeout=self.busy_timeout
+                    )
+                ) as conn:
+                    meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
+                    if not _belongs(meta, table, chunk_id):
+                        continue
+                    state = 'sealed' if meta.get('state') == 'sealed' else 'closing'
+                    bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
+                    rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
+                    size = live_size(conn)
+                found.append(_Found(chunk_id, state, 'sqlite', bounds, rows, size, False))
+        added: list[uuid.UUID] = []
+        now = self.clock()
+        stamp = format_time(now)
+        with immediate(self.index):
+            if not exists:
+                for statement in tracking_ddl(table, info.stats, info.types):
+                    self.index.execute(statement)
+            has_active = self.index.execute(
+                f"SELECT 1 FROM {name} WHERE state = 'active'"
+            ).fetchone()
+            unsealed = [item for item in found if item.state == 'closing']
+            if unsealed and not has_active:
+                unsealed[-1].state = 'active'
+                has_active = True
+            for item in found:
+                columns = [
+                    'id',
+                    'state',
+                    'format',
+                    'rows',
+                    'bytes',
+                    'created',
+                    'closing',
+                    'sealed',
+                    'archived',
+                ]
+                values = [
+                    item.id.bytes,
+                    item.state,
+                    item.format,
+                    item.rows if item.state in ('sealed', 'archived') else None,
+                    item.size if item.state == 'sealed' else None,
+                    format_time(id_time(item.id)),
+                    stamp if item.state == 'closing' else None,
+                    stamp if item.state in ('sealed', 'archived') else None,
+                    stamp if item.state == 'archived' else None,
+                ]
+                for column, value in zip(
+                    info.stats, [item.bounds.get(c) for c in info.stats], strict=True
+                ):
+                    if value is not None:
+                        columns += list(bound_columns(column))
+                        values += list(value)
+                marks = ', '.join('?' * len(values))
+                inserted = self.index.execute(
+                    f'INSERT OR IGNORE INTO {name} ({", ".join(quote(c) for c in columns)}) '
+                    f'VALUES ({marks})',
+                    values,
+                )
+                if inserted.rowcount != 1:  # registered meanwhile
+                    continue
+                if item.stale_db:
+                    self._defer(f'{table}/{item.id}.db', now, info.grace)
+                added.append(item.id)
+            if not has_active:
+                new = id_floor(now) if info.rotation.schedule is not None else new_id(now)
+                inserted = self.index.execute(
+                    f'INSERT OR IGNORE INTO {name} (id, state, format, created) '
+                    "VALUES (?, 'active', 'sqlite', ?)",
+                    (new.bytes, stamp),
+                )
+                if inserted.rowcount != 1:
+                    raise HyperError(f'chunk {new} already exists in {table!r}')
+                added.append(new)
+        return sorted(added)
 
     def gc(self, table: str | None = None) -> list[Path]:
         """Delete deferred files whose time has passed."""
@@ -812,6 +1148,7 @@ class Site:
         removed = []
         for (relative,) in self.index.execute(query, params).fetchall():
             path = self.path / relative
+            self._chunks.discard(path)
             for suffix in ('', '-wal', '-shm'):
                 Path(f'{path}{suffix}').unlink(missing_ok=True)
             with immediate(self.index):
@@ -848,6 +1185,20 @@ class Site:
             broken = False
             if dirty:
                 report.dirty.append(chunk_id)
+            if state == 'archived' and dirty and repair:
+                # A rewrite that died after replacing the file: bounds from the file itself.
+                # Only safe when no rewrite of this chunk is running.
+                with closing(self._duckdb()) as duck:
+                    bounds, count = parquet_bounds(
+                        duck, chunk_path(self.path, table, chunk_id, 'parquet'), info
+                    )
+                with immediate(self.index):
+                    sets, params = _bounds_update(info, bounds)
+                    self.index.execute(
+                        f'UPDATE {name} SET {sets}, rows = ?, dirty = 0 WHERE id = ?',
+                        [*params, count, chunk_bytes],
+                    )
+                report.repaired.append(chunk_id)
             if state != 'sealed':
                 continue
             path = chunk_path(self.path, table, chunk_id)
@@ -857,7 +1208,7 @@ class Site:
             with closing(
                 sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
             ) as conn:
-                actual, _ = compute_bounds(conn, table, info.stats)
+                actual, _ = compute_bounds(conn, info)
             for position, column in enumerate(info.stats):
                 low, high, nulls = stored[3 * position : 3 * position + 3]
                 problem = self._outside(actual[column], (low, high, nulls))

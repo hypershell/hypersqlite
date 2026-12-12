@@ -25,6 +25,8 @@ __all__ = [
     'load_hyper',
     'tracking_ddl',
     'bound_columns',
+    'Column',
+    'table_columns',
     'SCHEMA_VERSION',
     'STATES',
     'FORMATS',
@@ -160,6 +162,30 @@ def declared_types(create_table: str, columns: tuple[str, ...]) -> dict[str, str
     finally:
         scratch.close()
     return {column: found[column] for column in columns}
+
+
+@dataclass(frozen=True)
+class Column:
+    """One column of a recorded CREATE TABLE."""
+
+    name: str
+    type: str  # declared type, upper case (STRICT: INT, INTEGER, REAL, TEXT, BLOB, ANY)
+    notnull: bool  # declared NOT NULL (a STRICT primary key always is)
+
+
+@lru_cache(maxsize=256)
+def table_columns(create_table: str) -> tuple[Column, ...]:
+    """Every column of a CREATE TABLE statement, in order, read by building it in memory."""
+    scratch = sqlite3.connect(':memory:')
+    try:
+        scratch.execute(create_table)
+        name = scratch.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchone()[0]
+        return tuple(
+            Column(row[1], row[2].upper(), bool(row[3]))
+            for row in scratch.execute(f'PRAGMA table_info({quote(name)})')
+        )
+    finally:
+        scratch.close()
 
 
 def bound_columns(column: str) -> tuple[str, str, str]:

@@ -3,7 +3,7 @@
 
 """Exceptions."""
 
-__all__ = ['HyperError', 'ArchivedChunkError']
+__all__ = ['HyperError', 'ArchivedChunkError', 'ChunkBusyError']
 
 
 class HyperError(Exception):
@@ -12,3 +12,7 @@ class HyperError(Exception):
 
 class ArchivedChunkError(HyperError):
     """A write was aimed at an archived (Parquet) chunk, which is read-only."""
+
+
+class ChunkBusyError(HyperError):
+    """A rewrite could not claim a chunk: it is not archived, or someone else holds it."""

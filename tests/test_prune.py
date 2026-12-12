@@ -12,7 +12,7 @@ import pytest
 from conftest import Clock, connect, insert, tracking
 
 from hypersqlite.ids import id_floor
-from hypersqlite.predicate import Atom, Col, normalize, prune_sql, row_sql
+from hypersqlite.predicate import Atom, Col, normalize, parquet_sql, prune_sql, row_sql
 from hypersqlite.site import Site
 
 STATS = ('id', 'x', 'y')
@@ -60,6 +60,34 @@ def test_time_between() -> None:
     assert params == [id_floor(t0), id_floor(t1)]
     sql, params = row_sql(pred, 'duckdb', key='id', key_value=lambda value: value)
     assert params == [id_floor(t0).bytes, id_floor(t1).bytes]
+
+
+def test_parquet_sql_pushes_only_exact_atoms() -> None:
+    types = {'id': 'BLOB', 'x': 'INTEGER', 'y': 'TEXT', 'z': 'REAL', 'a': 'ANY'}
+    key = uuid.uuid7()
+
+    def render(pred, collated: bool = False):
+        return parquet_sql(pred, key='id', types=types, collated=collated)
+
+    assert render(None) == ('TRUE', [])
+    assert render(Col('id') == key.bytes) == ('"id" = ?', [key])  # UUID in Parquet
+    assert render(Col('id') == b'short') == ('TRUE', [])
+    assert render(Col('id') == str(key)) == ('TRUE', [])  # text never equals a BLOB key
+    assert render(Col('x') < 5) == ('"x" < ?', [5])
+    assert render(Col('x') < 5.5) == ('TRUE', [])  # DuckDB would round large integers
+    assert render(Col('x') == '5') == ('TRUE', [])  # SQLite affinity, not DuckDB casting
+    assert render(Col('x') == True) == ('TRUE', [])  # noqa: E712
+    assert render(Col('z') >= 2) == ('"z" >= ?', [2.0])
+    assert render(Col('z') == float('nan')) == ('TRUE', [])
+    assert render(Col('y') == 'a') == ('"y" = ?', ['a'])
+    assert render(Col('y') == 'a', collated=True) == ('TRUE', [])
+    assert render(Col('a') == 1) == ('TRUE', [])
+    assert render(Col('missing') == 1) == ('TRUE', [])  # a column the file lacks
+    assert render(Col('y').is_null()) == ('"y" IS NULL', [])
+    assert render(Col('x').isin([1, 'a'])) == ('TRUE', [])
+    # NOT is pushed to the atoms first, so TRUE only ever widens the result.
+    sql, params = render(~((Col('x') == '5') & (Col('y') == 'b')))
+    assert sql == '(TRUE OR "y" != ?)' and params == ['b']
 
 
 def test_row_sql_matches_sqlite_semantics() -> None:
@@ -161,7 +189,7 @@ def test_test_mode_keeps_every_chunk(site: Site, chunks: list[uuid.UUID]) -> Non
         sql, params = plan.where()
         found = []
         for ref in plan.chunks:
-            with closing(ref.read_sqlite()) as conn:
+            with closing(ref.read()) as conn:
                 found += [r[0] for r in conn.execute(f'SELECT x FROM events WHERE {sql}', params)]
         return sorted(found)
 
@@ -174,9 +202,9 @@ def test_test_mode_keeps_every_chunk(site: Site, chunks: list[uuid.UUID]) -> Non
     assert 'off (test mode)' in full.explain()
 
 
-def test_read_sqlite_attaches_index(site: Site, chunks: list[uuid.UUID]) -> None:
+def test_read_attaches_index(site: Site, chunks: list[uuid.UUID]) -> None:
     ref = site.plan('events').chunks[0]
-    with closing(ref.read_sqlite()) as conn:
+    with closing(ref.read()) as conn:
         assert conn.execute('SELECT count(*) FROM idx."_hyper"').fetchone() == (1,)
         assert conn.execute('SELECT ts(id) FROM events LIMIT 1').fetchone()[0].endswith('Z')
         with pytest.raises(sqlite3.OperationalError):

@@ -36,7 +36,7 @@ def test_rotation_by_size(site: Site, events) -> None:
     total = 0
     for row in rows:
         ref = site.plan('events').chunks[[r['id'] for r in rows].index(row['id'])]
-        with closing(ref.read_sqlite()) as conn:
+        with closing(ref.read()) as conn:
             counts = conn.execute('SELECT x, count(*) FROM events GROUP BY x').fetchall()
         assert all(count == 10 for _, count in counts)
         total += sum(count for _, count in counts)
@@ -114,7 +114,7 @@ def test_two_sites_size_rotation(tmp_path, clock: Clock) -> None:
             assert len(states(first)) > 2
             total = 0
             for ref in first.plan('events').chunks:
-                with closing(ref.read_sqlite()) as conn:
+                with closing(ref.read()) as conn:
                     total += conn.execute('SELECT count(*) FROM events').fetchone()[0]
             assert total == 100
 

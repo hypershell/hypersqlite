@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Property: pruned chunk scans return exactly what one plain table returns."""
+"""Property: pruned chunk scans return exactly what one plain table returns.
+
+The scenario seals, writes late, archives some chunks, and rewrites one of them; scans read
+archived chunks with the predicate pushed down to DuckDB.
+"""
 
 import uuid
 from contextlib import closing
@@ -9,7 +13,7 @@ from typing import Any
 
 import pytest
 from conftest import EVENTS, Clock, connect, create_events, insert, tracking
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
 from hypersqlite.predicate import Atom, Col, Pred, row_sql
@@ -65,7 +69,7 @@ def scan(site: Site, pred: Pred, prune: bool) -> list[bytes]:
     sql, params = plan.where()
     found: list[bytes] = []
     for ref in plan.chunks:
-        with closing(ref.read_sqlite()) as conn:
+        with closing(ref.read(pred)) as conn:  # archived chunks load what may match
             found += [r[0] for r in conn.execute(f'SELECT id FROM events WHERE {sql}', params)]
     return sorted(found)
 
@@ -108,6 +112,37 @@ def test_pruned_scans_match_plain_table(
                 with site.write_chunk('events', chunk_id) as conn:
                     conn.execute(mirror, (key, *row))
                 plain.execute(mirror, (key, *row))
+        if data.draw(st.integers(0, 3)):  # mostly seal the rest, so there is more to archive
+            site.seal_due('events')
+        clean = [
+            uuid.UUID(bytes=r['id'])
+            for r in tracking(site)
+            if r['state'] == 'sealed' and r['dirty'] == 0
+        ]
+        archived = [chunk_id for chunk_id in clean if data.draw(st.booleans())]
+        for chunk_id in archived:
+            site.archive('events', chunk_id)
+        event('archived and rewrote' if archived else 'nothing archived')
+        if archived:  # thaw, edit, freeze one of them
+            chunk_id = data.draw(st.sampled_from(archived))
+            with site.rewrite('events', chunk_id) as conn:
+                held = [r[0] for r in conn.execute('SELECT id FROM events ORDER BY id')]
+                for key, x, y in data.draw(
+                    st.lists(st.tuples(st.sampled_from(held), xs, ys), max_size=3)
+                    if held
+                    else st.just([])
+                ):
+                    conn.execute('UPDATE events SET x = ?, y = ? WHERE id = ?', (x, y, key))
+                    plain.execute('UPDATE events SET x = ?, y = ? WHERE id = ?', (x, y, key))
+                if held and data.draw(st.booleans()):
+                    gone = data.draw(st.sampled_from(held))
+                    conn.execute('DELETE FROM events WHERE id = ?', (gone,))
+                    plain.execute('DELETE FROM events WHERE id = ?', (gone,))
+                for row in data.draw(st.lists(rows, max_size=2)):
+                    key = uuid.uuid7().bytes
+                    conn.execute(mirror, (key, *row))
+                    plain.execute(mirror, (key, *row))
+                    keys.append(key)
         for pred in data.draw(st.lists(predicates(keys), min_size=1, max_size=8)):
             sql, params = row_sql(pred)
             expected = sorted(

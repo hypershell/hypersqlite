@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import uuid
-from collections.abc import Sequence
+from collections import Counter, OrderedDict
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from hypersqlite.catalog import HyperInfo, immediate, quote
+from hypersqlite.catalog import HyperInfo, immediate, quote, table_columns
 from hypersqlite.ids import register_functions
 
 __all__ = [
@@ -25,6 +28,7 @@ __all__ = [
     'read_bounds',
     'meta_state',
     'Bounds',
+    'ChunkCache',
 ]
 
 EXTENSIONS = {'sqlite': '.db', 'parquet': '.pq'}
@@ -103,20 +107,34 @@ def live_size(conn: sqlite3.Connection) -> int:
     return (pages - free) * size
 
 
-def compute_bounds(
-    conn: sqlite3.Connection, table: str, columns: Sequence[str]
-) -> tuple[Bounds, int]:
-    """Exact min, max, and NULL count per column, plus the row count."""
-    name = quote(table)
-    bounds: Bounds = {}
-    for column in columns:
+def compute_bounds(conn: sqlite3.Connection, info: HyperInfo) -> tuple[Bounds, int]:
+    """Exact min, max, and NULL count per stats column, plus the row count.
+
+    One scan of the table computes every column but the key; the key's bounds come from its
+    primary-key index (two separate statements, each answered in microseconds). Columns
+    declared NOT NULL, and the key, record 0 NULLs without counting (E7).
+    """
+    name = quote(info.name)
+    notnull = {column.name for column in table_columns(info.ddl[0]) if column.notnull}
+    others = [column for column in info.stats if column != info.key]
+    parts = ['count(*)']
+    for column in others:
         col = quote(column)
-        low = conn.execute(f'SELECT min({col}) FROM {name}').fetchone()[0]
-        high = conn.execute(f'SELECT max({col}) FROM {name}').fetchone()[0]
-        nulls = conn.execute(f'SELECT count(*) FROM {name} WHERE {col} IS NULL').fetchone()[0]
-        bounds[column] = (low, high, nulls)
-    rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
-    return bounds, rows
+        parts += [f'min({col})', f'max({col})']
+        if column not in notnull:
+            parts.append(f'count(*) - count({col})')
+    values = iter(conn.execute(f'SELECT {", ".join(parts)} FROM {name}').fetchone())
+    rows = next(values)
+    found: Bounds = {}
+    for column in others:
+        low, high = next(values), next(values)
+        found[column] = (low, high, 0 if column in notnull else next(values))
+    if info.key in info.stats:
+        key = quote(info.key)
+        low = conn.execute(f'SELECT min({key}) FROM {name}').fetchone()[0]
+        high = conn.execute(f'SELECT max({key}) FROM {name}').fetchone()[0]
+        found[info.key] = (low, high, 0)
+    return {column: found[column] for column in info.stats}, rows
 
 
 def _literal(text: str) -> str:
@@ -162,7 +180,7 @@ def seal(conn: sqlite3.Connection, info: HyperInfo) -> int:
             'CREATE TABLE IF NOT EXISTS _bounds '
             '(col TEXT PRIMARY KEY, lo, hi, nulls INTEGER NOT NULL)'
         )
-        bounds, rows = compute_bounds(conn, info.name, info.stats)
+        bounds, rows = compute_bounds(conn, info)
         conn.executemany(
             'INSERT OR REPLACE INTO _bounds (col, lo, hi, nulls) VALUES (?, ?, ?, ?)',
             [(column, *values) for column, values in bounds.items()],
@@ -176,7 +194,7 @@ def seal(conn: sqlite3.Connection, info: HyperInfo) -> int:
 def rebound(conn: sqlite3.Connection, info: HyperInfo) -> None:
     """Recompute _bounds exactly (a repair); the chunk must already be sealed."""
     with immediate(conn):
-        bounds, _ = compute_bounds(conn, info.name, info.stats)
+        bounds, _ = compute_bounds(conn, info)
         conn.executemany(
             'INSERT OR REPLACE INTO _bounds (col, lo, hi, nulls) VALUES (?, ?, ?, ?)',
             [(column, *values) for column, values in bounds.items()],
@@ -191,3 +209,85 @@ def read_bounds(conn: sqlite3.Connection) -> Bounds | None:
         row[0]: (row[1], row[2], row[3])
         for row in conn.execute('SELECT col, lo, hi, nulls FROM _bounds')
     }
+
+
+class ChunkCache:
+    """Open chunk write connections, kept per thread and closed least recently used first.
+
+    Opening and closing a chunk costs far more than one small write (E6), so the write paths
+    borrow connections from here. Every connection is stdlib sqlite3, so closing one never
+    drops locks another connection in the process relies on (SQLite tracks them per file).
+    A connection in use (borrowed and not yet returned) is never closed by eviction.
+    """
+
+    def __init__(self, size: int = 32, *, busy_timeout: float = 30.0) -> None:
+        if size < 1:
+            raise ValueError(f'the chunk cache needs room for one connection, not {size}')
+        self.size = size
+        self.busy_timeout = busy_timeout
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._caches: list[OrderedDict[Path, sqlite3.Connection]] = []
+
+    def _entries(self) -> tuple[OrderedDict[Path, sqlite3.Connection], Counter[Path]]:
+        entries = getattr(self._local, 'entries', None)
+        if entries is None:
+            entries = self._local.entries = OrderedDict()
+            self._local.busy = Counter()
+            with self._lock:
+                self._caches.append(entries)
+        return entries, self._local.busy
+
+    @contextmanager
+    def use(self, path: Path, info: HyperInfo, chunk_id: uuid.UUID) -> Iterator[sqlite3.Connection]:
+        """Borrow this thread's connection to a chunk, opening (and creating) it if needed.
+
+        If the body raises, the connection is closed once no one else in this thread holds it,
+        so a connection left in an unknown state is never handed out again.
+        """
+        entries, busy = self._entries()
+        conn = entries.get(path)
+        if conn is None:
+            conn = open_chunk(path, info, chunk_id, busy_timeout=self.busy_timeout)
+            entries[path] = conn
+        else:
+            entries.move_to_end(path)
+        busy[path] += 1
+        failed = False
+        try:
+            yield conn
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            busy[path] -= 1
+            if busy[path] == 0:
+                del busy[path]
+                if failed:
+                    self.discard(path)
+            self._trim(entries, busy)
+
+    def _trim(self, entries: OrderedDict[Path, sqlite3.Connection], busy: Counter[Path]) -> None:
+        for path in list(entries):
+            if len(entries) <= self.size:
+                break
+            if path not in busy:
+                entries.pop(path).close()
+
+    def discard(self, path: Path) -> None:
+        """Close this thread's connection to a file, unless it is in use."""
+        entries, busy = self._entries()
+        if path in entries and path not in busy:
+            entries.pop(path).close()
+
+    def __len__(self) -> int:
+        return len(self._entries()[0])
+
+    def close(self) -> None:
+        """Close every cached connection, in every thread (the site is shutting down)."""
+        with self._lock:
+            caches, self._caches = self._caches, []
+        for entries in caches:
+            while entries:
+                entries.popitem()[1].close()
+        self._local = threading.local()

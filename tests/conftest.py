@@ -61,13 +61,9 @@ def close_connections() -> Iterator[None]:
 
 
 def extension_directory() -> str | None:
-    """Where the DuckDB sqlite extension is installed, or None to skip DuckDB tests."""
+    """A DuckDB extension directory, if one is set. Nothing loads an extension any more,
+    so DuckDB tests never need it; it is passed through so DuckDB never looks elsewhere."""
     return os.environ.get('HYPERSQLITE_DUCKDB_EXTENSIONS')
-
-
-needs_duckdb = pytest.mark.skipif(
-    extension_directory() is None, reason='HYPERSQLITE_DUCKDB_EXTENSIONS is not set'
-)
 
 
 @pytest.fixture

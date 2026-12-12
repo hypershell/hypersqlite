@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import math
 import uuid
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -25,6 +26,7 @@ __all__ = [
     'prune_sql',
     'bounds_sql',
     'row_sql',
+    'parquet_sql',
     'CANDIDATE',
 ]
 
@@ -260,8 +262,26 @@ def prune_sql(pred: Pred | None, stats: Collection[str]) -> Rendered:
 
 
 def duckdb_key(value: Any) -> Any:
-    """How a key value is passed to DuckDB. The seam an experiment will settle."""
+    """How a key value is passed to DuckDB: a UUID (the key in a Parquet chunk is UUID, E3)."""
     return as_uuid(value)
+
+
+def _row_atom(atom: Atom, values: list[Any]) -> Rendered:
+    """One atom on the rows of a chunk, with its values already converted."""
+    col = quote(atom.column)
+    match atom.op:
+        case '=' | '!=' | '<' | '<=' | '>' | '>=':
+            return f'{col} {atom.op} ?', values
+        case 'between' | 'not between':
+            return f'({col} {atom.op.upper()} ? AND ?)', values
+        case 'in' | 'not in':
+            if not values:
+                return ('FALSE' if atom.op == 'in' else 'TRUE'), []
+            marks = ', '.join('?' * len(values))
+            return f'{col} {atom.op.upper()} ({marks})', values
+        case 'is null' | 'is not null':
+            return f'{col} {atom.op.upper()}', []
+    raise ValueError(f'unknown operator {atom.op!r}')
 
 
 def row_sql(
@@ -286,21 +306,64 @@ def row_sql(
             return key_value(as_blob(value))
         return _sqlite_value(value)
 
+    return _render(
+        normalize(pred), lambda atom: _row_atom(atom, [convert(atom, v) for v in atom.values])
+    )
+
+
+_UNSAFE = object()
+EXACT_FLOAT_INT = 1 << 53
+
+
+def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: bool) -> Any:
+    """A value DuckDB compares on a Parquet column exactly as SQLite does, or _UNSAFE."""
+    if isinstance(value, bool):
+        return _UNSAFE  # SQLite binds 1/0, DuckDB a BOOLEAN
+    if is_key:  # UUID in Parquet: 16-byte values compare as unsigned bytes (E3)
+        if isinstance(value, uuid.UUID):
+            return value
+        if isinstance(value, bytes | bytearray | memoryview) and len(value) == 16:
+            return as_uuid(value)
+        return _UNSAFE
+    match declared:
+        case 'INT' | 'INTEGER' if isinstance(value, int):
+            return value
+        case 'REAL' if isinstance(value, float) and not math.isnan(value):
+            return value
+        case 'REAL' if isinstance(value, int) and abs(value) <= EXACT_FLOAT_INT:
+            return float(value)
+        case 'TEXT' if isinstance(value, str) and not collated:
+            return value
+        case 'BLOB' if isinstance(value, bytes | bytearray | memoryview):
+            return bytes(value)
+        case 'BLOB' if isinstance(value, uuid.UUID):
+            return value.bytes
+    return _UNSAFE
+
+
+def parquet_sql(
+    pred: Pred | None, *, key: str, types: Mapping[str, str], collated: bool = False
+) -> Rendered:
+    """A DuckDB filter for a Parquet chunk that keeps every row `pred` matches in SQLite.
+
+    It may keep more. An atom is pushed down only when its column is in `types` (declared
+    type by column, for the columns the file holds) and every value is one DuckDB compares
+    exactly as SQLite would (same storage class, no collation); every other atom becomes TRUE.
+    On a predicate with NOT pushed down to the atoms, that only widens the result, so the
+    SQLite-dialect predicate run afterwards on the loaded rows gives the exact answer.
+    """
+    if pred is None:
+        return 'TRUE', []
+
     def atom(atom: Atom) -> Rendered:
-        col = quote(atom.column)
-        values = [convert(atom, value) for value in atom.values]
-        match atom.op:
-            case '=' | '!=' | '<' | '<=' | '>' | '>=':
-                return f'{col} {atom.op} ?', values
-            case 'between' | 'not between':
-                return f'({col} {atom.op.upper()} ? AND ?)', values
-            case 'in' | 'not in':
-                if not values:
-                    return ('FALSE' if atom.op == 'in' else 'TRUE'), []
-                marks = ', '.join('?' * len(values))
-                return f'{col} {atom.op.upper()} ({marks})', values
-            case 'is null' | 'is not null':
-                return f'{col} {atom.op.upper()}', []
-        raise ValueError(f'unknown operator {atom.op!r}')
+        declared = types.get(atom.column)
+        if declared is None:
+            return 'TRUE', []
+        values = [
+            _parquet_value(value, declared, atom.column == key, collated) for value in atom.values
+        ]
+        if any(value is _UNSAFE for value in values):
+            return 'TRUE', []
+        return _row_atom(atom, values)
 
     return _render(normalize(pred), atom)

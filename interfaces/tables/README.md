@@ -1,6 +1,6 @@
 # HyperSQLite: the "tables" interface
 
-> **Addendum (replica ruling).** Every chunk now keeps its `.db`, and Parquet is a replica behind `.duckdb()`. [replicas.md](replicas.md) supersedes what this proposal says about archiving, `ArchivedChunkError`, `rewrite` and question 5. `proto.py`, `commands.py` (`db warm` in place of `db archive`) and the examples now run on that engine; the prose here is rewritten as phase 3 documentation.
+> **Addendum (replica ruling).** Every chunk now keeps its `.db`, and Parquet is a replica behind `.duckdb()`. [replicas.md](replicas.md) supersedes what this proposal says about archiving, `ArchivedChunkError`, `rewrite` and question 5. The prototype has since become the library (`src/hypersqlite/tables.py` and `commands.py`), with the gate's rulings applied: stats are opt-in (`stats=[...]`, not `no_stats`), `columnar_after` replaces `archive_age`, writes to tracking rows are refused rather than warned, and there is no background maintenance thread. The worked examples are in `examples/` at the top of the repo. This folder is the phase 2 proposal as the gate read it.
 
 A table handle carries everything about one table: its columns, its policies, its writes and its
 plans. There are no record classes and no query builder. You write SQL; the handle tells you which

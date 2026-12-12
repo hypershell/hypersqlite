@@ -35,6 +35,7 @@ from hypersqlite.catalog import (
     load_hyper,
     open_index,
     quote,
+    registration,
     tracking_ddl,
 )
 from hypersqlite.chunk import (
@@ -52,11 +53,14 @@ from hypersqlite.chunk import (
     replica_version,
     seal,
 )
-from hypersqlite.errors import HyperError
+from hypersqlite.errors import HyperError, IdRangeError
 from hypersqlite.ids import (
+    MILLISECOND,
+    IdMinter,
     as_blob,
     as_uuid,
     format_time,
+    id_after,
     id_floor,
     id_time,
     new_id,
@@ -73,6 +77,9 @@ __all__ = ['Site', 'Writer', 'ChunkRef', 'Plan', 'CheckReport', 'DropReport', 'C
 
 INDEX = 'index.db'
 RETRIES = 10
+ID_TOLERANCE = 300.0  # seconds: the default for how far from now an inserted id may lie
+LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
+ID_GUARD = 'hypersqlite: an inserted id lies outside the table id tolerance'
 CACHE_SIZE = 32
 HOST = socket.gethostname()
 
@@ -120,6 +127,19 @@ def _swap_active(
     )
     if added.rowcount != 1:
         raise HyperError(f'chunk {new} already exists in {table!r}')
+
+
+def _size_successor(conn: sqlite3.Connection, info: HyperInfo, now: datetime) -> uuid.UUID:
+    """The id for the chunk after a size-rotated one: fresh, and after every id it holds.
+
+    Rows minted in the old chunk's last millisecond can sort after a fresh id at the same
+    time; naming the new chunk after the largest keeps chunk ids in the order of their rows.
+    """
+    fresh = new_id(now)
+    (top,) = conn.execute(f'SELECT max({quote(info.key)}) FROM {quote(info.name)}').fetchone()
+    if top is not None and fresh.bytes <= top:
+        return id_after(top)
+    return fresh
 
 
 def _belongs(meta: dict[str, Any], table: str, chunk_id: uuid.UUID) -> bool:
@@ -388,7 +408,8 @@ class Writer:
             if info.rotation.schedule is not None:
                 new = id_floor(self._boundary(now))
             else:
-                new = new_id(now)
+                with self._chunk() as conn:
+                    new = _size_successor(conn, info, now)
             stamp = format_time(now)
             _swap_active(self.index, self.table, row[0], new, stamp)
         self._version = version
@@ -403,12 +424,42 @@ class Writer:
         self._rotate()
         return self.active != seen
 
+    def _guard(self, conn: sqlite3.Connection, now: datetime | None) -> None:
+        """Arm (at now) or disarm (None) the check that inserted ids lie near now.
+
+        A TEMP trigger on the chunk connection compares each new key with a window held in a
+        TEMP table, in C: an id outside it aborts the statement. Disarmed (a NULL window), the
+        trigger passes everything, so other users of the cached connection are unaffected.
+        """
+        assert self.info is not None
+        if now is None:
+            conn.execute('UPDATE temp._hsq_window SET low = NULL, high = NULL')
+            return
+        key, name = quote(self.info.key), quote(self.table)
+        conn.execute('CREATE TEMP TABLE IF NOT EXISTS _hsq_window (low BLOB, high BLOB)')
+        conn.execute(
+            f'CREATE TEMP TRIGGER IF NOT EXISTS _hsq_ids BEFORE INSERT ON main.{name} '
+            f'WHEN NEW.{key} < (SELECT low FROM temp._hsq_window) '
+            f'OR NEW.{key} >= (SELECT high FROM temp._hsq_window) '
+            f"BEGIN SELECT RAISE(ABORT, '{ID_GUARD}'); END"
+        )
+        tolerance = timedelta(seconds=self.info.id_tolerance)
+        window = (id_floor(now - tolerance).bytes, id_floor(now + tolerance + MILLISECOND).bytes)
+        if conn.execute('UPDATE temp._hsq_window SET low = ?, high = ?', window).rowcount == 0:
+            conn.execute('INSERT INTO temp._hsq_window VALUES (?, ?)', window)
+
     @contextmanager
     def insert(self) -> Iterator[sqlite3.Connection]:
-        """The active chunk's connection inside BEGIN IMMEDIATE; commits on exit."""
+        """The active chunk's connection inside BEGIN IMMEDIATE; commits on exit.
+
+        Rows are routed by arrival: they land in the active chunk whatever their id. An id
+        further from now than the table's id_tolerance raises IdRangeError and nothing of the
+        transaction is kept.
+        """
         for _ in range(RETRIES):
+            now = self.site.clock()
             self._refresh()
-            if self._due(self.site.clock()):
+            if self._due(now):
                 self._rotate()
             with self._chunk() as conn:
                 conn.execute('BEGIN IMMEDIATE')
@@ -417,7 +468,21 @@ class Writer:
                     self._version = None
                     continue
                 try:
-                    yield conn
+                    self._guard(conn, now)
+                    try:
+                        yield conn
+                    finally:
+                        self._guard(conn, None)
+                except sqlite3.IntegrityError as error:
+                    conn.execute('ROLLBACK')
+                    if ID_GUARD in str(error):
+                        raise IdRangeError(
+                            f'an id inserted into {self.table!r} lies more than '
+                            f'{timedelta(seconds=self.info.id_tolerance)} from '  # type: ignore[union-attr]
+                            f'{format_time(now)}; the library mints ids for you (rows are '
+                            f'routed by arrival)'
+                        ) from error
+                    raise
                 except BaseException:
                     conn.execute('ROLLBACK')
                     raise
@@ -457,6 +522,8 @@ class Site:
         self._indexes = [index]
         self._indexes_lock = threading.Lock()
         self.routes: dict[uuid.UUID, str] = {}  # the conversion route of each replica built
+        self.new_id = IdMinter(clock)  # keys for new rows, at the site's clock
+        self._owner = f'{HOST}:{os.getpid()}:{uuid.uuid4().hex[:12]}'  # for leases
 
     @classmethod
     def open(
@@ -598,12 +665,14 @@ class Site:
         key: str = 'id',
         grace: Duration = '60s',
         columnar_after: Duration | None = None,
+        id_tolerance: Duration = ID_TOLERANCE,
     ) -> HyperInfo:
         """Turn an ordinary STRICT table in index.db into a hyper table.
 
         Stats are opt-in: the key always carries them, other columns only when named.
         `columnar_after` builds a sealed chunk's replica ahead of time once its newest row is
-        that old (None: replicas are built only when a session needs them).
+        that old (None: replicas are built only when a session needs them). `id_tolerance` is
+        how far from now an inserted id may lie (default five minutes).
         """
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', table):
             raise ValueError(f'hyper table names are letters, digits and _: {table!r}')
@@ -656,6 +725,7 @@ class Site:
             stats=tuple(chosen),
             grace=_seconds(grace),
             columnar_after=None if columnar_after is None else _seconds(columnar_after),
+            id_tolerance=_seconds(id_tolerance),
             schema_version=SCHEMA_VERSION,
             ddl=(create, *indexes),
             created=format_time(now),
@@ -681,7 +751,8 @@ class Site:
                 os.replace(temp, final)
                 idx.execute(
                     'INSERT INTO "_hyper" (name, key, rotation, stats, grace, columnar_after, '
-                    'schema_version, ddl, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'id_tolerance, schema_version, ddl, created) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         table,
                         key,
@@ -689,6 +760,7 @@ class Site:
                         json.dumps(list(chosen)),
                         info.grace,
                         info.columnar_after,
+                        info.id_tolerance,
                         SCHEMA_VERSION,
                         json.dumps(list(info.ddl)),
                         info.created,
@@ -723,6 +795,13 @@ class Site:
                 (None if age is None else _seconds(age), table),
             )
 
+    def set_id_tolerance(self, table: str, tolerance: Duration) -> None:
+        """Change how far from now an inserted id may lie."""
+        with immediate(self.index):
+            self.index.execute(
+                'UPDATE "_hyper" SET id_tolerance = ? WHERE name = ?', (_seconds(tolerance), table)
+            )
+
     # ---------------------------------------------------------------- writing
 
     def writer(self, table: str) -> Writer:
@@ -749,7 +828,11 @@ class Site:
             ).fetchone()
             if row is None:
                 raise HyperError(f'hyper table {table!r} has no active chunk')
-            new = id_floor(now) if info.rotation.schedule is not None else new_id(now)
+            if info.rotation.schedule is not None:
+                new = id_floor(now)
+            else:
+                with self._chunk(info, as_uuid(row[0])) as conn:
+                    new = _size_successor(conn, info, now)
             _swap_active(self.index, table, row[0], new, stamp)
         return new
 
@@ -971,11 +1054,16 @@ class Site:
             state, dirty, now_version, _ = self._chunk_row(table, chunk_id)
             if state != 'sealed' or dirty or now_version != version:
                 return None
+            exact = None
+            if version > 0:  # written since the seal: bounds only widened; recompute them
+                with closing(sqlite3.connect(chunk_uri(copy, 'ro'), uri=True)) as conn:
+                    exact, _ = compute_bounds(conn, info)
             metadata = {
                 'table': table,
                 'chunk': str(chunk_id),
                 'version': version,
                 'schema_version': info.schema_version,
+                'registration': registration(info),
             }
             with closing(self._duckdb()) as duck:
                 _rows, route = convert(
@@ -989,10 +1077,11 @@ class Site:
             (previous,) = self.index.execute(
                 f'SELECT replica FROM {name} WHERE id = ?', (chunk_id.bytes,)
             ).fetchone() or (None,)
+            sets, params = _bounds_update(info, exact or {})
             recorded = self.index.execute(
-                f'UPDATE {name} SET replica = ?, replicated = ? WHERE id = ? AND version = ? '
-                "AND state = 'sealed' AND dirty = 0",
-                (version, format_time(now), chunk_id.bytes, version),
+                f'UPDATE {name} SET replica = ?, replicated = ?{", " + sets if sets else ""} '
+                "WHERE id = ? AND version = ? AND state = 'sealed' AND dirty = 0",
+                (version, format_time(now), *params, chunk_id.bytes, version),
             )
             if recorded.rowcount == 1 and previous is not None and previous != version:
                 old = replica_path(self.path, table, chunk_id, previous)
@@ -1055,6 +1144,65 @@ class Site:
             )
         ]
         return [chunk_id for chunk_id in due if self.refresh(table, chunk_id) is not None]
+
+    # ---------------------------------------------------------------- maintenance
+
+    @contextmanager
+    def lease(
+        self, name: str = 'maintain', *, ttl: Duration = LEASE_TTL, keep: bool = False
+    ) -> Iterator[bool]:
+        """Try to hold a named lease in index.db; yields whether this site object holds it.
+
+        A lease is free when no one holds it, when this site object does, or when the holder's
+        expiry has passed (a process that died holding it). Unless `keep`, it is given back on
+        exit; a kept lease is renewed by the next call and lapses `ttl` after it.
+        """
+        now = self.clock()
+        expires = format_time(now + timedelta(seconds=_seconds(ttl)))
+        with immediate(self.index):
+            row = self.index.execute(
+                'SELECT owner, expires FROM "_lease" WHERE name = ?', (name,)
+            ).fetchone()
+            held = row is None or row[0] == self._owner or parse_time(row[1]) <= now
+            if held:
+                self.index.execute(
+                    'INSERT OR REPLACE INTO "_lease" (name, owner, expires) VALUES (?, ?, ?)',
+                    (name, self._owner, expires),
+                )
+        try:
+            yield held
+        finally:
+            if held and not keep:
+                with immediate(self.index):
+                    self.index.execute(
+                        'DELETE FROM "_lease" WHERE name = ? AND owner = ?', (name, self._owner)
+                    )
+
+    def hyper_tables(self) -> list[str]:
+        """The names of every hyper table, sorted."""
+        return [row[0] for row in self.index.execute('SELECT name FROM "_hyper" ORDER BY name')]
+
+    def maintain(
+        self, tables: Iterable[str] | None = None, *, keep_lease: bool = False
+    ) -> dict[str, Any] | None:
+        """One maintenance pass, under the `maintain` lease; None if another process holds it.
+
+        Per hyper table: rotate what is due (an idle schedule table never rotates on the
+        insert path), seal what grace allows, and warm the replicas columnar_after makes due.
+        Then collect deferred files. Returns what it did per table, plus 'gc'.
+        """
+        with self.lease('maintain', keep=keep_lease) as held:
+            if not held:
+                return None
+            report: dict[str, Any] = {}
+            for table in self.hyper_tables() if tables is None else list(tables):
+                report[table] = {
+                    'rotated': self.rotate_due(table),
+                    'sealed': self.seal_due(table),
+                    'warmed': self.warm_due(table),
+                }
+            report['gc'] = self.gc()
+            return report
 
     # ---------------------------------------------------------------- retention
 
@@ -1126,7 +1274,8 @@ class Site:
         with immediate(self.index):
             self.index.execute(
                 'INSERT OR IGNORE INTO "_hyper" (name, key, rotation, stats, grace, '
-                'columnar_after, schema_version, ddl, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'columnar_after, id_tolerance, schema_version, ddl, created) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     table,
                     newest['key'],
@@ -1134,6 +1283,7 @@ class Site:
                     json.dumps(newest['stats']),
                     newest['grace'],
                     newest['columnar_after'],
+                    newest.get('id_tolerance', ID_TOLERANCE),
                     newest['schema_version'],
                     json.dumps(newest['ddl']),
                     newest['created'],

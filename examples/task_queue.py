@@ -3,20 +3,18 @@
 
 """Worked example 1: a task queue.
 
-Runs against the prototype (interfaces/tables/proto.py). Every result is checked against a
-plain single-file SQLite database that receives the same writes. Data is invented.
+Every result is checked against a plain single-file SQLite database that
+receives the same writes. Data is invented.
 """
 
 import random
 import sqlite3
-import sys
 import tempfile
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import proto as hypersqlite  # noqa: E402 - the prototype stands in for the package
+import hypersqlite
 
 SCHEMA = """
 CREATE TABLE client (name TEXT PRIMARY KEY, host TEXT NOT NULL, registered TEXT NOT NULL) STRICT;
@@ -55,9 +53,9 @@ def main(folder: Path) -> None:
     oracle = sqlite3.connect(folder / 'oracle.db', isolation_level=None)
     oracle.executescript(SCHEMA)
 
-    # 1. A new site, both tables, three clients, task made hyper. maintain=False keeps the
-    #    run repeatable; a real service leaves the default, a background maintenance thread.
-    store = hypersqlite.Store(folder / 'site', clock=clock, maintain=False)
+    # 1. A new site, both tables, three clients, task made hyper with stats on the columns
+    #    reads filter by. Nothing runs in the background: maintenance is called below.
+    store = hypersqlite.Store(folder / 'site', clock=clock)
     store.index.executescript(SCHEMA)
     clients = store.table('client')
     rows = [
@@ -67,7 +65,7 @@ def main(folder: Path) -> None:
     clients.insert(rows)
     oracle.executemany('INSERT INTO client VALUES (:name, :host, :registered)', rows)
     tasks = store.table('task')
-    policy = tasks.make_hyper('64K', no_stats=['command'])
+    policy = tasks.make_hyper('64K', stats=['client', 'status', 'submitted', 'exit_code'])
     print(f'task is hyper: rotation {policy.rotation}, stats on {", ".join(policy.stats)}')
 
     # 2. 3,000 tasks in batches of 100; the library mints the ids.

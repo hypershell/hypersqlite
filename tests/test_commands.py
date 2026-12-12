@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The `db` command group mounted in an application, and the MaintainedDatabase mixin."""
+
+from typing import Any
+
+import pytest
+from cmdkit.app import Application, ApplicationGroup
+from conftest import Clock
+
+from hypersqlite import Store
+from hypersqlite.commands import Database, DbCommand, MaintainedDatabase
+
+SCHEMA = 'CREATE TABLE task (id BLOB PRIMARY KEY, status TEXT NOT NULL) STRICT'
+PASSES: list[Any] = []
+
+
+class Serve(Application, MaintainedDatabase):
+    """Serve tasks, maintaining the site as it goes."""
+
+    name = 'serve'
+
+    def run(self) -> None:
+        tasks = self.store.table('task')
+        for _ in range(3):
+            tasks.insert([{'status': 'queued'}])
+            PASSES.append(self.maintain())
+
+
+class App(ApplicationGroup):
+    """A small application."""
+
+    name = 'app'
+    config_files = ()
+    commands = (Serve, DbCommand)
+
+
+@pytest.fixture
+def site(tmp_path, clock: Clock, monkeypatch) -> dict[str, str]:
+    with Store(tmp_path / 'site', clock=clock) as store:
+        store.index.execute(SCHEMA)
+        store.table('task').make_hyper('@hourly', grace='0s')
+    monkeypatch.setattr(Database, 'database_clock', clock)
+    PASSES.clear()
+    return {'APP_DATABASE_PATH': str(tmp_path / 'site')}
+
+
+def test_maintain_runs_at_most_once_an_interval(site: dict[str, str]) -> None:
+    assert App.main(['serve'], environ=site) == 0
+    assert PASSES[0] is not None and PASSES[1:] == [None, None]
+    assert PASSES[0]['task']['rotated'] is False
+
+
+def test_no_maintain_leaves_it_to_db_maintain(site: dict[str, str], capsys) -> None:
+    assert App.main(['serve', '--no-maintain'], environ=site) == 0
+    assert PASSES == [None, None, None]
+    assert App.main(['db', 'maintain'], environ=site) == 0
+    assert 'task: rotated 0, sealed 0, warmed 0' in capsys.readouterr().out
+
+
+def test_the_lease_is_given_back(site: dict[str, str], clock: Clock, tmp_path) -> None:
+    assert App.main(['serve'], environ=site) == 0
+    with Store(tmp_path / 'site', clock=clock) as store, store.lease() as held:
+        assert held
+
+
+def test_check_and_warm(site: dict[str, str], clock: Clock, capsys) -> None:
+    assert App.main(['serve', '--no-maintain'], environ=site) == 0
+    clock.advance(hours=2)
+    assert App.main(['db', 'maintain'], environ=site) == 0
+    assert App.main(['db', 'check'], environ=site) == 0
+    assert App.main(['db', 'warm', 'task'], environ=site) == 0
+    out = capsys.readouterr().out
+    assert 'task: ok' in out and 'task: warmed 0' in out  # no columnar_after
+    assert App.main(['db', 'warm', 'nope'], environ=site) != 0

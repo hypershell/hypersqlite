@@ -3,7 +3,7 @@
 
 """Exceptions."""
 
-__all__ = ['HyperError', 'NotExactError', 'LeaseHeldError']
+__all__ = ['HyperError', 'NotExactError', 'IdRangeError', 'PlanMismatchError']
 
 
 class HyperError(Exception):
@@ -14,5 +14,9 @@ class NotExactError(HyperError):
     """A predicate has a part DuckDB would not evaluate exactly as SQLite does."""
 
 
-class LeaseHeldError(HyperError):
-    """Another process holds the maintenance lease."""
+class IdRangeError(HyperError):
+    """An inserted id lies further from now than the table's id tolerance allows."""
+
+
+class PlanMismatchError(HyperError):
+    """Plan.verify found that the pruned read and the full read disagree."""

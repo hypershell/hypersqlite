@@ -7,11 +7,15 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
+import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 __all__ = [
     'new_id',
+    'id_after',
+    'IdMinter',
     'id_floor',
     'id_time',
     'as_blob',
@@ -35,6 +39,53 @@ def new_id(when: datetime | None = None) -> uuid.UUID:
         return uuid.uuid7()
     random = secrets.randbits(74)  # 12 bits of rand_a, 62 of rand_b
     return uuid.UUID(int=id_floor(when).int | (random >> 62) << 64 | (random & ((1 << 62) - 1)))
+
+
+RANDOM_BITS = 74  # rand_a (12) and rand_b (62)
+RAND_B = (1 << 62) - 1
+
+
+def _split(value: uuid.UUID) -> tuple[int, int]:
+    """A UUIDv7's milliseconds and its 74 random bits."""
+    number = value.int
+    return number >> 80, ((number >> 64) & 0xFFF) << 62 | (number & RAND_B)
+
+
+def _join(millis: int, random: int) -> uuid.UUID:
+    return uuid.UUID(
+        int=(millis << 80) | VERSION_BITS | (random >> 62) << 64 | VARIANT_BITS | (random & RAND_B)
+    )
+
+
+def id_after(value: IdLike) -> uuid.UUID:
+    """The next UUIDv7 after a value: its random bits plus one, carrying into the time."""
+    millis, random = _split(as_uuid(value))
+    random += 1
+    if random >> RANDOM_BITS:
+        millis, random = millis + 1, 0
+    return _join(millis, random)
+
+
+class IdMinter:
+    """UUIDv7 keys at a clock, increasing across calls within a millisecond (thread-safe).
+
+    Two ids minted in the same millisecond of the clock come out in order, as stdlib uuid7()
+    does. A clock that moves back (an injected clock in a test) is followed, not overridden.
+    """
+
+    def __init__(self, clock: Callable[[], datetime]) -> None:
+        self.clock = clock
+        self._last: uuid.UUID | None = None
+        self._lock = threading.Lock()
+
+    def __call__(self) -> uuid.UUID:
+        fresh = new_id(self.clock())
+        with self._lock:
+            last = self._last
+            if last is not None and _split(fresh)[0] == _split(last)[0] and fresh.int <= last.int:
+                fresh = id_after(last)
+            self._last = fresh
+        return fresh
 
 
 def _aware(when: datetime) -> datetime:

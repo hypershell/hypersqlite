@@ -43,6 +43,7 @@ LIBRARY_TABLES = (
         stats TEXT NOT NULL,
         grace REAL NOT NULL,
         columnar_after REAL,
+        id_tolerance REAL NOT NULL DEFAULT 300,
         schema_version INTEGER NOT NULL,
         ddl TEXT NOT NULL,
         created TEXT NOT NULL)""",
@@ -126,6 +127,7 @@ class HyperInfo:
     stats: tuple[str, ...]  # the key first
     grace: float
     columnar_after: float | None  # build replicas ahead once the newest row is this old
+    id_tolerance: float  # seconds a supplied id may lie from now when inserted
     schema_version: int
     ddl: tuple[str, ...]  # CREATE TABLE first, then CREATE INDEX
     created: str
@@ -136,7 +138,7 @@ def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
     """Read one hyper table's registration."""
     row = conn.execute(
         'SELECT name, key, rotation, stats, grace, columnar_after, schema_version, '
-        'ddl, created FROM "_hyper" WHERE name = ?',
+        'ddl, created, id_tolerance FROM "_hyper" WHERE name = ?',
         (name,),
     ).fetchone()
     if row is None:
@@ -150,6 +152,7 @@ def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
         stats=stats,
         grace=row[4],
         columnar_after=row[5],
+        id_tolerance=row[9],
         schema_version=row[6],
         ddl=ddl,
         created=row[8],
@@ -242,6 +245,7 @@ def registration(info: HyperInfo) -> str:
             'stats': list(info.stats),
             'grace': info.grace,
             'columnar_after': info.columnar_after,
+            'id_tolerance': info.id_tolerance,
             'schema_version': info.schema_version,
             'ddl': list(info.ddl),
             'created': info.created,

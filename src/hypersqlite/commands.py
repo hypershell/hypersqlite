@@ -21,9 +21,7 @@ application above it (its configuration, environment and lib directory)::
     $ pipeline db drop alert --before 2026-01-01 --yes
 
 The application's own commands mix in `Database` for ``self.store``, or `MaintainedDatabase`
-for a long-running command that maintains the site in a background thread.
-
-This module runs against the prototype (proto.py), which stands in for the package.
+for a long-running command that maintains the site as it goes (``self.maintain()``).
 """
 
 from __future__ import annotations
@@ -33,13 +31,15 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
-import proto as hypersqlite
 from cmdkit.app import Application, ApplicationGroup
 from cmdkit.exit import ExitStatus, Failure
 from cmdkit.options import Options, argument, option, setting
 from cmdkit.types import DateTime, TimeDelta
+
+from hypersqlite.ids import id_floor
+from hypersqlite.tables import Store, describe
 
 __all__ = ['Database', 'MaintainedDatabase', 'DbCommand']
 
@@ -70,12 +70,9 @@ class Database(Options):
         return wait.total_seconds()
 
     @cached_property
-    def store(self) -> hypersqlite.Store:
-        store = hypersqlite.Store(
-            self.database_path,
-            clock=self.database_clock,
-            maintain=False,
-            busy_timeout=self.database_timeout,
+    def store(self) -> Store:
+        store = Store(
+            self.database_path, clock=self.database_clock, busy_timeout=self.database_timeout
         )
         return self.exit_stack.enter_context(store)
 
@@ -84,9 +81,11 @@ class MaintainedDatabase(Database):
     """
     Database.
 
-    For a long-running command: ``self.store`` also runs maintenance (rotate what is due,
-    seal, warm replicas, collect files) in a background thread, under the site's lease, every
-    ``database.maintain_interval``. Pass ``--no-maintain`` when cron runs ``db maintain``.
+    For a long-running command: ``self.maintain()`` runs a maintenance pass (rotate what is
+    due, seal, warm replicas, collect files) under the site's lease, at most once every
+    ``database.maintain_every``. Call it from the command's own loop; it returns at once when
+    a pass is not due or another process holds the lease. There is no background thread.
+    Pass ``--no-maintain`` when cron runs ``db maintain`` instead.
     """
 
     @option('--no-maintain')
@@ -95,19 +94,30 @@ class MaintainedDatabase(Database):
         ...
 
     @setting
-    def database_maintain_interval(self, every: TimeDelta = EVERY) -> float:
-        """How often the background thread tries the lease and maintains the site."""
+    def database_maintain_every(self, every: TimeDelta = EVERY) -> float:
+        """The least time between two maintenance passes by this command."""
         return every.total_seconds()
 
-    @cached_property
-    def store(self) -> hypersqlite.Store:
-        store = super().store
-        if self.database_maintain:
-            store.start_maintenance(self.database_maintain_interval)
-        return store
+    _last_pass: float | None = None
+
+    def maintain(self) -> dict[str, Any] | None:
+        """One maintenance pass if one is due and the lease is free; what it did, or None."""
+        if not self.database_maintain:
+            return None
+        now = time.monotonic()
+        if self._last_pass is not None and now - self._last_pass < self.database_maintain_every:
+            return None
+        if self._last_pass is None:  # give a kept lease back when the command ends
+            self.exit_stack.callback(self._release)
+        self._last_pass = now
+        return self.store.maintain(keep_lease=True)
+
+    def _release(self) -> None:
+        with self.store.lease():  # held by us: given back on exit
+            pass
 
 
-def hyper_tables(store: hypersqlite.Store, names: tuple[str, ...]) -> list[str]:
+def hyper_tables(store: Store, names: tuple[str, ...]) -> list[str]:
     """The named tables (default: every hyper table), refusing any that is not hyper."""
     known = sorted(name for name in store.tables() if store.table(name).is_hyper)
     if unknown := [name for name in names if name not in known]:
@@ -121,7 +131,7 @@ class DbInfo(Application, Database):
     name = 'info'
 
     def run(self) -> None:
-        print(hypersqlite.describe(self.store.info()))
+        print(describe(self.store.info()))
 
 
 class DbCheck(Application, Database):
@@ -318,7 +328,7 @@ class DbDrop(Application, Database):
         (name,) = hyper_tables(self.store, (self.table,))
         table = self.store.table(name)
         if not self.yes:
-            plan = table.plan(table.c[table.key] < hypersqlite.id_floor(self.before))
+            plan = table.plan(table.c[table.key] < id_floor(self.before))  # type: ignore[index]
             print(
                 f'{name}: {len(plan)} chunks may hold rows before {self.before:%Y-%m-%d %H:%M}; '
                 f'pass --yes to remove them'

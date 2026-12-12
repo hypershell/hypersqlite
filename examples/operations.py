@@ -3,9 +3,8 @@
 
 """Worked example 3: operations, from code and from the `db` commands.
 
-Runs against the prototype (interfaces/tables/proto.py). The `db` commands part runs too:
-interfaces/tables/commands.py is the command group written on CmdKit v3 over the prototype,
-mounted here in a small application. Data is invented.
+The `db` commands part mounts hypersqlite.commands.DbCommand in a small CmdKit v3
+application. Data is invented.
 """
 
 import os
@@ -13,16 +12,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
-import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(HERE))
-import proto as hypersqlite  # noqa: E402 - the prototype stands in for the package
-from cmdkit.app import ApplicationGroup  # noqa: E402
-from commands import Database, DbCommand  # noqa: E402
+from cmdkit.app import ApplicationGroup
+
+import hypersqlite
+from hypersqlite.commands import Database, DbCommand
 
 SCHEMA = """
 CREATE TABLE client (name TEXT PRIMARY KEY, host TEXT NOT NULL, registered TEXT NOT NULL) STRICT;
@@ -37,10 +33,9 @@ CREATE TABLE alert (
 """
 START = datetime(2026, 3, 1, 0, 0, tzinfo=UTC)
 CRASH = """
-import os, sys
-sys.path.insert(0, {here!r})
-import proto as hypersqlite
-store = hypersqlite.Store({site!r}, maintain=False)
+import os
+import hypersqlite
+store = hypersqlite.Store({site!r})
 with store.table('task').update(bytes.fromhex({row!r})) as conn:
     conn.execute("UPDATE task SET exit_code = 99 WHERE id = ?", (bytes.fromhex({row!r}),))
     os._exit(1)  # killed inside the write: the chunk stays dirty, the claim stays behind
@@ -67,8 +62,8 @@ def fill(store: hypersqlite.Store, clock: Clock, oracle: sqlite3.Connection) -> 
     """Six hours of tasks and alerts, a maintenance pass each hour."""
     store.index.executescript(SCHEMA)
     oracle.executescript(SCHEMA)
-    store.table('task').make_hyper('64K', no_stats=['command'])
-    store.table('alert').make_hyper('@hourly', columnar_after='2h')
+    store.table('task').make_hyper('64K', stats=['client', 'status', 'submitted', 'exit_code'])
+    store.table('alert').make_hyper('@hourly', stats=['mag'], columnar_after='2h')
     for minute in range(0, 360, 6):
         clock.now = START + timedelta(minutes=minute)
         store.table('task').insert(
@@ -96,7 +91,7 @@ def fill(store: hypersqlite.Store, clock: Clock, oracle: sqlite3.Connection) -> 
 def main(folder: Path) -> None:
     clock = Clock()
     oracle = sqlite3.connect(':memory:', isolation_level=None)
-    store = hypersqlite.Store(folder / 'site', clock=clock, maintain=False)
+    store = hypersqlite.Store(folder / 'site', clock=clock)
     fill(store, clock, oracle)
     tasks, alerts = store.table('task'), store.table('alert')
     clock.now = START + timedelta(hours=6, minutes=1)
@@ -109,36 +104,37 @@ def main(folder: Path) -> None:
     print(f'warmed alert: {len(alerts.warm_due())} (task has no columnar_after)')
     clock.now += timedelta(minutes=2)
     print(f'collected {len(store.gc())} deferred files')
-    # The same work as a long-running process does it: a background thread, under the lease.
+    # The same work as one pass, under the site's lease: one process maintains at a time.
     tasks.rotate()
     clock.now += timedelta(minutes=2)
-    store.start_maintenance(interval=0.05)
-    time.sleep(0.3)
-    store.stop_maintenance()
-    holder = store.site.index.execute('SELECT owner FROM "_lease"').fetchall()
-    closing = tasks.info()['chunks'].get('closing', 0)
-    print(
-        f'background thread sealed the new closing chunk: {closing == 0}; lease free: {not holder}'
-    )
-    assert closing == 0 and not holder
+    with hypersqlite.Store(folder / 'site', clock=clock) as other:
+        with other.lease(keep=False) as held:
+            print(f'another process holds the lease ({held}); our pass: {store.maintain()}')
+    report = store.maintain()
+    print(f'once it is free: sealed {len(report["task"]["sealed"])} task chunk')
+    assert report['task']['sealed'] and not tasks.info()['chunks'].get('closing')
 
     # 2. check, a broken bound, repair; then a crashed writer and a live one.
     assert all(report.ok for report in store.check().values())
     sealed = next(chunk for chunk in tasks.plan() if chunk.state == 'sealed')
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    try:  # the application's connection may read tracking rows, never write them
         store.index.execute(
-            "UPDATE task SET submitted_max = '00:00' WHERE id = ?",
-            (sealed.id.bytes,),
+            "UPDATE task SET submitted_max = '00:00' WHERE id = ?", (sealed.id.bytes,)
         )
-    print(f'warned: {caught[0].category.__name__}: {caught[0].message}')
+        raise AssertionError('a tracking row was written through store.index')
+    except sqlite3.DatabaseError as error:
+        print(f'store.index refused a write to tracking rows: {error}')
+    # Break a bound through the library's own connection, as a bug or a bad restore might.
+    store.site.index.execute(
+        "UPDATE task SET submitted_max = '00:00' WHERE id = ?", (sealed.id.bytes,)
+    )
     report = tasks.check()
     print(f'check: {report.bad_bounds[0][1]}: {report.bad_bounds[0][2]}')
     print(f'repaired {len(tasks.check(repair=True).repaired)}; ok now: {tasks.check().ok}')
 
     with sealed as conn:
         (row,) = conn.execute('SELECT id FROM task LIMIT 1').fetchone()
-    code = CRASH.format(here=str(HERE), site=str(store.path), row=row.hex())
+    code = CRASH.format(site=str(store.path), row=row.hex())
     killed = subprocess.run([sys.executable, '-c', code], env={**os.environ}, check=False)
     report = tasks.check()
     print(
@@ -168,9 +164,7 @@ def main(folder: Path) -> None:
 
     before = count()
     assert before == oracle.execute('SELECT count(*) FROM alert').fetchone()[0]
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', hypersqlite.TrackingTableWarning)
-        store.index.execute('DELETE FROM alert')
+    store.site.index.execute('DELETE FROM alert')  # lost, as if index.db were restored
     print(f'tracking rows deleted: plan sees {len(alerts.plan())} chunks')
     print(f'rebuilt {len(alerts.rebuild_index())} chunks; rows {count()} (was {before})')
     assert count() == before

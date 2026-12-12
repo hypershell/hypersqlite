@@ -3,6 +3,7 @@
 
 """Parquet replicas: built from a version, staled by a write cycle, rebuilt, warmed, collected."""
 
+import json
 import os
 import threading
 import uuid
@@ -58,9 +59,10 @@ def test_refresh_builds_a_replica_of_the_version(site: Site, sealed) -> None:
     with closing(duckdb.connect()) as duck:
         meta = dict(
             duck.execute(
-                'SELECT key::VARCHAR, value::VARCHAR FROM parquet_kv_metadata(?)', [str(path)]
+                'SELECT decode(key), decode(value) FROM parquet_kv_metadata(?)', [str(path)]
             ).fetchall()
         )
+    assert json.loads(meta.pop('registration'))['stats'] == ['id', 'x', 'y']
     assert meta == {
         'table': 'events',
         'chunk': str(chunk_id),

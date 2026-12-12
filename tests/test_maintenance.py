@@ -88,7 +88,7 @@ def history(site: Site, events, clock: Clock) -> dict[str, Any]:
     A 00:10-00:20 (replica), B 01:10-01:20 (sealed), C 02:10 and 02:50 (sealed),
     D 03:10 and 03:50 (replica), E 04:10 plus a late row keyed 00:30 (active).
     """
-    events(rotation='@hourly', grace='10m')
+    events(rotation='@hourly', grace='10m', id_tolerance='1d')  # rows keyed off the clock
     writer = site.writer('events')
     chunks, keys = {}, {}
     plan = {

@@ -1,24 +1,23 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prototype of the "tables" interface: table handles that carry their own plans.
+"""The tables interface: table handles that carry their own plans.
 
-It stands in for the package in the examples. It sits on the engine in src/hypersqlite and
-never changes it. Where the engine lacks something, the gap is filled here and marked
-ENGINE GAP; cost.md lists them.
+A `Store` is a site directory. `store.table(name)` is a handle on one table in index.db,
+ordinary or hyper. A hyper table's handle writes to the active chunk (or, for an update, the
+chunk holding the row), and plans reads: `table.plan(predicate)` picks the chunks that may hold
+matching rows, and runs the application's SQL on each with the plan's predicate in `{where}`.
+DuckDB appears only behind `.duckdb()`.
 """
 
 from __future__ import annotations
 
-import atexit
 import heapq
 import os
 import re
-import socket
 import sqlite3
 import threading
 import uuid
-import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -30,60 +29,34 @@ from pathlib import Path
 from typing import Any
 
 from cmdkit.logging import Rotation
-from cmdkit.types import TimeDelta
 
 from hypersqlite.catalog import connect, immediate, quote, table_columns
 from hypersqlite.chunk import chunk_uri
 from hypersqlite.duck import DuckSession
-from hypersqlite.errors import HyperError, NotExactError
-from hypersqlite.ids import as_blob, as_uuid, format_time, id_floor, id_time, new_id, parse_time
+from hypersqlite.errors import PlanMismatchError
+from hypersqlite.ids import as_blob, as_uuid
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
 from hypersqlite.site import CheckReport, DropReport, Site
+from hypersqlite.site import Plan as EnginePlan
 
-__all__ = [
-    'Store',
-    'Table',
-    'Column',
-    'Plan',
-    'Chunk',
-    'Policy',
-    'Col',
-    'describe',
-    'id_floor',
-    'id_time',
-    'HyperError',
-    'NotExactError',
-    'IdRangeError',
-    'PlanMismatchError',
-    'TrackingTableWarning',
-]
+__all__ = ['Store', 'Table', 'Column', 'Columns', 'Plan', 'Chunk', 'Policy', 'describe', 'render']
 
 INDEX = 'index.db'
-LIBRARY_TABLES = {'_hyper', '_deferred', '_lease', '_policy', '_claim'}
-WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
-# ENGINE GAP: _hyper has no id_tolerance. The prototype keeps it in a table of its own.
-EXTRA_DDL = (
-    'CREATE TABLE IF NOT EXISTS "_policy" (name TEXT PRIMARY KEY, id_tolerance REAL NOT NULL)',
-)
+LIBRARY_TABLES = frozenset({'_hyper', '_deferred', '_lease', '_claim'})
+_WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+_DDL_ON_TABLE = {  # action -> position of the table name among the authorizer's arguments
+    sqlite3.SQLITE_DROP_TABLE: 1,
+    sqlite3.SQLITE_ALTER_TABLE: 2,
+    sqlite3.SQLITE_CREATE_INDEX: 2,
+    sqlite3.SQLITE_DROP_INDEX: 2,
+    sqlite3.SQLITE_CREATE_TRIGGER: 2,
+    sqlite3.SQLITE_DROP_TRIGGER: 2,
+}
 _SLOT = re.compile(r'\{where(?::([A-Za-z_][A-Za-z0-9_]*))?\}')
 _TOKEN = re.compile(r'"(?:[^"]|"")*"|\?')
 _LITERALS = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
 
-
-class IdRangeError(HyperError):
-    """A supplied id is further from the active chunk's time span than the table allows."""
-
-
-class PlanMismatchError(HyperError):
-    """Plan.verify found that the pruned read and the full read disagree."""
-
-
-class TrackingTableWarning(UserWarning):
-    """Raw SQL touched a hyper table's tracking rows or a library table in index.db."""
-
-
-def _seconds(value: str | float | timedelta | None) -> float | None:
-    return None if value is None else TimeDelta(value).total_seconds()
+type Duration = str | float | timedelta
 
 
 def _columns_of(pred: Pred) -> set[str]:
@@ -118,8 +91,13 @@ def _qualify(sql: str, alias: str | None) -> str:
     return _TOKEN.sub(lambda m: f'{quote(alias)}.{m.group(0)}' if m.group(0) != '?' else '?', sql)
 
 
-def render(template: str, where: str, where_params: Mapping[str, Any], params: Any) -> tuple:
-    """A template with {where} (or {where:alias}) filled in, and the merged parameters."""
+def render(
+    template: str, where: str, where_params: Mapping[str, Any], params: Mapping[str, Any] | None
+) -> tuple[str, dict[str, Any]]:
+    """A template with {where} (or {where:alias}) filled in, and the merged parameters.
+
+    A template without {where} is refused: rows in pruned chunks would go missing silently.
+    """
     if not _SLOT.search(template):
         raise ValueError('a plan template must contain {where}, ANDed into its WHERE clause')
     if '?' in _LITERALS.sub('', template):
@@ -136,10 +114,10 @@ class Policy:
     """A hyper table's policies, as recorded."""
 
     rotation: Rotation
-    stats: tuple[str, ...]
-    grace: float
+    stats: tuple[str, ...]  # columns whose bounds sealed chunks record, the key first
+    grace: float  # seconds a closing chunk waits before it is sealed
     columnar_after: float | None  # seconds; warm a chunk's replica once its newest row is this old
-    id_tolerance: float  # seconds a supplied id may lie outside the active chunk's span
+    id_tolerance: float  # seconds an inserted id may lie from now
 
 
 class Column(Col):
@@ -182,10 +160,11 @@ class Columns:
 class Chunk:
     """One chunk of a plan. `with chunk as conn:` gives a read-only connection to its rows."""
 
-    def __init__(self, plan: Plan, ref: Any, upper: bytes | None) -> None:
-        self.plan, self.ref, self.upper = plan, ref, upper  # upper: newest id, if known
-        self.id = None if ref is None else ref.id
+    def __init__(self, plan: Plan, ref: Any) -> None:
+        self.plan, self.ref = plan, ref
+        self.id: uuid.UUID | None = None if ref is None else ref.id
         self.state = 'ordinary' if ref is None else ref.state
+        self.upper: bytes | None = None if ref is None else ref.key_max  # newest id, if known
         self._conn: sqlite3.Connection | None = None
 
     @property
@@ -196,20 +175,20 @@ class Chunk:
     def params(self) -> dict[str, Any]:
         return self.plan.where()[1]
 
-    def render(self, template: str, params: Mapping[str, Any] | None = None) -> tuple:
+    def render(
+        self, template: str, params: Mapping[str, Any] | None = None
+    ) -> tuple[str, dict[str, Any]]:
         """The template with this plan's predicate in {where}, and the merged parameters."""
         return render(template, self.where, self.params, params)
 
     def open(self) -> sqlite3.Connection:
-        store = self.plan.table.store
+        """A new read-only connection to this chunk, index.db attached as idx; close it."""
         if self.ref is None:  # an ordinary table: index.db itself, attached as idx too
-            uri = chunk_uri(store.path / INDEX, 'ro')
-            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            uri = chunk_uri(self.plan.table.store.path / INDEX, 'ro')
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
             conn.execute('ATTACH DATABASE ? AS idx', (uri,))
-        else:
-            conn = self.ref.read()
-        conn.set_authorizer(store._authorizer('idx'))
-        return conn
+            return conn
+        return self.ref.read()
 
     def __enter__(self) -> sqlite3.Connection:
         self._conn = self.open()
@@ -225,18 +204,23 @@ class Chunk:
 
 
 class Plan:
-    """The chunks a predicate may match, with the ways to run the application's SQL on them."""
+    """The chunks a predicate may match, with the ways to run the application's SQL on them.
+
+    Every way takes a template whose WHERE clause holds {where}, where the plan's predicate
+    goes: the chunk's SQL must imply the plan's predicate, or rows in pruned chunks would be
+    missed. `verify` runs a template with and without pruning and compares.
+    """
 
     def __init__(self, table: Table, predicate: Pred | None, prune: bool) -> None:
         self.table, self.predicate, self.prune = table, predicate, prune
         self.chunks_read = 0  # set by the helpers, for explain and tests
+        self.engine: EnginePlan | None = None
         if not table.is_hyper:
-            self.engine = None
-            self.chunks = [Chunk(self, None, None)]
+            self.chunks = [Chunk(self, None)]
             self.considered = 1
             return
         self.engine = table.store.site.plan(table.name, predicate, prune=prune)
-        self.chunks = [Chunk(self, ref, ref.key_max) for ref in self.engine.chunks]
+        self.chunks = [Chunk(self, ref) for ref in self.engine.chunks]
         self.considered = self.engine.considered
 
     def __iter__(self) -> Iterator[Chunk]:
@@ -311,8 +295,8 @@ class Plan:
         """The n rows with the newest keys. The template must ORDER BY the key DESC.
 
         Chunks are read newest first; a chunk whose recorded newest id is older than the n-th
-        row found so far is skipped, so ranges that overlap (route by arrival) stay correct.
-        Test mode reads every chunk.
+        row found so far is skipped, so ranges that overlap (routing by arrival) stay correct.
+        Without pruning (test mode) every chunk is read.
         """
         sql, values = self._render(template, params)
         best: list[tuple[bytes, int, tuple]] = []
@@ -351,7 +335,11 @@ class Plan:
         return results
 
     def verify(self, template: str, params: Mapping[str, Any] | None = None) -> int:
-        """Run the template pruned and unpruned; raise PlanMismatchError if the rows differ."""
+        """Run the template pruned and unpruned; raise PlanMismatchError if the rows differ.
+
+        Returns the number of rows. A mismatch means the template does not imply the plan's
+        predicate, so pruning drops rows it would have matched.
+        """
         pruned = Counter(self.query(template, params))
         full = Counter(self.table.plan(self.predicate, prune=False).query(template, params))
         if pruned != full:
@@ -379,6 +367,7 @@ class Plan:
         lines = [self.engine.explain()]
         if self.predicate is not None:
             policy = self.table.policy
+            assert policy is not None
             blind = sorted(c for c in _columns_of(self.predicate) if c not in policy.stats)
             if blind:
                 lines.append(f'columns without stats (prune nothing): {", ".join(blind)}')
@@ -430,10 +419,7 @@ class Table:
         if not self.is_hyper:
             return None
         info = self.store.site.info(self.name)
-        (tolerance,) = self.store.site.index.execute(
-            'SELECT id_tolerance FROM "_policy" WHERE name = ?', (self.name,)
-        ).fetchone()
-        return Policy(info.rotation, info.stats, info.grace, info.columnar_after, tolerance)
+        return Policy(info.rotation, info.stats, info.grace, info.columnar_after, info.id_tolerance)
 
     # ------------------------------------------------------------ marking hyper
 
@@ -441,63 +427,53 @@ class Table:
         self,
         rotation: Rotation | str | int,
         *,
-        no_stats: Iterable[str] = (),
-        columnar_after: str | float | timedelta | None = None,
-        id_tolerance: str | float | timedelta = '5m',
-        grace: str | float | timedelta = '60s',
+        stats: Iterable[str] = (),
+        columnar_after: Duration | None = None,
+        id_tolerance: Duration = '5m',
+        grace: Duration = '60s',
     ) -> Policy:
-        """Make this STRICT table hyper. Every column carries stats unless named in no_stats."""
-        skip = set(no_stats)
-        if unknown := skip - set(self.columns):
-            raise ValueError(f'no such columns in {self.name!r}: {sorted(unknown)}')
-        ddl = self.store.site.index.execute(
-            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", (self.name,)
-        ).fetchone()[0]
-        collated = set()
-        if 'COLLATE' in ddl.upper():
-            collated = {column.name for column in table_columns(ddl) if column.type == 'TEXT'}
-        if collated - skip:  # ENGINE GAP: the engine refuses collated stats columns
-            warnings.warn(
-                f'no stats on {sorted(collated - skip)} until the engine supports collations',
-                stacklevel=2,
-            )
-        stats = [c for c in self.columns if c not in skip and c not in collated]
+        """Make this STRICT table hyper: its rows move into the first chunk.
+
+        `rotation` is a size ('1G') or a schedule ('@daily'), never both. `stats` names the
+        columns whose bounds sealed chunks record, so predicates on them prune; the key always
+        has them. `columnar_after` builds a chunk's Parquet replica ahead of time once its
+        newest row is that old. `id_tolerance` is how far from now an inserted id may lie.
+        """
         self.store.site.make_hyper(
-            self.name, rotation=rotation, stats=stats, grace=grace, columnar_after=columnar_after
+            self.name,
+            rotation=rotation,
+            stats=stats,
+            grace=grace,
+            columnar_after=columnar_after,
+            id_tolerance=id_tolerance,
         )
-        with immediate(self.store.site.index) as idx:
-            idx.execute(
-                'INSERT INTO "_policy" (name, id_tolerance) VALUES (?, ?)',
-                (self.name, _seconds(id_tolerance)),
-            )
         self._columns = None
-        self.store._hyper_names.add(self.name)
-        return self.policy  # type: ignore[return-value]
+        policy = self.policy
+        assert policy is not None
+        return policy
 
     def set_policy(
         self,
         *,
         rotation: Rotation | str | None = None,
-        columnar_after: str | float | timedelta | None | bool = False,
-        id_tolerance: str | float | timedelta | None = None,
+        columnar_after: Duration | None | bool = False,
+        id_tolerance: Duration | None = None,
     ) -> Policy:
         """Change policies; each governs only what happens next. columnar_after=None: never."""
         if rotation is not None:
             self.store.site.set_rotation(self.name, rotation)
         if columnar_after is not False:
             self.store.site.set_columnar_after(self.name, columnar_after)  # type: ignore[arg-type]
-        with immediate(self.store.site.index) as idx:
-            if id_tolerance is not None:
-                idx.execute(
-                    'UPDATE "_policy" SET id_tolerance = ? WHERE name = ?',
-                    (_seconds(id_tolerance), self.name),
-                )
-        return self.policy  # type: ignore[return-value]
+        if id_tolerance is not None:
+            self.store.site.set_id_tolerance(self.name, id_tolerance)
+        policy = self.policy
+        assert policy is not None
+        return policy
 
     # ------------------------------------------------------------ writing
 
     def new_id(self) -> uuid.UUID:
-        """A fresh uuid7 key, at the store's clock."""
+        """A fresh uuid7 key at the store's clock, after any minted before it in this process."""
         return self.store.new_id()
 
     def _writer_for(self) -> Any:
@@ -509,35 +485,17 @@ class Table:
     def batch(self) -> Iterator[sqlite3.Connection]:
         """A write transaction: the active chunk for a hyper table, index.db otherwise.
 
-        On a hyper table, new_id() is an SQL function on the connection, and the ids of the
-        rows inserted are checked against the table's id tolerance before the commit.
+        On a hyper table, new_id() is an SQL function on the connection, rows land in the
+        active chunk whatever their id (routing by arrival), and an id further from now than
+        the table's id tolerance raises IdRangeError, rolling the whole batch back.
         """
-        self.store._wrote()
         if not self.is_hyper:
             with immediate(self.store.index) as conn:
                 yield conn
             return
-        writer = self._writer_for()
-        name, key = quote(self.name), quote(self.key)  # type: ignore[arg-type]
-        with writer.insert() as conn:
+        with self._writer_for().insert() as conn:
             conn.create_function('new_id', 0, lambda: self.store.new_id().bytes)
-            before = conn.execute(f'SELECT coalesce(max(rowid), 0) FROM {name}').fetchone()[0]
             yield conn
-            low, high = conn.execute(
-                f'SELECT min({key}), max({key}) FROM {name} WHERE rowid > ?', (before,)
-            ).fetchone()
-            if low is not None:
-                self._check_ids(low, high, writer.created)
-
-    def _check_ids(self, low: bytes, high: bytes, started: datetime) -> None:
-        tolerance = timedelta(seconds=self.policy.id_tolerance)  # type: ignore[union-attr]
-        earliest, latest = started - tolerance, self.store.clock() + tolerance
-        if id_time(low) < earliest or id_time(high) > latest:
-            raise IdRangeError(
-                f'ids from {format_time(id_time(low))} to {format_time(id_time(high))} fall '
-                f'outside {format_time(earliest)} .. {format_time(latest)} for {self.name!r} '
-                f'(the active chunk began {format_time(started)}; tolerance {tolerance})'
-            )
 
     def insert(self, rows: Iterable[Mapping[str, Any]]) -> list[uuid.UUID] | None:
         """INSERT INTO t (keys) VALUES (?, ...) for each mapping, in one transaction.
@@ -545,17 +503,15 @@ class Table:
         On a hyper table the library mints the key for rows without one and returns every
         row's key, in order. Keys of the mappings must be columns of the table.
         """
-        rows = list(rows)
         hyper, key = self.is_hyper, self.key
         ids: list[uuid.UUID] = []
         groups: dict[tuple[str, ...], list[tuple]] = {}
         for row in rows:
             row = dict(row)
             if hyper:
-                row.setdefault(key, self.new_id())
-                row[key] = as_uuid(row[key])
-                ids.append(row[key])
-                row[key] = row[key].bytes
+                minted = as_uuid(row[key]) if row.get(key) is not None else self.new_id()
+                ids.append(minted)
+                row[key] = minted.bytes
             groups.setdefault(tuple(row), []).append(tuple(row.values()))
         for names in groups:
             if unknown := [name for name in names if name not in self.columns]:
@@ -571,12 +527,16 @@ class Table:
 
     @contextmanager
     def update(self, row_id: uuid.UUID | bytes | str) -> Iterator[sqlite3.Connection]:
-        """A write transaction on the chunk holding a row (index.db for an ordinary table)."""
-        self.store._wrote()
+        """A write transaction on the chunk holding a row (index.db for an ordinary table).
+
+        A sealed or closing chunk is claimed for the transaction (the claim records this
+        process), its bounds widen to cover the change, and its replica goes stale.
+        """
         if not self.is_hyper:
             with immediate(self.store.index) as conn:
                 found = conn.execute(
-                    f'SELECT 1 FROM {quote(self.name)} WHERE {quote(self.key)} = ?', (row_id,)
+                    f'SELECT 1 FROM {quote(self.name)} WHERE {quote(self.key)} = ?',  # type: ignore[arg-type]
+                    (row_id,),
                 ).fetchone()
                 if found is None:
                     raise KeyError(f'no row {row_id!r} in {self.name!r}')
@@ -594,7 +554,8 @@ class Table:
         nothing changes. Leaving the loop early rolls back the chunk in hand; chunks already
         done stay committed.
         """
-        self.store._wrote()
+        if not self.is_hyper:
+            raise TypeError(f'{self.name!r} is an ordinary table: use batch()')
         wanted = sorted({as_blob(row_id) for row_id in ids})
         if not wanted:
             return
@@ -610,9 +571,9 @@ class Table:
                         f'WHERE {quote(key.name)} IN ({marks})',
                         part,
                     ).fetchall()
-                    found.setdefault(chunk.id, []).extend(hit[0] for hit in hits)
-        live = {hit for hits in found.values() for hit in hits}
-        if missing := set(wanted) - live:
+                    if hits:
+                        found.setdefault(chunk.id, []).extend(hit[0] for hit in hits)  # type: ignore[arg-type]
+        if missing := set(wanted) - {hit for hits in found.values() for hit in hits}:
             raise KeyError(
                 f'{len(missing)} ids not in {self.name!r}, such as {as_uuid(min(missing))}'
             )
@@ -622,19 +583,20 @@ class Table:
 
     # ------------------------------------------------------------ reading
 
-    def duckdb(self, *, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
-        """A DuckDB session with this table as a view of every row. Its SQL is DuckDB's."""
-        return self.plan().duckdb(live=live, tables=tables)
-
     def plan(self, predicate: Pred | None = None, *, prune: bool | None = None) -> Plan:
         """The chunks that may hold rows matching the predicate (all of them in test mode)."""
         if predicate is not None and (unknown := _columns_of(predicate) - set(self.columns)):
             raise ValueError(f'no such columns in {self.name!r}: {sorted(unknown)}')
         return Plan(self, predicate, not self.store.test_mode if prune is None else prune)
 
+    def duckdb(self, *, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
+        """A DuckDB session with this table as a view of every row. Its SQL is DuckDB's."""
+        return self.plan().duckdb(live=live, tables=tables)
+
     # ------------------------------------------------------------ operations
 
     def rotate(self) -> uuid.UUID:
+        """Close the active chunk now and start a new one, whatever the policy."""
         return self.store.site.rotate(self.name)
 
     def rotate_due(self) -> bool:
@@ -642,6 +604,7 @@ class Table:
         return self.store.site.rotate_due(self.name)
 
     def seal_due(self) -> list[uuid.UUID]:
+        """Seal closing chunks whose grace has passed."""
         return self.store.site.seal_due(self.name)
 
     def refresh(self, chunk_id: uuid.UUID | bytes | str) -> Path | None:
@@ -657,9 +620,11 @@ class Table:
         return self.store.site.check(self.name, repair=repair)
 
     def drop_before(self, when: datetime) -> DropReport:
+        """Remove every row whose id is older than a time."""
         return self.store.site.drop_before(self.name, when)
 
     def rebuild_index(self) -> list[uuid.UUID]:
+        """Register chunk files the tracking table has lost."""
         return self.store.site.rebuild_index(self.name)
 
     def info(self) -> dict[str, Any]:
@@ -673,9 +638,11 @@ class Table:
                 'rows': idx.execute(f'SELECT count(*) FROM {name}').fetchone()[0],
             }
         policy = self.policy
+        assert policy is not None
         states = dict(idx.execute(f'SELECT state, count(*) FROM {name} GROUP BY state'))
-        rows, size, dirty = idx.execute(
-            f'SELECT sum(rows), sum(bytes), sum(dirty > 0) FROM {name}'
+        rows, size, dirty, fresh = idx.execute(
+            f'SELECT sum(rows), sum(bytes), sum(dirty > 0), '
+            f"sum(state = 'sealed' AND dirty = 0 AND replica = version) FROM {name}"
         ).fetchone()
         return {
             'table': self.name,
@@ -683,16 +650,26 @@ class Table:
             'rotation': str(policy.rotation),
             'columnar_after': policy.columnar_after,
             'id_tolerance': policy.id_tolerance,
-            'stats': len(policy.stats),
+            'stats': list(policy.stats),
             'chunks': states,
+            'fresh_replicas': fresh or 0,
             'rows_recorded': rows or 0,
             'bytes_sealed': size or 0,
             'dirty_chunks': dirty or 0,
         }
 
+    def __repr__(self) -> str:
+        return f'Table({self.name!r})'
+
 
 class Store:
-    """A HyperSQLite site: index.db and the chunk folders of its hyper tables."""
+    """A HyperSQLite site: index.db and the chunk folders of its hyper tables.
+
+    `store.index` is a connection to index.db for the application's own SQL: ordinary tables,
+    and reads of anything. Writes to a hyper table's tracking rows or to the library's tables
+    are refused (sqlite3.DatabaseError: not authorized). Maintenance runs where the application
+    calls it: `store.maintain()`, or `db maintain` from cron; there is no background thread.
+    """
 
     def __init__(
         self,
@@ -700,40 +677,40 @@ class Store:
         *,
         clock: Callable[[], datetime] | None = None,
         test_mode: bool | None = None,
-        maintain: bool | str = 'auto',
-        interval: str | float = '60s',
         busy_timeout: float = 30.0,
+        extension_directory: str | os.PathLike[str] | None = None,
     ) -> None:
         self.path = Path(path)
         self.clock = clock or (lambda: datetime.now(UTC))
-        self._custom_clock = clock is not None
-        self._last_id, self._id_lock = 0, threading.Lock()
         if test_mode is None:
             test_mode = os.environ.get('HYPERSQLITE_TEST_MODE', '') not in ('', '0')
         self.test_mode = test_mode
-        self.site = Site.open(self.path, clock=self.clock, busy_timeout=busy_timeout)
-        with immediate(self.site.index) as idx:
-            for statement in EXTRA_DDL:
-                idx.execute(statement)
-        self._hyper_names = {r[0] for r in self.site.index.execute('SELECT name FROM "_hyper"')}
+        if extension_directory is None:
+            extension_directory = os.environ.get('HYPERSQLITE_DUCKDB_EXTENSIONS') or None
+        self.site = Site.open(
+            self.path,
+            clock=self.clock,
+            busy_timeout=busy_timeout,
+            extension_directory=extension_directory,
+        )
         self.index = connect(self.path / INDEX, busy_timeout=busy_timeout)
-        self.index.set_authorizer(self._authorizer('main'))
-        self.owner = (socket.gethostname(), os.getpid(), uuid.uuid4().hex[:12])
-        self._maintain, self._interval = maintain, _seconds(interval) or 60.0
+        self.index.set_authorizer(self._authorizer)
         self._tables: dict[str, Table] = {}
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------ basics
 
     def table(self, name: str) -> Table:
-        if name not in self._tables:
-            table = Table(self, name)
-            table.columns  # noqa: B018 - raises KeyError for an unknown table
-            self._tables[name] = table
-        return self._tables[name]
+        """A handle on a table in index.db (KeyError if there is none)."""
+        with self._lock:
+            if name not in self._tables:
+                table = Table(self, name)
+                table.columns  # noqa: B018 - raises KeyError for an unknown table
+                self._tables[name] = table
+            return self._tables[name]
 
     def tables(self) -> list[str]:
+        """The application's tables in index.db, ordinary and hyper, by name."""
         rows = self.site.index.execute(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '\\_%' "
             "ESCAPE '\\' AND name NOT LIKE 'sqlite%' ORDER BY name"
@@ -741,32 +718,27 @@ class Store:
         return [row[0] for row in rows]
 
     def new_id(self) -> uuid.UUID:
-        """A uuid7 at the store's clock, increasing within this store like stdlib uuid7()."""
-        if not self._custom_clock:
-            return new_id()
-        with self._id_lock:
-            minted = max(new_id(self.clock()).int, self._last_id + 1)
-            self._last_id = minted
-        return uuid.UUID(int=minted)
+        """A uuid7 at the store's clock, increasing within this process."""
+        return self.site.new_id()
 
-    def _authorizer(self, schema: str) -> Callable[..., int]:
-        def check(action: int, arg1: str | None, arg2: str | None, db: str | None, _: Any) -> int:
-            if action == sqlite3.SQLITE_READ or action in WRITES:
-                db = db or ('main' if schema == 'main' else None)  # count(*) names no schema
-                if arg1 in LIBRARY_TABLES or (db == schema and arg1 in self._hyper_names):
-                    verb = 'writes' if action in WRITES else 'reads'
-                    warnings.warn(
-                        f'this statement {verb} {db}.{arg1}, which holds chunk bookkeeping, '
-                        f'not rows; plan the table through its handle',
-                        TrackingTableWarning,
-                        stacklevel=2,
-                    )
+    def _authorizer(
+        self, action: int, arg1: str | None, arg2: str | None, db: str | None, _: str | None
+    ) -> int:
+        """Refuse writes and DDL that would touch chunk bookkeeping in index.db."""
+        if action in _WRITES:
+            table = arg1
+        elif action in _DDL_ON_TABLE:
+            table = arg1 if _DDL_ON_TABLE[action] == 1 else arg2
+        else:
             return sqlite3.SQLITE_OK
-
-        return check
+        if db not in (None, 'main') or table is None:
+            return sqlite3.SQLITE_OK
+        if table in LIBRARY_TABLES:
+            return sqlite3.SQLITE_DENY
+        found = self.site.index.execute('SELECT 1 FROM "_hyper" WHERE name = ?', (table,))
+        return sqlite3.SQLITE_DENY if found.fetchone() else sqlite3.SQLITE_OK
 
     def close(self) -> None:
-        self.stop_maintenance()
         self.index.close()
         self.site.close()
 
@@ -778,76 +750,31 @@ class Store:
 
     # ------------------------------------------------------------ maintenance
 
-    def _wrote(self) -> None:
-        if self._maintain == 'auto' and self._thread is None:
-            self.start_maintenance()
-
-    @contextmanager
-    def lease(self, name: str = 'maintain', *, keep: bool = False) -> Iterator[bool]:
-        """Try to hold a named lease in index.db; yields whether this process holds it."""
-        me = ':'.join(map(str, self.owner))
-        now = self.clock()
-        expires = format_time(now + timedelta(seconds=5 * self._interval))
-        with immediate(self.site.index) as idx:
-            row = idx.execute('SELECT owner, expires FROM "_lease" WHERE name = ?', (name,))
-            row = row.fetchone()
-            held = row is None or row[0] == me or parse_time(row[1]) <= now
-            if held:
-                idx.execute(
-                    'INSERT OR REPLACE INTO "_lease" (name, owner, expires) VALUES (?, ?, ?)',
-                    (name, me, expires),
-                )
-        try:
-            yield held
-        finally:
-            if held and not keep:
-                with immediate(self.site.index) as idx:
-                    idx.execute('DELETE FROM "_lease" WHERE name = ? AND owner = ?', (name, me))
+    def lease(self, name: str = 'maintain', *, keep: bool = False) -> Any:
+        """Try to hold a named lease in index.db: `with store.lease() as held:`."""
+        return self.site.lease(name, keep=keep)
 
     def maintain(self, *, keep_lease: bool = False) -> dict[str, Any] | None:
-        """One maintenance pass over every hyper table, under the lease (None: not ours)."""
-        with self.lease('maintain', keep=keep_lease) as held:
-            if not held:
-                return None
-            report: dict[str, Any] = {}
-            names = self.site.index.execute('SELECT name FROM "_hyper" ORDER BY name')
-            self._hyper_names = {row[0] for row in names}
-            for name in sorted(self._hyper_names):
-                table = self.table(name)
-                report[name] = {
-                    'rotated': table.rotate_due(),
-                    'sealed': table.seal_due(),
-                    'warmed': table.warm_due(),
-                }
-            report['gc'] = self.site.gc()
-            return report
+        """One maintenance pass over every hyper table, under the lease (None: not ours).
 
-    def start_maintenance(self, interval: str | float | None = None) -> None:
-        """Run maintain() in a background thread, on its own connections, until close()."""
-        if self._thread is not None:
-            return
-        seconds = _seconds(interval) if interval is not None else self._interval
+        Rotate what is due, seal what grace allows, warm the replicas columnar_after makes
+        due, collect deferred files.
+        """
+        return self.site.maintain(keep_lease=keep_lease)
 
-        def loop() -> None:
-            with Store(self.path, clock=self.clock, maintain=False, interval=seconds) as own:
-                while not self._stop.wait(seconds):  # type: ignore[arg-type]
-                    try:  # the first pass waits one interval: short scripts rarely maintain
-                        own.maintain(keep_lease=True)
-                    except HyperError as error:  # a race with a writer: next pass
-                        warnings.warn(f'maintenance pass failed: {error}', stacklevel=1)
-                with own.lease('maintain'):  # give the lease back on the way out
-                    pass
+    def gc(self) -> list[Path]:
+        """Delete files queued for deletion whose grace period has passed."""
+        return self.site.gc()
 
-        self._stop.clear()
-        self._thread = threading.Thread(target=loop, name='hypersqlite-maintain', daemon=True)
-        self._thread.start()
-        atexit.register(self.stop_maintenance)
+    def check(self, *, repair: bool = False) -> dict[str, CheckReport]:
+        """check() for every hyper table."""
+        return {name: self.site.check(name, repair=repair) for name in self.site.hyper_tables()}
 
-    def stop_maintenance(self) -> None:
-        if self._thread is not None:
-            self._stop.set()
-            self._thread.join()
-            self._thread = None
+    def info(self) -> list[dict[str, Any]]:
+        """info() for every table."""
+        return [self.table(name).info() for name in self.tables()]
+
+    # ------------------------------------------------------------ analytics
 
     def duckdb(
         self, *sources: Plan | Table, live: bool = True, tables: Iterable[str] = ()
@@ -857,16 +784,6 @@ class Store:
         hyper = [p.engine for p in plans if p.engine is not None]
         ordinary = [p.table.name for p in plans if p.engine is None]
         return DuckSession(self.site, hyper, live=live, tables=[*ordinary, *tables])
-
-    def gc(self) -> list[Path]:
-        """Delete files queued for deletion whose grace period has passed."""
-        return self.site.gc()
-
-    def check(self, *, repair: bool = False) -> dict[str, CheckReport]:
-        return {name: self.table(name).check(repair=repair) for name in sorted(self._hyper_names)}
-
-    def info(self) -> list[dict[str, Any]]:
-        return [self.table(name).info() for name in self.tables()]
 
 
 def describe(info: list[dict[str, Any]]) -> str:
@@ -880,8 +797,9 @@ def describe(info: list[dict[str, Any]]) -> str:
         age = item['columnar_after']
         lines.append(
             f'{item["table"]}: hyper, rotation {item["rotation"]}, columnar after '
-            f'{"never" if age is None else timedelta(seconds=age)}, stats on {item["stats"]} '
-            f'columns; chunks: {chunks}; {item["rows_recorded"]} rows recorded in closed '
-            f'chunks; {item["dirty_chunks"]} dirty'
+            f'{"never" if age is None else timedelta(seconds=age)}, stats on '
+            f'{", ".join(item["stats"])}; chunks: {chunks}; {item["fresh_replicas"]} fresh '
+            f'replicas; {item["rows_recorded"]} rows recorded in closed chunks; '
+            f'{item["dirty_chunks"]} dirty'
         )
     return '\n'.join(lines)

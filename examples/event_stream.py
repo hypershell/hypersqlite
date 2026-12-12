@@ -3,22 +3,20 @@
 
 """Worked example 2: an append-mostly event stream.
 
-Runs against the prototype (interfaces/tables/proto.py). Every read is checked against a
-plain single-file SQLite database that receives the same writes. Data is invented.
+Every read is checked against a plain single-file SQLite database that
+receives the same writes. Data is invented.
 """
 
 import math
 import random
 import sqlite3
-import sys
 import tempfile
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import proto as hypersqlite  # noqa: E402 - the prototype stands in for the package
+import hypersqlite
 
 SCHEMA = """
 CREATE TABLE alert (
@@ -74,12 +72,12 @@ def main(folder: Path) -> None:
     oracle = sqlite3.connect(folder / 'oracle.db', isolation_level=None)
     oracle.executescript(SCHEMA)
 
-    # 1. Hourly chunks, stats on every column (mag among them), Parquet replicas warmed once a
-    #    chunk's newest row is two hours old.
-    store = hypersqlite.Store(folder / 'site', clock=clock, maintain=False)
+    # 1. Hourly chunks, stats on source and mag, Parquet replicas warmed once a chunk's newest
+    #    row is two hours old.
+    store = hypersqlite.Store(folder / 'site', clock=clock)
     store.index.executescript(SCHEMA)
     alerts = store.table('alert')
-    alerts.make_hyper('@hourly', columnar_after='2h')
+    alerts.make_hyper('@hourly', stats=['source', 'mag'], columnar_after='2h')
 
     # 2. 20,000 alerts in batches of 500 over six hours. A burst of bright alerts (mag < 12)
     #    arrives in the third hour only.

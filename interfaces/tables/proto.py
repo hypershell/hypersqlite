@@ -16,6 +16,7 @@ import os
 import re
 import socket
 import sqlite3
+import sys
 import threading
 import uuid
 import warnings
@@ -38,6 +39,10 @@ from hypersqlite.errors import ArchivedChunkError, ChunkBusyError, HyperError
 from hypersqlite.ids import as_blob, as_uuid, format_time, id_floor, id_time, new_id, parse_time
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
 from hypersqlite.site import CheckReport, DropReport, Site
+
+# The shared .duckdb() prototype lives one folder up.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from duck_session import DuckSession, NotExactError  # noqa: E402, F401 (re-exported)
 
 __all__ = [
     'Store',
@@ -380,6 +385,18 @@ class Plan:
             )
         return sum(full.values())
 
+    def duckdb(self, *, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
+        """A DuckDB session whose view holds exactly this plan's rows. Its SQL is DuckDB's.
+
+        On an ordinary table the session holds a copy of it instead.
+        """
+        site = self.table.store.site
+        if self.engine is None:
+            return DuckSession(site, [], tables=[self.table.name, *tables])
+        return DuckSession(
+            site, [(self.table.name, self.predicate, self.engine.chunks)], live=live, tables=tables
+        )
+
     def explain(self) -> str:
         """The predicate, the pruning SQL, and each chunk with its verdict."""
         if self.engine is None:
@@ -669,6 +686,10 @@ class Table:
 
     # ------------------------------------------------------------ reading
 
+    def duckdb(self, *, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
+        """A DuckDB session with this table as a view of every row. Its SQL is DuckDB's."""
+        return self.plan().duckdb(live=live, tables=tables)
+
     def plan(self, predicate: Pred | None = None, *, prune: bool | None = None) -> Plan:
         """The chunks that may hold rows matching the predicate (all of them in test mode)."""
         if predicate is not None and (unknown := _columns_of(predicate) - set(self.columns)):
@@ -946,6 +967,15 @@ class Store:
             if alive:
                 live.append(f'{host}:{pid}')
         return live
+
+    def duckdb(
+        self, *sources: Plan | Table, live: bool = True, tables: Iterable[str] = ()
+    ) -> DuckSession:
+        """One DuckDB session over several plans or tables (a view each), ordinary tables copied."""
+        plans = [source.plan() if isinstance(source, Table) else source for source in sources]
+        hyper = [(p.table.name, p.predicate, p.engine.chunks) for p in plans if p.engine]
+        ordinary = [p.table.name for p in plans if p.engine is None]
+        return DuckSession(self.site, hyper, live=live, tables=[*ordinary, *tables])
 
     def gc(self) -> list[Path]:
         """Delete files queued for deletion whose grace period has passed."""

@@ -41,6 +41,33 @@ class Clock:
         return self.now
 
 
+# Every alert by hour of its id, for step 6. DuckDB SQL: uuid_extract_timestamp reads a uuid7.
+HOURLY = (
+    'SELECT (epoch_ms(uuid_extract_timestamp(id)) - ?) // 3600000 AS hour, count(*), avg(mag) '
+    'FROM alert GROUP BY hour ORDER BY hour'
+)
+
+
+def oracle_hourly(oracle: sqlite3.Connection, start_ms: int) -> list[tuple[int, int, float]]:
+    buckets: defaultdict[int, list] = defaultdict(lambda: [0, 0.0])
+    for raw, mag in oracle.execute('SELECT id, mag FROM alert'):
+        bucket = buckets[(int.from_bytes(raw[:6], 'big') - start_ms) // 3_600_000]
+        bucket[0] += 1
+        bucket[1] += mag
+    return [(hour, n, total / n) for hour, (n, total) in sorted(buckets.items())]
+
+
+def same_rows(got: list[tuple], want: list[tuple]) -> bool:
+    """Equal row by row, floats to 1e-9 (sums run in another order in DuckDB)."""
+    return len(got) == len(want) and all(
+        len(a) == len(b)
+        and all(
+            abs(x - y) < 1e-9 if isinstance(x, float) else x == y for x, y in zip(a, b, strict=True)
+        )
+        for a, b in zip(got, want, strict=True)
+    )
+
+
 def main(folder: Path) -> None:
     clock = Clock()
     rng = random.Random(11)
@@ -164,6 +191,36 @@ def main(folder: Path) -> None:
         f'rewrite of one archived row: {rewrite_time * 1000:.1f} ms; the same update on a '
         f'sealed SQLite chunk: {update_time * 1000:.2f} ms'
     )
+
+    # 6. Analytics through .duckdb() (the replica ruling): DuckDB SQL, explicitly. The view
+    #    holds exactly the window's rows, so the query carries no {where} of its own.
+    with window.duckdb() as duck:
+        got = duck.execute(
+            'SELECT source, avg(mag), count(*) FROM alert GROUP BY source ORDER BY source'
+        ).fetchall()
+        print(duck.explain().splitlines()[0])
+    want = oracle.execute(
+        'SELECT source, avg(mag), count(*) FROM alert WHERE id >= ? AND id < ? '
+        'GROUP BY source ORDER BY source',
+        bounds,
+    ).fetchall()
+    assert same_rows(got, want)
+    # Every alert by hour, archived and live chunks together, in one statement.
+    start_ms = int(START.timestamp() * 1000)
+    with alerts.duckdb() as duck:
+        by_hour = duck.execute(HOURLY, [start_ms]).fetchall()
+    assert same_rows(by_hour, oracle_hourly(oracle, start_ms))
+    print('alerts by hour: ' + ', '.join(f'{h}h {n}' for h, n, _ in by_hour))
+    # live=False: only the chunks that already have a replica.
+    with alerts.duckdb(live=False) as duck:
+        (cached,) = duck.execute('SELECT count(*) FROM alert').fetchone()
+        print(f'live=False: {cached} alerts; ' + duck.explain().splitlines()[0])
+    archived_rows = 0
+    for chunk in alerts.plan():
+        if chunk.state == 'archived':
+            with chunk as conn:
+                archived_rows += conn.execute('SELECT count(*) FROM alert').fetchone()[0]
+    assert cached == archived_rows
     assert alerts.check().ok
     store.close()
     oracle.close()

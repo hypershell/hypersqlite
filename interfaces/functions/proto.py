@@ -18,6 +18,7 @@ from __future__ import annotations
 import bisect
 import os
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -36,6 +37,10 @@ from hypersqlite.ids import new_id as _mint
 from hypersqlite.predicate import Col, Pred
 from hypersqlite.site import CheckReport, ChunkRef, DropReport, Site, Writer
 
+# The shared .duckdb() prototype lives one folder up.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from duck_session import DuckSession, NotExactError  # noqa: E402, F401 (re-exported)
+
 __all__ = [
     'connect',
     'Connection',
@@ -52,6 +57,7 @@ __all__ = [
     'chunk_of',
     'plan',
     'explain',
+    'duckdb',
     'newest',
     'Plan',
     'Chunk',
@@ -512,6 +518,22 @@ def explain(
             'ranges: each chunk holds the ids from its own id up to the next chunk id',
             f'tracking table: SELECT * FROM {table} on this connection (one row per chunk)',
         ]
+    )
+
+
+def duckdb(
+    conn: Connection, *sources: str | Plan, live: bool = True, tables: Iterable[str] = ()
+) -> DuckSession:
+    """A DuckDB session: a view per table name (every row) or plan (exactly its rows).
+
+    The session's SQL is DuckDB's, not SQLite's. Close it (or use `with`) when done.
+    """
+    plans = [plan(conn, source) if isinstance(source, str) else source for source in sources]
+    return DuckSession(
+        _site(conn),
+        [(p.table, p.predicate, [chunk._ref for chunk in p.chunks]) for p in plans],
+        live=live,
+        tables=tables,
     )
 
 

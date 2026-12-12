@@ -1,5 +1,7 @@
 # HyperSQLite, the "functions" proposal
 
+> **Addendum (replica ruling).** Every chunk now keeps its `.db`, and Parquet is a replica behind `.duckdb()`. [replicas.md](replicas.md) supersedes what this proposal says about archiving, `ArchivedChunkError`, `rewrite` and question 5.
+
 No store object and no record classes. `hypersqlite.connect(path)` returns a connection to the
 site's `index.db`: a `sqlite3.Connection`, opened, used and closed the way you already use one.
 Everything else is a module-level function that takes that connection first, as `sqlite3`'s own

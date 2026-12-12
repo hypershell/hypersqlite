@@ -12,6 +12,12 @@ Every proposal sits on the same engine and keeps the same principles:
   application takes part in the plan *correctly*: its chunk SQL must imply the plan's predicate.
 - Chunks are chunks: application code never branches on whether a chunk is SQLite or Parquet.
 
+> **Addendum (replica ruling).** After the gate, the design settled how reads work. Every chunk
+> keeps its `.db`, and Parquet is a library-managed replica behind an explicit `.duckdb()` surface
+> in DuckDB's own SQL. [replicas.md](replicas.md) covers what that removes and how a session
+> works, and E10 measures it. Each proposal has its own `replicas.md` with the shape, example 2's
+> analytics and question 5 revised.
+
 ## What each proposal contains
 
 ```

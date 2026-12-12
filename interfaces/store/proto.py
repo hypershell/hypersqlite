@@ -15,6 +15,7 @@ import heapq
 import itertools
 import os
 import sqlite3
+import sys
 import threading
 import uuid
 from collections import Counter
@@ -34,6 +35,10 @@ from hypersqlite.ids import as_blob, as_uuid, format_time, id_floor, id_time, ne
 from hypersqlite.parquet import parquet_bounds
 from hypersqlite.predicate import Col, Pred
 from hypersqlite.site import CheckReport, ChunkRef, DropReport, Site
+
+# The shared .duckdb() prototype lives one folder up.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from duck_session import DuckSession, NotExactError  # noqa: E402, F401 (re-exported)
 
 __all__ = [
     'open',
@@ -398,6 +403,13 @@ class Store:
         prune = self.prune if prune is None else prune
         return Plan(self, self.site.plan(table, predicate, prune=prune))
 
+    def duckdb(self, *of: Plan | Of, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
+        """A DuckDB session: a view per record type (every row) or plan (its rows)."""
+        raws = [(item if isinstance(item, Plan) else self.plan(item)).raw for item in of]
+        return DuckSession(
+            self.site, [(r.table, r.predicate, r.chunks) for r in raws], live=live, tables=tables
+        )
+
     @contextmanager
     def test_mode(self) -> Iterator[None]:
         """Plans made inside keep every chunk (no pruning): compare results with and without."""
@@ -652,6 +664,13 @@ class Plan:
     def explain(self) -> str:
         """The predicate, the pruning SQL, and every chunk with its verdict."""
         return self.raw.explain()
+
+    def duckdb(self, *, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
+        """A DuckDB session whose view holds exactly this plan's rows. Its SQL is DuckDB's."""
+        raw = self.raw
+        return DuckSession(
+            self.store.site, [(raw.table, raw.predicate, raw.chunks)], live=live, tables=tables
+        )
 
     def map[T](
         self, fn: Callable[[sqlite3.Connection, Chunk], T], *, workers: int | None = None

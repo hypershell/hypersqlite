@@ -1,5 +1,7 @@
 # HyperSQLite: the "tables" interface
 
+> **Addendum (replica ruling).** Every chunk now keeps its `.db`, and Parquet is a replica behind `.duckdb()`. [replicas.md](replicas.md) supersedes what this proposal says about archiving, `ArchivedChunkError`, `rewrite` and question 5.
+
 A table handle carries everything about one table: its columns, its policies, its writes and its
 plans. There are no record classes and no query builder. You write SQL; the handle tells you which
 chunks to run it on and puts the plan's predicate into it.

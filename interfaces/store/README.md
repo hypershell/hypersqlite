@@ -1,5 +1,7 @@
 # HyperSQLite, the "store" proposal
 
+> **Addendum (replica ruling).** Every chunk now keeps its `.db`, and Parquet is a replica behind `.duckdb()`. [replicas.md](replicas.md) supersedes what this proposal says about archiving, `ArchivedChunkError`, `rewrite` and question 5.
+
 One object, the store, stands for a site. Records are plain dataclasses that know their table.
 Every read and write is a `with` block that hands you a stdlib `sqlite3` connection to the
 right file, and you write the SQL. This is the shape of the original sketch:

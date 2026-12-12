@@ -124,3 +124,32 @@ bounds; a copy of the registration in each chunk's `_meta` and Parquet metadata,
 chunk's largest id; and one index connection per thread. The functions proposal also found two
 races, now fixed in the engine: a losing archiver unlinked the winner's file, and threaded reads
 shared one index connection.
+
+## Addendum: after the replica ruling
+
+Every chunk keeps its `.db`, and Parquet is a replica behind `.duckdb()` ([replicas.md](replicas.md)).
+The recommendation stays **tables**. The ruling changes these lines above:
+
+- **Question 7 is settled.** SQLite owns every `.db`. DuckDB appears only behind `.duckdb()`.
+- **Question 5 becomes a warming policy.** The proposed name is `columnar_after`, measured by the
+  age of the newest row. A stale replica is refreshed on demand, so the policy no longer guards
+  correctness, and a setting that is too short costs a refresh, not an error. Replicas built for
+  sealed chunks are kept.
+- **Question 1 narrows.** With nothing frozen, routing by id no longer refuses late rows. They
+  land in the old chunk through the dirty cycle. Routing by arrival is still the recommendation:
+  a late row then costs one write to the active chunk, not a dirty cycle on a sealed one, a
+  widened bound and a stale replica. But the case against routing by id is now cost, not
+  failure.
+- **The silent hazard does not reach `.duckdb()`.** A session's view holds exactly the plan's
+  rows, with the predicate in DuckDB SQL. A predicate DuckDB would not evaluate as SQLite does is
+  refused (`NotExactError`).
+- **Proposed: drop the `archived` state.** With `version` and `replica` on the tracking row, "has
+  a fresh replica" is `replica = version`. A state for it would go stale on the next update. A
+  chunk is active, closing or sealed.
+
+For the engine gaps listed above, phase 3 now drops the rewrite path, `ArchivedChunkError`,
+loading Parquet into SQLite, and "checking archived chunks' bounds". It adds the `version` and
+`replica` columns bumped by the dirty cycle, replica files `{id}.v{version}.pq` with superseded
+versions sent to `_deferred`, the backup-then-convert refresh (E10) with streaming as the
+fallback, per-session snapshots of live chunks, `.duckdb()` itself, and the warming pass in
+maintenance.

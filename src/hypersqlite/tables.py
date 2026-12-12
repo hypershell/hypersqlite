@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: every name and signature here (Store, Table, Plan, Chunk; read, write and row
+#   forms) may change with the interface rulings: scoping, rows, key lookup, update form,
+#   aggregates, naming, async, connection ownership, insert form (axes 1-9). See
+#   interfaces/scenarios.md.
 
 """The tables interface: table handles that carry their own plans.
 

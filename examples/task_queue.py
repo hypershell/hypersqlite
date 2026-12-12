@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: written against the current surface; it will be rewritten to whatever the interface
+#   rulings choose (all axes). See interfaces/scenarios.md.
 
 """Worked example 1: a task queue.
 

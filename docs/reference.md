@@ -1,3 +1,5 @@
+> **Provisional:** every member listed here may change with the interface rulings (all axes). See [interfaces/scenarios.md](../interfaces/scenarios.md).
+
 # Reference
 
 Every public call, with its signature, what it does, and what it raises. The [guide](guide.md)

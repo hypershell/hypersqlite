@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: error names, and when IdRangeError is raised, may change with the interface
+#   rulings: naming and the supplied-id question (axis 6). See interfaces/scenarios.md.
 
 """Exceptions."""
 

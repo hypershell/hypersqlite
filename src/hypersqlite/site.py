@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: the id guard and key uniqueness across chunks (a supplied id inserted again after
+#   rotation), the update and write_chunk forms, and the maintenance pass and lease may change
+#   with the interface rulings: supplied ids, update form, maintenance default (axes 4, 10, and
+#   the supplied-id question). See interfaces/scenarios.md.
 
 """The engine facade: a site directory, its index, its hyper tables and their chunks."""
 

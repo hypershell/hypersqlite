@@ -1,3 +1,5 @@
+> **Provisional:** the API shown here is under review: names, signatures, row types and read and write forms may change with the interface rulings (all axes). See [interfaces/scenarios.md](interfaces/scenarios.md).
+
 # HyperSQLite
 
 SQLite with time-chunked hyper tables, and Parquet replicas of sealed chunks for analytics.

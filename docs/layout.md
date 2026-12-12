@@ -1,3 +1,5 @@
+> **Provisional:** the files and tables are settled; the id guard (invariant 7) and the maintenance lease may change with the supplied-id question and the maintenance default (axis 10). See [interfaces/scenarios.md](../interfaces/scenarios.md).
+
 # On disk, and the guarantees between the files
 
 What a store directory holds, and the invariants the library keeps between `index.db`, the chunk

@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: the exported names may change with the interface rulings (all axes, naming above
+#   all). See interfaces/scenarios.md.
 
-"""SQLite with distributed hyper tables and automatic columnar transition for older chunks."""
+"""SQLite with time-chunked hyper tables, and Parquet replicas of sealed chunks for analytics.
+
+Provisional: the public surface is under review; names and signatures may change.
+"""
 
 from hypersqlite.duck import DuckSession
 from hypersqlite.errors import HyperError, IdRangeError, NotExactError, PlanMismatchError

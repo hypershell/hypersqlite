@@ -1,3 +1,5 @@
+> **Provisional:** this guide describes the current surface, which is under review; names, signatures and forms may change with the interface rulings (all axes). See [interfaces/scenarios.md](../interfaces/scenarios.md).
+
 # HyperSQLite user guide
 
 This guide explains how HyperSQLite stores rows, then how to write, read, analyse and look after

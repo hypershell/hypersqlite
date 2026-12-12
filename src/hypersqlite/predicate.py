@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: how a predicate is rendered into chunk SQL ({where} with parameters, or a view with
+#   literals), and the Col helper names, may change with the interface rulings: scoping and naming
+#   (axes 1, 6). See interfaces/scenarios.md.
 
 """The pruning grammar: predicates rendered for the tracking table and for chunk rows."""
 

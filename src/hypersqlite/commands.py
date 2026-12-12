@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
+# Provisional: the `db` command names, the Database and MaintainedDatabase mixins, and the
+#   maintenance default may change with the interface rulings: naming and maintenance default
+#   (axes 6, 10). See interfaces/scenarios.md.
 
 """The `db` command group and the mixins an application uses, on CmdKit v3.
 

@@ -34,11 +34,11 @@ A `Store` is a context manager. `close()` closes its connections.
 
 | Member | Behaviour |
 |---|---|
-| `store.index` | The application's connection to `index.db`. Reads anything. Writes and DDL on tracking rows or library tables raise `sqlite3.DatabaseError` (not authorized). |
+| `store.index` | The application's connection to `index.db`. Reads anything. Writes and DDL on tracking rows or library tables raise `sqlite3.DatabaseError` (not authorized), in any attached database but `temp`. |
 | `store.table(name) -> Table` | A handle on a table in `index.db`, ordinary or hyper. Raises `KeyError` if there is none. Handles are cached. |
 | `store.tables() -> list[str]` | Every application table in `index.db`, sorted. Library tables are left out. |
 | `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. |
-| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
+| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on; the lease is renewed after each table. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
 | `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. |
 | `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table. |
 | `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. |
@@ -153,8 +153,9 @@ ordinary table, the plan has one chunk: `index.db`. Raises `ValueError` for an u
 - `repaired`: what repair fixed;
 - `ok`: true if nothing above is wrong.
 
-With `repair=True`, only stale claims and unclaimed dirty counts are cleared, and those chunks' bounds
-are recomputed.
+With `repair=True`, only stale claims and unclaimed dirty counts are cleared. In the same
+transaction each such chunk gets the bounds its file records and a new version. A sealed chunk whose
+bounds are still wrong is then recomputed exactly.
 
 ## Plan
 
@@ -164,7 +165,7 @@ are recomputed.
 | `plan.considered`, `plan.pruned` | Chunks in the table, and how many were left out. |
 | `plan.predicate`, `plan.prune`, `plan.chunks_read` | What the plan was made with, and how many chunks the helpers have opened. |
 | `plan.where(alias=None) -> (str, dict)` | The predicate on one chunk's rows, in SQLite, with named parameters `:_w0`, `:_w1`, and so on. |
-| `plan.explain() -> str` | The predicate and the pruning SQL, then every chunk with its state, version, dirty count, replica and verdict, then the predicate's columns that carry no stats. |
+| `plan.explain() -> str` | The predicate and the pruning SQL, the chunks considered, kept and pruned, then every kept chunk with its state, version, dirty count and replica, then the predicate's columns that carry no stats. |
 | `plan.duckdb(*, live=True, tables=()) -> DuckSession` | A session whose view holds exactly this plan's rows. |
 
 ### Templates
@@ -179,7 +180,7 @@ OR them. The library cannot check that, but `verify` and test mode can.
 |---|---|
 | `plan.query(template, params=None, *, newest_first=False)` | Runs the template on each kept chunk in turn and chains the rows. One chunk is open at a time. |
 | `plan.merge(template, params=None, *, key=itemgetter(0), reverse=False)` | Rows in one order across chunks. Each chunk's rows must come in key order, or `ValueError` is raised. Every kept chunk is held open at once. |
-| `plan.latest(n, template, params=None, *, key=itemgetter(0)) -> list` | The `n` rows with the newest keys, newest first. The template must `ORDER BY` the key `DESC`. Chunks whose recorded newest key is older than the `n`th row found are skipped. |
+| `plan.latest(n, template, params=None, *, key=itemgetter(0)) -> list` | The `n` rows with the newest keys, newest first. The template must `ORDER BY` the key `DESC`. Chunks whose recorded newest key is older than the `n`th row found are skipped. `n = 0` returns `[]`. |
 | `plan.map(fn, *, workers=None) -> list` | `fn(conn, chunk)` on every kept chunk in threads, each with its own connection. Results come back in chunk order. |
 | `plan.verify(template, params=None) -> int` | Runs the template pruned and unpruned and compares the rows as multisets. Returns the row count, or raises `PlanMismatchError`. |
 

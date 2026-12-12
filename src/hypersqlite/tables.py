@@ -299,6 +299,10 @@ class Plan:
         Without pruning (test mode) every chunk is read.
         """
         sql, values = self._render(template, params)
+        if n < 0:
+            raise ValueError(f'latest() needs n >= 0, not {n}')
+        if n == 0:
+            return []
         best: list[tuple[bytes, int, tuple]] = []
         for chunk in sorted(self.chunks, key=lambda c: c.id or uuid.UUID(int=0), reverse=True):
             if self.prune and len(best) >= n and chunk.upper is not None:
@@ -379,7 +383,7 @@ class Table:
 
     def __init__(self, store: Store, name: str) -> None:
         self.store, self.name = store, name
-        self._writer: Any = None
+        self._local = threading.local()  # one writer per thread: a Writer is not thread-safe
         self._columns: tuple[str, ...] | None = None
 
     # ------------------------------------------------------------ description
@@ -477,9 +481,10 @@ class Table:
         return self.store.new_id()
 
     def _writer_for(self) -> Any:
-        if self._writer is None:
-            self._writer = self.store.site.writer(self.name)
-        return self._writer
+        writer = getattr(self._local, 'writer', None)
+        if writer is None:
+            writer = self._local.writer = self.store.site.writer(self.name)
+        return writer
 
     @contextmanager
     def batch(self) -> Iterator[sqlite3.Connection]:
@@ -724,14 +729,18 @@ class Store:
     def _authorizer(
         self, action: int, arg1: str | None, arg2: str | None, db: str | None, _: str | None
     ) -> int:
-        """Refuse writes and DDL that would touch chunk bookkeeping in index.db."""
+        """Refuse writes and DDL that would touch chunk bookkeeping in index.db.
+
+        The names are refused in every schema but temp, so attaching index.db under another
+        name, or a chunk file, does not open a way around the check.
+        """
         if action in _WRITES:
             table = arg1
         elif action in _DDL_ON_TABLE:
             table = arg1 if _DDL_ON_TABLE[action] == 1 else arg2
         else:
             return sqlite3.SQLITE_OK
-        if db not in (None, 'main') or table is None:
+        if db == 'temp' or table is None:
             return sqlite3.SQLITE_OK
         if table in LIBRARY_TABLES:
             return sqlite3.SQLITE_DENY

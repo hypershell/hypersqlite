@@ -1,6 +1,6 @@
 # HyperSQLite
 
-SQLite with distributed hyper tables and automatic columnar transition for older chunks.
+SQLite with time-chunked hyper tables, and Parquet replicas of sealed chunks for analytics.
 
 HyperSQLite is a Python library, not a server. A database is a directory. Its `index.db` holds
 your ordinary tables. Each *hyper* table keeps its rows in time-ordered SQLite chunk files named
@@ -54,7 +54,7 @@ store.maintain()  # rotate, seal, warm replicas, collect files (or `db maintain`
 
 - Python 3.14 or newer.
 - DuckDB 2.0 (installed with the package).
-- CmdKit 3.0 for the `db` commands.
+- CmdKit 3.0 (installed with the package): rotation and duration types, and the `db` commands.
 - One host. Many processes may share a store, with many readers and one writer at a time per
   chunk, on a local filesystem. SQLite's WAL mode needs shared memory, so a store must not be
   shared across hosts over a network filesystem.

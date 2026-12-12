@@ -72,7 +72,9 @@ class Database(Options):
     @cached_property
     def store(self) -> Store:
         store = Store(
-            self.database_path, clock=self.database_clock, busy_timeout=self.database_timeout
+            self.database_path,
+            clock=type(self).database_clock,  # from the class: a plain function stays unbound
+            busy_timeout=self.database_timeout,
         )
         return self.exit_stack.enter_context(store)
 
@@ -360,8 +362,9 @@ class DbCommand(ApplicationGroup):
     """
     Look after the application's database.
 
-    The site is the application's ``database.path``. Every command that changes chunks
-    takes the site's maintenance lease, so it never races the background maintainer.
+    The site is the application's ``database.path``. ``maintain``, ``seal`` and ``warm``
+    take the site's maintenance lease, so no two of them run at once; ``rotate``, ``gc``,
+    ``drop``, ``rebuild`` and ``check --repair`` do not take it.
     """
 
     name = 'db'

@@ -393,6 +393,7 @@ class Writer:
         self.site = site
         self.table = table
         self.index = connect(site.path / INDEX, busy_timeout=site.busy_timeout)
+        self._finalizer = weakref.finalize(self, self.index.close)
         self.info: HyperInfo | None = None
         self.active: uuid.UUID | None = None
         self.created: datetime | None = None
@@ -400,7 +401,7 @@ class Writer:
         self._version: int | None = None
 
     def close(self) -> None:
-        self.index.close()
+        self._finalizer()
 
     def _data_version(self) -> int:
         return self.index.execute('PRAGMA data_version').fetchone()[0]
@@ -565,7 +566,7 @@ class Site:
         self.extension_directory = extension_directory
         self.use_extension = use_extension
         self.clock = clock
-        self._writers: list[Writer] = []
+        self._writers: weakref.WeakSet[Writer] = weakref.WeakSet()
         self._chunks = ChunkCache(cache_size, busy_timeout=busy_timeout)
         self._duck: duckdb.DuckDBPyConnection | None = None
         self._duck_lock = threading.Lock()
@@ -632,7 +633,7 @@ class Site:
         return held.conn
 
     def close(self) -> None:
-        for writer in self._writers:
+        for writer in list(self._writers):
             writer.close()
         self._writers.clear()
         self._chunks.close()
@@ -868,7 +869,7 @@ class Site:
         """A writer for a hyper table (meant to be one per process and table)."""
         self.info(table)
         writer = Writer(self, table)
-        self._writers.append(writer)
+        self._writers.add(writer)  # closed with the site, or when no one holds it
         return writer
 
     def rotate(self, table: str) -> uuid.UUID:

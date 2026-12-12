@@ -45,8 +45,9 @@ Inside `table.batch()`, `new_id()` is an SQL function that does the same.
 
 **Rows are routed by arrival.** Every insert goes to the active chunk, whatever its id says. So an
 id supplied by the application must be close to now. The table's `id_tolerance` (default five
-minutes) is the limit. A batch with an id further from now than that raises `IdRangeError` and is
-rolled back whole. The tolerance lets a client that minted ids a moment ago, or a slightly skewed
+minutes) is the limit. Every key a batch inserts or changes must be a 16-byte UUIDv7 no further from
+now than that; one that is not raises `IdRangeError`, and the batch is rolled back whole. An update
+context (`table.update`, `update_many`) changes rows in place: it refuses inserts and key changes. The tolerance lets a client that minted ids a moment ago, or a slightly skewed
 clock, insert normally. It keeps every chunk's id range close to its time span, which is what
 time-range reads prune on. Importing history with old ids is not supported in this release.
 
@@ -229,8 +230,10 @@ deleted from the chunks that straddle the cutoff.
 - claims whose process has exited.
 
 `check(repair=True)` clears only the claims it can tell are stale: their process on this host has
-exited, or the dirty count exceeds the chunk's claims. It then recomputes those chunks' bounds
-exactly. It leaves alone claims held by live processes and by other hosts.
+exited, or the dirty count exceeds the chunk's claims. In the same `index.db` transaction it gives
+each such chunk the bounds its file records and a new version, so its replica goes stale. A sealed
+chunk whose bounds are still wrong is recomputed exactly. Claims held by live processes and by
+other hosts are left alone.
 
 `table.rebuild_index()` re-registers chunk files that `index.db` has lost. It reads each `.db`
 file's own record of its table, state and bounds, and restores the table's registration from the
@@ -241,7 +244,8 @@ newest chunk if `index.db` lost that too.
 `store.index` is yours, for DDL, ordinary tables and joins. It may read anything, including the
 tracking rows. It may not write them: writes and DDL that touch a hyper table's tracking rows or the
 library's own tables (`_hyper`, `_deferred`, `_lease`, `_claim`) fail with
-`sqlite3.DatabaseError: not authorized`.
+`sqlite3.DatabaseError: not authorized`. The check goes by name in every attached database except
+`temp`, so attaching `index.db` or a chunk under another name does not get around it.
 
 ## Limits in this release
 
@@ -250,3 +254,7 @@ library's own tables (`_hyper`, `_deferred`, `_lease`, `_claim`) fail with
 - A hyper table cannot have triggers of its own.
 - Which columns carry stats is fixed when the table is made hyper.
 - Importing history with old ids is not supported.
+- A key is unique within a chunk, not across chunks. Inserting a supplied id again after the chunk
+  that holds it has rotated stores a second row with that key.
+- Indexes are fixed when the table is made hyper: `store.index` refuses `CREATE INDEX` on a hyper
+  table, and new chunks copy the recorded indexes.

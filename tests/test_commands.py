@@ -74,3 +74,17 @@ def test_check_and_warm(site: dict[str, str], clock: Clock, capsys) -> None:
     out = capsys.readouterr().out
     assert 'task: ok' in out and 'task: warmed 0' in out  # no columnar_after
     assert App.main(['db', 'warm', 'nope'], environ=site) != 0
+
+
+def test_a_plain_function_clock_is_not_bound(site: dict[str, str], clock: Clock, monkeypatch):
+    def plain_clock():  # a function on the class would become a method if read from self
+        return clock()
+
+    monkeypatch.setattr(Database, 'database_clock', plain_clock)
+    assert App.main(['serve'], environ=site) == 0
+    assert PASSES[0] is not None
+
+
+def test_the_group_help_names_the_commands_that_take_the_lease() -> None:
+    assert '``maintain``, ``seal`` and ``warm``' in (DbCommand.__doc__ or '')
+    assert 'background' not in (DbCommand.__doc__ or '')

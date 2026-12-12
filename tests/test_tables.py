@@ -4,6 +4,7 @@
 """The tables interface: handles, plans and their templates, refusals, and test mode."""
 
 import sqlite3
+import threading
 from datetime import timedelta
 
 import pytest
@@ -179,3 +180,49 @@ def test_describe(store: Store, clock: Clock) -> None:
     fill(store, clock)
     text = hypersqlite.describe(store.info())
     assert 'label: ordinary, 2 rows' in text and 'stats on id, exit_code' in text
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def test_latest_of_none_is_empty(store: Store) -> None:
+    task = store.table('task')
+    task.insert([{'label': 'a', 'status': 'queued'}])
+    template = 'SELECT id FROM task WHERE {where} ORDER BY id DESC LIMIT :n'
+    assert task.plan().latest(0, template, {'n': 0}) == []
+    with pytest.raises(ValueError):
+        task.plan().latest(-1, template, {'n': 1})
+
+
+def test_an_attached_copy_of_the_index_is_guarded_too(store: Store, tmp_path) -> None:
+    store.index.execute('ATTACH DATABASE ? AS copy', (str(store.path / 'index.db'),))
+    for sql in ('DELETE FROM copy.task', 'DELETE FROM copy."_claim"', 'DROP TABLE copy."_hyper"'):
+        with pytest.raises(sqlite3.DatabaseError):
+            store.index.execute(sql)
+    store.index.execute('DETACH DATABASE copy')
+    store.index.execute('ATTACH DATABASE ? AS other', (str(tmp_path / 'other.db'),))
+    store.index.execute('CREATE TABLE other.notes (x)')
+    store.index.execute('INSERT INTO other.notes VALUES (1)')
+    store.index.execute('DETACH DATABASE other')
+
+
+def test_each_thread_writes_through_its_own_writer(store: Store) -> None:
+    task = store.table('task')
+    writers, errors = [], []
+
+    def work() -> None:
+        try:
+            writers.append(task._writer_for())
+            for _ in range(20):
+                task.insert([{'label': 'a', 'status': 'queued'}])
+        except Exception as error:  # noqa: BLE001 - collected for the assertion
+            errors.append(error)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and len({id(w) for w in writers}) == 4
+    counted = list(task.plan().query('SELECT count(*) FROM task WHERE {where}'))
+    assert sum(n for (n,) in counted) == 80

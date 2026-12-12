@@ -61,8 +61,11 @@ def close_connections() -> Iterator[None]:
 
 
 def extension_directory() -> str | None:
-    """A DuckDB extension directory, if one is set. Nothing loads an extension any more,
-    so DuckDB tests never need it; it is passed through so DuckDB never looks elsewhere."""
+    """A DuckDB extension directory holding the sqlite extension, if one is set.
+
+    With it, replicas convert through the extension; without it, rows stream through Python.
+    Tests that need one route or the other say so.
+    """
     return os.environ.get('HYPERSQLITE_DUCKDB_EXTENSIONS')
 
 
@@ -90,8 +93,8 @@ def create_events(site: Site, rows: Sequence[tuple[Any, ...]] = ()) -> None:
 
 
 def insert(site: Site, writer: Any, rows: Sequence[tuple[Any, ...]]) -> list[bytes]:
-    """Insert (x, y, z) rows through a writer; returns their keys."""
-    keys = [new_id().bytes for _ in rows]
+    """Insert (x, y, z) rows through a writer, keyed at the site's clock; returns their keys."""
+    keys = [new_id(site.clock()).bytes for _ in rows]
     with writer.insert() as conn:
         conn.executemany(
             'INSERT INTO events (id, x, y, z) VALUES (?, ?, ?, ?)',

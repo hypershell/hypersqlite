@@ -85,7 +85,7 @@ class MaintainedDatabase(Database):
     Database.
 
     For a long-running command: ``self.store`` also runs maintenance (rotate what is due,
-    seal, archive, collect files) in a background thread, under the site's lease, every
+    seal, warm replicas, collect files) in a background thread, under the site's lease, every
     ``database.maintain_interval``. Pass ``--no-maintain`` when cron runs ``db maintain``.
     """
 
@@ -128,9 +128,10 @@ class DbCheck(Application, Database):
     """
     Check hyper tables: bounds of sealed chunks, chunks left dirty, orphan and missing files.
 
-    With --repair, bounds are recomputed for broken and dirty chunks, but only when no
-    process that claimed the chunk may still be writing (see the claims in the reference).
-    Exits with status 65 if anything is left wrong.
+    With --repair, only claims that can be told stale are cleared (their process on this host
+    has exited), and bounds are recomputed for broken chunks and for chunks those claims held.
+    Claims by live processes, or by another host's, are left alone. Exits with status 65 if
+    anything is left wrong.
     """
 
     name = 'check'
@@ -149,13 +150,16 @@ class DbCheck(Application, Database):
         bad = 0
         for name in hyper_tables(self.store, self.tables):
             report = self.store.table(name).check(repair=self.repair)
-            busy = getattr(report, 'busy', [])
             problems = [
                 *(f'chunk {c} {col}: {why}' for c, col, why in report.bad_bounds),
                 *(f'chunk {c} dirty' for c in report.dirty),
+                *(
+                    f'stale claim on chunk {c.chunk} by {c.host}:{c.pid}'
+                    for c in report.stale_claims
+                ),
+                *(f'chunk {c} dirty beyond its claims' for c in report.unclaimed),
                 *(f'missing file for chunk {c}' for c in report.missing),
                 *(f'orphan file {path.name}' for path in report.orphans),
-                *(f'not repaired: claimed by live process {owner}' for owner in busy),
             ]
             if report.repaired:
                 print(f'{name}: repaired {len(report.repaired)} chunks')
@@ -169,7 +173,7 @@ class DbCheck(Application, Database):
 
 class DbMaintain(Application, Database):
     """
-    Maintain the site: rotate what is due, seal, archive what the policy says, collect files.
+    Maintain the site: rotate what is due, seal, warm replicas, collect files.
 
     One pass under the site's maintenance lease, or a pass every --interval with --loop.
     A pass is skipped (status 75 for a single pass) while another process holds the lease.
@@ -199,7 +203,7 @@ class DbMaintain(Application, Database):
                 else:
                     print(
                         f'{name}: rotated {int(done["rotated"])}, sealed {len(done["sealed"])}, '
-                        f'archived {len(done["archived"])}'
+                        f'warmed {len(done["warmed"])}'
                     )
             if not self.loop:
                 return ExitStatus.SUCCESS
@@ -239,10 +243,15 @@ class DbSeal(Application, Database):
                 print(f'{name}: sealed {len(self.store.table(name).seal_due())}')
 
 
-class DbArchive(Application, Database):
-    """Archive sealed chunks the policy says are due, or one chunk named with --chunk."""
+class DbWarm(Application, Database):
+    """
+    Build the Parquet replicas columnar_after says are due, or one chunk's with --chunk.
 
-    name = 'archive'
+    A replica is built from a sealed, clean chunk, beside its .db, and kept until a write
+    makes it stale. Analytics build missing replicas on demand; warming builds them ahead.
+    """
+
+    name = 'warm'
 
     @argument
     def tables(self, *names: str) -> tuple[str, ...]:
@@ -251,7 +260,7 @@ class DbArchive(Application, Database):
 
     @option
     def chunk(self, chunk_id: str | None = None) -> str | None:
-        """Archive this chunk (it must be sealed and clean), due or not."""
+        """Build this chunk's replica (it must be sealed and clean), due or not."""
         ...
 
     def run(self) -> None:
@@ -263,10 +272,12 @@ class DbArchive(Application, Database):
                 raise Failure('another process holds the maintenance lease', ExitStatus.TEMPORARY)
             for name in names:
                 table = self.store.table(name)
-                if self.chunk is not None:
-                    print(f'{name}: wrote {table.archive(self.chunk).name}')
+                if self.chunk is None:
+                    print(f'{name}: warmed {len(table.warm_due())}')
+                elif (path := table.refresh(self.chunk)) is None:
+                    raise Failure(f'{name}: chunk {self.chunk} is not sealed and clean')
                 else:
-                    print(f'{name}: archived {len(table.archive_due())}')
+                    print(f'{name}: {path.name}')
 
 
 class DbGc(Application, Database):
@@ -283,7 +294,7 @@ class DbDrop(Application, Database):
     Remove every row of a hyper table older than a time.
 
     Whole chunks before it are unregistered (their files collected after grace); rows are
-    deleted from the chunks that straddle it, archived ones through a rewrite.
+    deleted from the chunks that straddle it.
     """
 
     name = 'drop'
@@ -316,8 +327,7 @@ class DbDrop(Application, Database):
         report = table.drop_before(self.before)
         print(
             f'{name}: dropped {len(report.dropped)} chunks, trimmed '
-            f'{sum(report.trimmed.values())} rows from {len(report.trimmed)}, '
-            f'skipped {len(report.skipped)} claimed by a rewrite'
+            f'{sum(report.trimmed.values())} rows from {len(report.trimmed)}'
         )
 
 
@@ -345,4 +355,4 @@ class DbCommand(ApplicationGroup):
     """
 
     name = 'db'
-    commands = (DbInfo, DbCheck, DbMaintain, DbRotate, DbSeal, DbArchive, DbGc, DbDrop, DbRebuild)
+    commands = (DbInfo, DbCheck, DbMaintain, DbRotate, DbSeal, DbWarm, DbGc, DbDrop, DbRebuild)

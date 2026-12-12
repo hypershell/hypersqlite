@@ -68,7 +68,7 @@ def fill(store: hypersqlite.Store, clock: Clock, oracle: sqlite3.Connection) -> 
     store.index.executescript(SCHEMA)
     oracle.executescript(SCHEMA)
     store.table('task').make_hyper('64K', no_stats=['command'])
-    store.table('alert').make_hyper('@hourly', archive_age='2h')
+    store.table('alert').make_hyper('@hourly', columnar_after='2h')
     for minute in range(0, 360, 6):
         clock.now = START + timedelta(minutes=minute)
         store.table('task').insert(
@@ -101,12 +101,12 @@ def main(folder: Path) -> None:
     tasks, alerts = store.table('task'), store.table('alert')
     clock.now = START + timedelta(hours=6, minutes=1)
 
-    # 1. Rotate now; seal what is due; archive what is due; collect deferred files.
+    # 1. Rotate now; seal what is due; warm the replicas that are due; collect deferred files.
     print(f'rotated task: new active chunk {tasks.rotate()}')
     print(f'rotated alert when due: {alerts.rotate_due()}')
     clock.now += timedelta(minutes=2)
     print(f'sealed: task {len(tasks.seal_due())}, alert {len(alerts.seal_due())}')
-    print(f'archived alert: {len(alerts.archive_due())} (task has no archive policy)')
+    print(f'warmed alert: {len(alerts.warm_due())} (task has no columnar_after)')
     clock.now += timedelta(minutes=2)
     print(f'collected {len(store.gc())} deferred files')
     # The same work as a long-running process does it: a background thread, under the lease.
@@ -141,14 +141,17 @@ def main(folder: Path) -> None:
     code = CRASH.format(here=str(HERE), site=str(store.path), row=row.hex())
     killed = subprocess.run([sys.executable, '-c', code], env={**os.environ}, check=False)
     report = tasks.check()
-    print(f'after a writer died (exit {killed.returncode}): dirty {len(report.dirty)}')
-    with tasks.update(row) as conn:  # a live writer in this process holds the same chunk
-        refused = tasks.check(repair=True)
-        print(f'repair while this process holds a claim: refused ({len(refused.busy)} live)')
     print(
-        f'repair once only dead owners remain: repaired {len(tasks.check(repair=True).repaired)}'
-        f', ok {tasks.check().ok}'
+        f'after a writer died (exit {killed.returncode}): dirty {len(report.dirty)}, '
+        f'stale claims {len(report.stale_claims)}'
     )
+    with tasks.update(row) as conn:  # a live writer in this process holds the same chunk
+        tasks.check(repair=True)
+        held = store.site.claims('task')
+        print(f'repair with a live writer: the dead claim cleared, {len(held)} live claim kept')
+        assert len(held) == 1 and held[0].pid == os.getpid()
+    print(f'after the live writer released the chunk: ok {tasks.check().ok}')
+    assert tasks.check().ok
 
     # 3. Drop alerts before 02:30: whole chunks before it go, the straddler is trimmed.
     cutoff = START + timedelta(hours=2, minutes=30)
@@ -183,6 +186,7 @@ def main(folder: Path) -> None:
     for argv in (
         ['db', 'rotate', 'task'],
         ['db', 'maintain'],
+        ['db', 'warm', 'alert'],
         ['db', 'check'],
         ['db', 'drop', 'alert', '--before', '2026-03-01T04:00:00'],
         ['db', 'drop', 'alert', '--before', '2026-03-01T04:00:00', '--yes'],

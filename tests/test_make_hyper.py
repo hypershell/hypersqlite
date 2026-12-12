@@ -25,7 +25,8 @@ def test_moves_rows_and_indexes(site: Site) -> None:
     assert info.stats == ('id', 'x')
     rows = tracking(site)
     assert len(rows) == 1
-    assert rows[0]['state'] == 'active' and rows[0]['format'] == 'sqlite'
+    assert rows[0]['state'] == 'active'
+    assert (rows[0]['version'], rows[0]['replica']) == (0, None)
     assert rows[0]['dirty'] == 0
     assert {'id_min', 'id_max', 'id_nulls', 'x_min', 'x_max', 'x_nulls'} <= rows[0].keys()
     assert 'y_min' not in rows[0]
@@ -53,6 +54,7 @@ def test_moves_rows_and_indexes(site: Site) -> None:
     assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
     assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
     meta = dict(conn.execute('SELECT key, value FROM _meta'))
+    assert json.loads(meta.pop('registration'))['name'] == 'events'
     assert meta == {
         'table': 'events',
         'chunk': str(chunk_id),

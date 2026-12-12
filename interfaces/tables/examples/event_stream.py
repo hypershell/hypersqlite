@@ -74,11 +74,12 @@ def main(folder: Path) -> None:
     oracle = sqlite3.connect(folder / 'oracle.db', isolation_level=None)
     oracle.executescript(SCHEMA)
 
-    # 1. Hourly chunks, stats on every column (mag among them), archive after two hours.
+    # 1. Hourly chunks, stats on every column (mag among them), Parquet replicas warmed once a
+    #    chunk's newest row is two hours old.
     store = hypersqlite.Store(folder / 'site', clock=clock, maintain=False)
     store.index.executescript(SCHEMA)
     alerts = store.table('alert')
-    alerts.make_hyper('@hourly', archive_age='2h')
+    alerts.make_hyper('@hourly', columnar_after='2h')
 
     # 2. 20,000 alerts in batches of 500 over six hours. A burst of bright alerts (mag < 12)
     #    arrives in the third hour only.
@@ -104,12 +105,13 @@ def main(folder: Path) -> None:
         clock.now += timedelta(minutes=9)
     print(f'inserted 20000 alerts; clock at {clock.now:%H:%M}; chunks {alerts.info()["chunks"]}')
 
-    # 3. Archive what is due (here one maintenance pass: rotate, seal, archive, gc).
+    # 3. One maintenance pass: rotate, seal, warm the replicas that are due, gc. Every chunk
+    #    keeps its .db; a replica is a Parquet copy beside it.
     clock.now += timedelta(minutes=2)
     report = store.maintain()
     print(
         f'maintenance: sealed {len(report["alert"]["sealed"])}, '
-        f'archived {len(report["alert"]["archived"])}; chunks {alerts.info()["chunks"]}'
+        f'warmed {len(report["alert"]["warmed"])}; chunks {alerts.info()["chunks"]}'
     )
 
     # 4a. The latest 10 alerts, newest first, reading as few chunks as the bounds allow.
@@ -126,7 +128,7 @@ def main(folder: Path) -> None:
         f'newest mag {latest[0][2]:.2f} from {latest[0][1]}'
     )
 
-    # 4b. Mean mag per source over 03:30-05:30, across archived, sealed and live chunks:
+    # 4b. Mean mag per source over 03:30-05:30, across sealed and live chunks:
     #     partial sums per chunk in threads, combined here.
     low, high = START + timedelta(hours=3.5), START + timedelta(hours=5.5)
     window = alerts.plan(alerts.c.id.time_between(low, high))
@@ -148,9 +150,9 @@ def main(folder: Path) -> None:
     )
     assert means.keys() == expected.keys()
     assert all(math.isclose(means[s], expected[s], rel_tol=1e-12) for s in means)
-    formats = sorted({chunk.format for chunk in window})
+    states = sorted({chunk.state for chunk in window})
     print(
-        f'mean mag 03:30-05:30 over {len(window)} chunks ({", ".join(formats)}): '
+        f'mean mag 03:30-05:30 over {len(window)} chunks ({", ".join(states)}): '
         + ', '.join(f'{s} {m:.3f}' for s, m in means.items())
     )
 
@@ -163,37 +165,36 @@ def main(folder: Path) -> None:
     for line in bright.explain().splitlines()[5:]:
         print(line)
 
-    # 5. Rewrite one archived alert's score. The update path refuses an archived chunk.
+    # 5. Correct one alert's score. A write to a sealed chunk is an ordinary update (the
+    #    library claims the chunk for the transaction); the chunk's replica goes stale.
     target = found[0][0]
-    try:
-        with alerts.update(target) as conn:
-            conn.execute('UPDATE alert SET score = 1.0 WHERE id = ?', (target,))
-        raise AssertionError('an archived row was updated in place')
-    except hypersqlite.ArchivedChunkError as error:
-        print(f'update refused: {error}'.split(' [')[0])
     began = time.perf_counter()
-    with alerts.rewrite(target) as conn:
+    with alerts.update(target) as conn:
         conn.execute('UPDATE alert SET score = 1.0 WHERE id = ?', (target,))
-    rewrite_time = time.perf_counter() - began
+    update_time = time.perf_counter() - began
     oracle.execute('UPDATE alert SET score = 1.0 WHERE id = ?', (target,))
     one = alerts.plan(alerts.c.id == target)
     (score,) = next(one.query('SELECT score FROM alert WHERE {where}'))
     assert score == 1.0
-    # For scale: the same edit on a row of the sealed (SQLite) chunk.
-    sealed = next(c for c in alerts.plan() if c.state == 'sealed')
-    with sealed as conn:
-        (other,) = conn.execute('SELECT id FROM alert LIMIT 1').fetchone()
-    began = time.perf_counter()
-    with alerts.update(other) as conn:
-        conn.execute('UPDATE alert SET score = 1.0 WHERE id = ?', (other,))
-    update_time = time.perf_counter() - began
+    [held] = [chunk for chunk in one if chunk.state == 'sealed']  # live chunks have no bounds
     print(
-        f'rewrite of one archived row: {rewrite_time * 1000:.1f} ms; the same update on a '
-        f'sealed SQLite chunk: {update_time * 1000:.2f} ms'
+        f'update of one alert in a {held.state} chunk: {update_time * 1000:.2f} ms; '
+        f'replica {"fresh" if held.ref.fresh else "stale"}'
     )
 
-    # 6. Analytics through .duckdb() (the replica ruling): DuckDB SQL, explicitly. The view
-    #    holds exactly the window's rows, so the query carries no {where} of its own.
+    # 6. Analytics through .duckdb() (the replica ruling): DuckDB SQL, explicitly.
+    #    live=False first: only replicas already built, the stale one as it stands.
+    with alerts.duckdb(live=False) as duck:
+        (cached,) = duck.execute('SELECT count(*) FROM alert').fetchone()
+        (old,) = duck.execute('SELECT score FROM alert WHERE id = ?', [target]).fetchone()
+        print(f'live=False: {cached} alerts; ' + duck.explain().splitlines()[0])
+    replicated = 0
+    for chunk in alerts.plan():
+        if chunk.ref.replica is not None:
+            with chunk as conn:
+                replicated += conn.execute('SELECT count(*) FROM alert').fetchone()[0]
+    assert cached == replicated and old != 1.0
+    #    The view holds exactly the window's rows, so the query carries no {where} of its own.
     with window.duckdb() as duck:
         got = duck.execute(
             'SELECT source, avg(mag), count(*) FROM alert GROUP BY source ORDER BY source'
@@ -205,22 +206,14 @@ def main(folder: Path) -> None:
         bounds,
     ).fetchall()
     assert same_rows(got, want)
-    # Every alert by hour, archived and live chunks together, in one statement.
+    # Every alert by hour, all chunks together, in one statement; the stale replica is rebuilt.
     start_ms = int(START.timestamp() * 1000)
     with alerts.duckdb() as duck:
         by_hour = duck.execute(HOURLY, [start_ms]).fetchall()
-    assert same_rows(by_hour, oracle_hourly(oracle, start_ms))
+        (new,) = duck.execute('SELECT score FROM alert WHERE id = ?', [target]).fetchone()
+        print(duck.explain().splitlines()[0])
+    assert same_rows(by_hour, oracle_hourly(oracle, start_ms)) and new == 1.0
     print('alerts by hour: ' + ', '.join(f'{h}h {n}' for h, n, _ in by_hour))
-    # live=False: only the chunks that already have a replica.
-    with alerts.duckdb(live=False) as duck:
-        (cached,) = duck.execute('SELECT count(*) FROM alert').fetchone()
-        print(f'live=False: {cached} alerts; ' + duck.explain().splitlines()[0])
-    archived_rows = 0
-    for chunk in alerts.plan():
-        if chunk.state == 'archived':
-            with chunk as conn:
-                archived_rows += conn.execute('SELECT count(*) FROM alert').fetchone()[0]
-    assert cached == archived_rows
     assert alerts.check().ok
     store.close()
     oracle.close()

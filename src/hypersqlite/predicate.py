@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any
 
 from hypersqlite.catalog import bound_columns, quote
+from hypersqlite.errors import NotExactError
 from hypersqlite.ids import as_blob, as_uuid, id_floor
 
 __all__ = [
@@ -26,7 +27,7 @@ __all__ = [
     'prune_sql',
     'bounds_sql',
     'row_sql',
-    'parquet_sql',
+    'duckdb_filter',
     'CANDIDATE',
 ]
 
@@ -341,29 +342,45 @@ def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: boo
     return _UNSAFE
 
 
-def parquet_sql(
-    pred: Pred | None, *, key: str, types: Mapping[str, str], collated: bool = False
-) -> Rendered:
-    """A DuckDB filter for a Parquet chunk that keeps every row `pred` matches in SQLite.
+def _duck_literal(value: Any) -> str:
+    """A DuckDB literal for a value _parquet_value accepted (a view takes no parameters)."""
+    if isinstance(value, uuid.UUID):
+        return f"'{value}'::UUID"
+    if isinstance(value, bytes):
+        return f"from_hex('{value.hex()}')"
+    if isinstance(value, int | float):
+        return repr(value)
+    return "'" + str(value).replace("'", "''") + "'"
 
-    It may keep more. An atom is pushed down only when its column is in `types` (declared
-    type by column, for the columns the file holds) and every value is one DuckDB compares
-    exactly as SQLite would (same storage class, no collation); every other atom becomes TRUE.
-    On a predicate with NOT pushed down to the atoms, that only widens the result, so the
-    SQLite-dialect predicate run afterwards on the loaded rows gives the exact answer.
+
+def duckdb_filter(
+    pred: Pred | None, *, key: str, types: Mapping[str, str], collated: bool = False
+) -> str:
+    """The predicate as a DuckDB filter on a replica, exactly as SQLite evaluates it.
+
+    Literals are inlined, so the filter can go into a view. Every value must be one DuckDB
+    compares exactly as SQLite would on that column (`types`: declared type by column): same
+    storage class, no collation, no booleans. Anything else raises NotExactError rather than
+    widening or narrowing the result, so a view built on it holds exactly the plan's rows.
     """
     if pred is None:
-        return 'TRUE', []
+        return 'TRUE'
 
-    def atom(atom: Atom) -> Rendered:
-        declared = types.get(atom.column)
-        if declared is None:
-            return 'TRUE', []
+    def atom(item: Atom) -> Rendered:
+        declared = types.get(item.column)
         values = [
-            _parquet_value(value, declared, atom.column == key, collated) for value in atom.values
+            _parquet_value(value, declared, item.column == key, collated) for value in item.values
         ]
-        if any(value is _UNSAFE for value in values):
-            return 'TRUE', []
-        return _row_atom(atom, values)
+        if declared is None or any(value is _UNSAFE for value in values):
+            raise NotExactError(
+                f'{item.column} {item.op} {list(item.values)!r}: DuckDB would not compare this '
+                f'exactly as SQLite does; read these rows through a plan instead'
+            )
+        return _row_atom(item, values)
 
-    return _render(normalize(pred), atom)
+    sql, params = _render(normalize(pred), atom)
+    parts = sql.split('?')
+    out = [parts[0]]
+    for value, rest in zip(params, parts[1:], strict=True):
+        out += [_duck_literal(value), rest]
+    return ''.join(out)

@@ -1,10 +1,13 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Property: pruned chunk scans return exactly what one plain table returns.
+"""Property: pruned chunk scans and DuckDB sessions return exactly what one plain table returns.
 
-The scenario seals, writes late, archives some chunks, and rewrites one of them; scans read
-archived chunks with the predicate pushed down to DuckDB.
+The scenario seals, writes late, builds replicas of some chunks and then writes to some of
+them again (their replicas go stale). Every predicate is checked three ways against the plain
+table: plans with pruning, plans without (test mode), and a `.duckdb()` session over the plan,
+whose view must hold exactly the matching rows (or refuse a predicate DuckDB would not
+evaluate as SQLite does).
 """
 
 import uuid
@@ -16,6 +19,8 @@ from conftest import EVENTS, Clock, connect, create_events, insert, tracking
 from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
+from hypersqlite.duck import DuckSession
+from hypersqlite.errors import NotExactError
 from hypersqlite.predicate import Atom, Col, Pred, row_sql
 from hypersqlite.site import Site
 
@@ -69,9 +74,18 @@ def scan(site: Site, pred: Pred, prune: bool) -> list[bytes]:
     sql, params = plan.where()
     found: list[bytes] = []
     for ref in plan.chunks:
-        with closing(ref.read(pred)) as conn:  # archived chunks load what may match
+        with closing(ref.read()) as conn:
             found += [r[0] for r in conn.execute(f'SELECT id FROM events WHERE {sql}', params)]
     return sorted(found)
+
+
+def session_scan(site: Site, pred: Pred) -> list[bytes] | None:
+    """The ids a .duckdb() session over the plan holds, or None if it refused the predicate."""
+    try:
+        with DuckSession(site, [site.plan('events', pred)]) as duck:
+            return sorted(row[0] for row in duck.execute('SELECT id::BLOB FROM events').fetchall())
+    except NotExactError:
+        return None
 
 
 @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -112,20 +126,20 @@ def test_pruned_scans_match_plain_table(
                 with site.write_chunk('events', chunk_id) as conn:
                     conn.execute(mirror, (key, *row))
                 plain.execute(mirror, (key, *row))
-        if data.draw(st.integers(0, 3)):  # mostly seal the rest, so there is more to archive
+        if data.draw(st.integers(0, 3)):  # mostly seal the rest, so there is more to replicate
             site.seal_due('events')
         clean = [
             uuid.UUID(bytes=r['id'])
             for r in tracking(site)
             if r['state'] == 'sealed' and r['dirty'] == 0
         ]
-        archived = [chunk_id for chunk_id in clean if data.draw(st.booleans())]
-        for chunk_id in archived:
-            site.archive('events', chunk_id)
-        event('archived and rewrote' if archived else 'nothing archived')
-        if archived:  # thaw, edit, freeze one of them
-            chunk_id = data.draw(st.sampled_from(archived))
-            with site.rewrite('events', chunk_id) as conn:
+        replicated = [chunk_id for chunk_id in clean if data.draw(st.booleans())]
+        for chunk_id in replicated:
+            assert site.refresh('events', chunk_id) is not None
+        event('replicated' if replicated else 'no replicas')
+        if replicated:  # write to a replicated chunk again: its replica goes stale
+            chunk_id = data.draw(st.sampled_from(replicated))
+            with site.write_chunk('events', chunk_id) as conn:
                 held = [r[0] for r in conn.execute('SELECT id FROM events ORDER BY id')]
                 for key, x, y in data.draw(
                     st.lists(st.tuples(st.sampled_from(held), xs, ys), max_size=3)
@@ -143,6 +157,8 @@ def test_pruned_scans_match_plain_table(
                     conn.execute(mirror, (key, *row))
                     plain.execute(mirror, (key, *row))
                     keys.append(key)
+            stale = next(r for r in tracking(site) if r['id'] == chunk_id.bytes)
+            assert stale['replica'] is not None and stale['version'] > stale['replica']
         for pred in data.draw(st.lists(predicates(keys), min_size=1, max_size=8)):
             sql, params = row_sql(pred)
             expected = sorted(
@@ -150,4 +166,7 @@ def test_pruned_scans_match_plain_table(
             )
             assert scan(site, pred, prune=True) == expected, str(pred)
             assert scan(site, pred, prune=False) == expected, str(pred)
+            found = session_scan(site, pred)
+            event('session refused' if found is None else 'session checked')
+            assert found is None or found == expected, str(pred)
         assert site.check('events').ok

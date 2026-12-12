@@ -3,16 +3,16 @@
 
 """Exceptions."""
 
-__all__ = ['HyperError', 'ArchivedChunkError', 'ChunkBusyError']
+__all__ = ['HyperError', 'NotExactError', 'LeaseHeldError']
 
 
 class HyperError(Exception):
     """Base for errors raised by this library."""
 
 
-class ArchivedChunkError(HyperError):
-    """A write was aimed at an archived (Parquet) chunk, which is read-only."""
+class NotExactError(HyperError):
+    """A predicate has a part DuckDB would not evaluate exactly as SQLite does."""
 
 
-class ChunkBusyError(HyperError):
-    """A rewrite could not claim a chunk: it is not archived, or someone else holds it."""
+class LeaseHeldError(HyperError):
+    """Another process holds the maintenance lease."""

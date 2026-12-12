@@ -29,12 +29,11 @@ __all__ = [
     'table_columns',
     'SCHEMA_VERSION',
     'STATES',
-    'FORMATS',
+    'registration',
 ]
 
 SCHEMA_VERSION = 1
-STATES = ('active', 'closing', 'sealed', 'archived')
-FORMATS = ('sqlite', 'parquet')
+STATES = ('active', 'closing', 'sealed')
 
 LIBRARY_TABLES = (
     """CREATE TABLE IF NOT EXISTS "_hyper" (
@@ -43,7 +42,7 @@ LIBRARY_TABLES = (
         rotation TEXT NOT NULL,
         stats TEXT NOT NULL,
         grace REAL NOT NULL,
-        archive_after REAL,
+        columnar_after REAL,
         schema_version INTEGER NOT NULL,
         ddl TEXT NOT NULL,
         created TEXT NOT NULL)""",
@@ -54,6 +53,15 @@ LIBRARY_TABLES = (
         name TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
         expires TEXT NOT NULL)""",
+    # One row per write context holding a sealed chunk (its dirty count), with its owner,
+    # so a repair can tell a claim left by a dead process from one still being written.
+    """CREATE TABLE IF NOT EXISTS "_claim" (
+        token TEXT PRIMARY KEY,
+        tbl TEXT NOT NULL,
+        chunk BLOB NOT NULL,
+        host TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        started TEXT NOT NULL)""",
 )
 
 # Declared type of a bound column, by the declared type of the STRICT source column.
@@ -117,7 +125,7 @@ class HyperInfo:
     rotation: Rotation
     stats: tuple[str, ...]  # the key first
     grace: float
-    archive_after: float | None
+    columnar_after: float | None  # build replicas ahead once the newest row is this old
     schema_version: int
     ddl: tuple[str, ...]  # CREATE TABLE first, then CREATE INDEX
     created: str
@@ -127,7 +135,7 @@ class HyperInfo:
 def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
     """Read one hyper table's registration."""
     row = conn.execute(
-        'SELECT name, key, rotation, stats, grace, archive_after, schema_version, '
+        'SELECT name, key, rotation, stats, grace, columnar_after, schema_version, '
         'ddl, created FROM "_hyper" WHERE name = ?',
         (name,),
     ).fetchone()
@@ -141,7 +149,7 @@ def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
         rotation=Rotation(row[2]),
         stats=stats,
         grace=row[4],
-        archive_after=row[5],
+        columnar_after=row[5],
         schema_version=row[6],
         ddl=ddl,
         created=row[8],
@@ -197,15 +205,16 @@ def tracking_ddl(name: str, stats: Sequence[str], types: dict[str, str]) -> list
     """The CREATE statements for a tracking table and its one-active index."""
     columns = [
         'id BLOB PRIMARY KEY',
-        "state TEXT NOT NULL CHECK (state IN ('active','closing','sealed','archived'))",
-        "format TEXT NOT NULL CHECK (format IN ('sqlite','parquet'))",
+        "state TEXT NOT NULL CHECK (state IN ('active','closing','sealed'))",
+        'version INTEGER NOT NULL DEFAULT 0',  # bumped by each write cycle on a sealed chunk
+        'replica INTEGER',  # the version the kept Parquet replica was built from
         'dirty INTEGER NOT NULL DEFAULT 0',
         'rows INTEGER',
         'bytes INTEGER',
         'created TEXT NOT NULL',
         'closing TEXT',
         'sealed TEXT',
-        'archived TEXT',
+        'replicated TEXT',
     ]
     for column in stats:
         low, high, nulls = bound_columns(column)
@@ -221,3 +230,20 @@ def tracking_ddl(name: str, stats: Sequence[str], types: dict[str, str]) -> list
         f'CREATE UNIQUE INDEX {quote(name + "_one_active")} ON {quote(name)}(state) '
         "WHERE state = 'active'",
     ]
+
+
+def registration(info: HyperInfo) -> str:
+    """A hyper table's registration as JSON, kept in every chunk's _meta for rebuild_index."""
+    return json.dumps(
+        {
+            'name': info.name,
+            'key': info.key,
+            'rotation': str(info.rotation),
+            'stats': list(info.stats),
+            'grace': info.grace,
+            'columnar_after': info.columnar_after,
+            'schema_version': info.schema_version,
+            'ddl': list(info.ddl),
+            'created': info.created,
+        }
+    )

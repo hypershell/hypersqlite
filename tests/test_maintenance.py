@@ -83,10 +83,10 @@ def test_rotate_schedule_table_off_boundary(site: Site, events, clock: Clock) ->
 
 @pytest.fixture
 def history(site: Site, events, clock: Clock) -> dict[str, Any]:
-    """Hourly chunks A..D with rows keyed in their hour, D archived, E active.
+    """Hourly chunks A..D with rows keyed in their hour, A and D with replicas, E active.
 
-    A 00:10-00:20 (archived), B 01:10-01:20 (sealed), C 02:10 and 02:50 (sealed),
-    D 03:10 and 03:50 (archived), E 04:10 plus a late row keyed 00:30 (active).
+    A 00:10-00:20 (replica), B 01:10-01:20 (sealed), C 02:10 and 02:50 (sealed),
+    D 03:10 and 03:50 (replica), E 04:10 plus a late row keyed 00:30 (active).
     """
     events(rotation='@hourly', grace='10m')
     writer = site.writer('events')
@@ -106,8 +106,8 @@ def history(site: Site, events, clock: Clock) -> dict[str, Any]:
     chunks['E'] = writer.active
     clock.set(at(4, 30))
     assert site.seal_due('events') == [chunks[name] for name in 'ABCD']
-    site.archive('events', chunks['A'])
-    site.archive('events', chunks['D'])
+    assert site.refresh('events', chunks['A']) is not None
+    assert site.refresh('events', chunks['D']) is not None
     return {'chunks': chunks, 'keys': keys}
 
 
@@ -116,38 +116,47 @@ def test_drop_before(site: Site, history, clock: Clock) -> None:
     report = site.drop_before('events', at(2, 30))
     assert report.dropped == [chunks['A'], chunks['B']]
     assert report.trimmed == {chunks['C']: 1, chunks['E']: 1}
-    assert report.skipped == []
     assert set(states(site)) == {chunks[name] for name in 'CDE'}
     cutoff = id_floor(at(2, 30)).bytes
     assert every_key(site) == sorted(k for name in 'CDE' for k in keys[name] if k >= cutoff)
     deferred = {row[0] for row in site.index.execute('SELECT path FROM "_deferred"')}
-    assert {f'events/{chunks["A"]}.pq', f'events/{chunks["B"]}.db'} <= deferred
+    assert {
+        f'events/{chunks["A"]}.db',
+        f'events/{chunks["A"]}.v0.pq',
+        f'events/{chunks["B"]}.db',
+    } <= deferred
     assert site.check('events').ok
-    # The archived straddler goes through rewrite; C is now wholly before the cutoff.
+    # The replicated straddler is trimmed through the dirty cycle, which stales its replica;
+    # C is now wholly before the cutoff.
     report = site.drop_before('events', at(3, 30))
     assert report.dropped == [chunks['C']]
     assert report.trimmed == {chunks['D']: 1}
     assert every_key(site) == sorted([keys['D'][1], keys['E'][0]])
     row = next(row for row in tracking(site) if row['id'] == chunks['D'].bytes)
-    assert (row['rows'], row['id_min'], row['dirty']) == (1, keys['D'][1], 0)
+    assert (row['id_max'], row['dirty'], row['version'], row['replica']) == (
+        keys['D'][1],
+        0,
+        1,
+        0,
+    )
     clock.advance(minutes=10)
     removed = site.gc('events')
     assert chunk_path(site.path, 'events', chunks['B']) in removed
-    assert not chunk_path(site.path, 'events', chunks['A'], 'parquet').exists()
+    assert not (site.path / 'events' / f'{chunks["A"]}.v0.pq').exists()
     assert site.check('events').ok
 
 
-def test_drop_before_skips_a_claimed_archive(site: Site, history) -> None:
+def test_drop_before_trims_a_dirty_chunk_instead_of_dropping(site: Site, history) -> None:
     chunks = history['chunks']
-    site.index.execute('UPDATE events SET dirty = 1 WHERE id = ?', (chunks['D'].bytes,))
-    report = site.drop_before('events', at(3, 30))
-    assert chunks['D'] in report.skipped and chunks['D'] not in report.dropped
-    assert chunks['D'] in states(site)
+    site.index.execute('UPDATE events SET dirty = 1 WHERE id = ?', (chunks['B'].bytes,))
+    report = site.drop_before('events', at(2, 30))
+    assert chunks['B'] not in report.dropped and report.trimmed[chunks['B']] == 2
+    assert chunks['B'] in states(site)
 
 
 def test_drop_before_nothing_old(site: Site, history) -> None:
     report = site.drop_before('events', at(0))
-    assert (report.dropped, report.trimmed, report.skipped) == ([], {}, [])
+    assert (report.dropped, report.trimmed) == ([], {})
 
 
 # ---------------------------------------------------------------- rebuild_index
@@ -168,15 +177,15 @@ def test_rebuild_index_after_losing_the_tracking_table(site: Site, history, cloc
     assert {k: r['state'] for k, r in after.items()} == {k: r['state'] for k, r in before.items()}
     assert after[closing_chunk]['state'] == 'closing'
     bounds = [name for name in before[chunks['A']] if name.endswith(('_min', '_max', '_nulls'))]
-    for name in ('A', 'B', 'C', 'D'):  # sealed from _bounds, archived fresh from Parquet
+    for name in ('A', 'B', 'C', 'D'):  # sealed, bounds from _bounds
         chunk_id = chunks[name]
         assert {b: after[chunk_id][b] for b in bounds} == {b: before[chunk_id][b] for b in bounds}
         assert after[chunk_id]['rows'] == before[chunk_id]['rows'] == 2
-        assert after[chunk_id]['format'] == before[chunk_id]['format']
+        assert (after[chunk_id]['version'], after[chunk_id]['replica']) == (0, None)
     assert every_key(site) == keys
-    # The archived chunks' old .db files are queued again (they were still awaiting gc).
+    # Replicas of re-registered chunks are not trusted: they are queued for deletion.
     deferred = {row[0] for row in site.index.execute('SELECT path FROM "_deferred"')}
-    assert deferred == {f'events/{chunks["A"]}.db', f'events/{chunks["D"]}.db'}
+    assert deferred == {f'events/{chunks["A"]}.v0.pq', f'events/{chunks["D"]}.v0.pq'}
     assert site.check('events').ok
     assert site.rebuild_index('events') == []  # nothing left to add
 
@@ -203,9 +212,27 @@ def test_rebuild_index_registers_an_active_chunk(site: Site, events, clock: Cloc
     insert(site, site.writer('events'), [(1, 'a', 0.0)])
 
 
-def test_rebuild_index_needs_the_registration(site: Site, events) -> None:
+def test_rebuild_index_restores_the_registration_from_a_chunk(site: Site, events) -> None:
+    events(rotation='@hourly', columnar_after='1d')
+    insert(site, site.writer('events'), [(1, 'a', 0.0)])
+    before = site.info('events')
+    site.index.execute('DELETE FROM "_hyper"')
+    site.index.execute('DELETE FROM events')
+    assert len(site.rebuild_index('events')) == 1
+    after = site.info('events')
+    assert (after.key, str(after.rotation), after.stats, after.columnar_after) == (
+        before.key,
+        str(before.rotation),
+        before.stats,
+        before.columnar_after,
+    )
+
+
+def test_rebuild_index_needs_a_registration(site: Site, events) -> None:
     events()
     site.index.execute('DELETE FROM "_hyper"')
+    for path in (site.path / 'events').glob('*.db'):
+        path.unlink()
     with pytest.raises(KeyError):
         site.rebuild_index('events')
 

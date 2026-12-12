@@ -14,11 +14,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from hypersqlite.catalog import HyperInfo, immediate, quote, table_columns
+from hypersqlite.catalog import HyperInfo, immediate, quote, registration, table_columns
 from hypersqlite.ids import register_functions
 
 __all__ = [
     'chunk_path',
+    'replica_path',
+    'replica_version',
     'chunk_uri',
     'open_chunk',
     'ensure_schema',
@@ -31,14 +33,28 @@ __all__ = [
     'ChunkCache',
 ]
 
-EXTENSIONS = {'sqlite': '.db', 'parquet': '.pq'}
-
 type Bounds = dict[str, tuple[Any, Any, int]]  # column -> (lo, hi, nulls)
 
 
-def chunk_path(site: Path, table: str, chunk_id: uuid.UUID, fmt: str = 'sqlite') -> Path:
-    """Where a chunk's file lives: {site}/{table}/{uuid}.db or .pq."""
-    return site / table / f'{chunk_id}{EXTENSIONS[fmt]}'
+def chunk_path(site: Path, table: str, chunk_id: uuid.UUID) -> Path:
+    """Where a chunk's file lives: {site}/{table}/{uuid}.db. Every chunk keeps it for life."""
+    return site / table / f'{chunk_id}.db'
+
+
+def replica_path(site: Path, table: str, chunk_id: uuid.UUID, version: int) -> Path:
+    """A sealed chunk's Parquet replica, built from one version: {uuid}.v{version}.pq."""
+    return site / table / f'{chunk_id}.v{version}.pq'
+
+
+def replica_version(path: Path) -> tuple[uuid.UUID, int] | None:
+    """The chunk id and version a replica file's name records, or None if it is not one."""
+    if path.suffix != '.pq':
+        return None
+    stem, _, version = path.stem.rpartition('.v')
+    try:
+        return uuid.UUID(stem), int(version)
+    except ValueError:
+        return None
 
 
 def chunk_uri(path: Path, mode: str = 'ro') -> str:
@@ -89,6 +105,7 @@ def ensure_schema(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID
                 ('chunk', str(chunk_id)),
                 ('schema_version', info.schema_version),
                 ('state', 'active'),
+                ('registration', registration(info)),
             ],
         )
 

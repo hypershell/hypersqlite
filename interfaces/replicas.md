@@ -93,12 +93,13 @@ did no better than 1.27 s.
 - Disk: one replica per sealed chunk (13% of the `.db` in zstd, E8), plus a temporary copy
   during a refresh.
 
-## Prototype
+## Prototype, then the library
 
-[`duck_session.py`](duck_session.py) is the session all three proposals wrap. Example 2 in each
-proposal runs it and checks the answers against a plain SQLite oracle. `tests/test_duck_session.py`
-checks that a view equals the plan's rows for predicates with `AND`, `OR`, `NOT`, `IN` and `NULL`,
-and that an inexact predicate is refused. Left for phase 3: the `version` column, kept replicas
-and their reuse, the backup route (the prototype streams), parallel refresh, and the warming
-policy. The concept engine still converts a chunk in place when it archives. In the prototype,
-that file stands in for the chunk's replica.
+The phase 2 prototype of this session (`duck_session.py`, run by example 2 in each proposal at
+d500c0d) is now the library's: [`hypersqlite.duck`](../src/hypersqlite/duck.py), behind
+`Site.duckdb()` and the tables prototype's `.duckdb()`. It has the `version` column, kept
+replicas and their reuse, the backup route (E10) with the streaming fallback, refresh in a thread
+pool, and `columnar_after` warming. `tests/test_duckdb.py` checks that a view equals the plan's
+rows for predicates with `AND`, `OR`, `NOT`, `IN` and `NULL`, and that an inexact predicate is
+refused before anything is built; `tests/test_replicas.py` covers refresh, staleness, deferral
+and warming.

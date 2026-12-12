@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import threading
 import uuid
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import duckdb
 from cmdkit.logging import Rotation
@@ -47,9 +48,11 @@ from hypersqlite.chunk import (
     open_chunk,
     read_bounds,
     rebound,
+    replica_path,
+    replica_version,
     seal,
 )
-from hypersqlite.errors import ArchivedChunkError, ChunkBusyError, HyperError
+from hypersqlite.errors import HyperError
 from hypersqlite.ids import (
     as_blob,
     as_uuid,
@@ -60,20 +63,18 @@ from hypersqlite.ids import (
     parse_time,
     register_functions,
 )
-from hypersqlite.parquet import (
-    duckdb_connect,
-    load_parquet,
-    parquet_bounds,
-    parquet_metadata,
-    write_parquet,
-)
 from hypersqlite.predicate import Col, Pred, prune_sql, row_sql
+from hypersqlite.replica import convert, duckdb_connect, remove_database, snapshot
 
-__all__ = ['Site', 'Writer', 'ChunkRef', 'Plan', 'CheckReport', 'DropReport']
+if TYPE_CHECKING:
+    from hypersqlite.duck import DuckSession
+
+__all__ = ['Site', 'Writer', 'ChunkRef', 'Plan', 'CheckReport', 'DropReport', 'Claim']
 
 INDEX = 'index.db'
 RETRIES = 10
 CACHE_SIZE = 32
+HOST = socket.gethostname()
 
 type Clock = Callable[[], datetime]
 type Duration = str | float | timedelta
@@ -114,25 +115,29 @@ def _swap_active(
         (stamp, old),
     )
     added = index.execute(
-        f'INSERT OR IGNORE INTO {name} (id, state, format, created) '
-        "VALUES (?, 'active', 'sqlite', ?)",
+        f"INSERT OR IGNORE INTO {name} (id, state, created) VALUES (?, 'active', ?)",
         (new.bytes, stamp),
     )
     if added.rowcount != 1:
         raise HyperError(f'chunk {new} already exists in {table!r}')
 
 
-def _unlink_database(path: Path) -> None:
-    """Remove a private SQLite file and its journal, if present."""
-    for suffix in ('', '-journal', '-wal', '-shm'):
-        Path(f'{path}{suffix}').unlink(missing_ok=True)
+def _belongs(meta: dict[str, Any], table: str, chunk_id: uuid.UUID) -> bool:
+    """Whether a chunk file's own metadata names this table and chunk."""
+    return meta.get('table') == table and meta.get('chunk') == str(chunk_id)
 
 
-def _belongs(meta: dict[str, Any], table: str, chunk_id: uuid.UUID, default: bool = False) -> bool:
-    """Whether a chunk file's own metadata names this table and chunk (absent: `default`)."""
-    if 'table' not in meta or 'chunk' not in meta:
-        return default
-    return meta['table'] == table and meta['chunk'] == str(chunk_id)
+def _alive(host: str, pid: int) -> bool:
+    """Whether a claim's owner may still be running. Another host's process: assume so."""
+    if host != HOST:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # exists, owned by someone else
+        return True
+    return True
 
 
 @dataclass
@@ -141,59 +146,59 @@ class _Found:
 
     id: uuid.UUID
     state: str
-    format: str
     bounds: Bounds
     rows: int
-    size: int | None
-    stale_db: bool  # an archived chunk whose old .db is still there
+    size: int
 
 
 @dataclass
 class ChunkRef:
-    """One chunk of a hyper table, as a plan returns it."""
+    """One chunk of a hyper table, as a plan returns it.
+
+    `key_min` and `key_max` are the recorded bounds of the key (None while the chunk is live
+    or dirty: its rows may lie anywhere). `version` counts write cycles on the sealed chunk;
+    `replica` is the version its kept Parquet replica was built from, if any.
+    """
 
     site: Site
     table: str
     id: uuid.UUID
     state: str
-    format: str
     dirty: int
+    version: int
+    replica: int | None
+    key_min: bytes | None
+    key_max: bytes | None
 
     @property
     def path(self) -> Path:
-        return chunk_path(self.site.path, self.table, self.id, self.format)
+        return chunk_path(self.site.path, self.table, self.id)
 
-    def read(self, where: Pred | None = None) -> sqlite3.Connection:
-        """A read-only SQLite connection holding this chunk's rows; the caller closes it.
+    @property
+    def fresh(self) -> bool:
+        """Whether the kept replica matches the chunk as it stands (sealed and clean)."""
+        return self.state == 'sealed' and not self.dirty and self.replica == self.version
 
-        The table has its usual name, index.db is attached read-only as idx, and ts() is
-        registered, so the same SQLite-dialect query runs on any chunk. A live chunk is opened
-        read-only in place (`where` is not needed there). An archived chunk is loaded into a
-        private in-memory database: DuckDB reads the Parquet file and pushes down what it can
-        of `where`, so pass the predicate (plan.predicate) to load only rows that may match;
-        without one the whole chunk loads. Run the full predicate on the result either way:
-        the pushdown may keep extra rows.
+    def read(self) -> sqlite3.Connection:
+        """A read-only SQLite connection to this chunk's .db; the caller closes it.
+
+        index.db is attached read-only as idx, and ts() is registered, so the same query runs
+        on any chunk.
         """
-        if self.format == 'sqlite':
-            self.site._ensure_file(self.table, self.id)
-            conn = sqlite3.connect(
-                chunk_uri(self.path, 'ro'),
-                uri=True,
-                timeout=self.site.busy_timeout,
-                isolation_level=None,
-            )
-        else:
-            conn = sqlite3.connect(':memory:', uri=True, isolation_level=None)
-            try:
-                info = self.site.info(self.table)
-                conn.execute(info.ddl[0])
-                self.site._load_archived(info, self.id, conn, where)
-                conn.execute('PRAGMA query_only = ON')
-            except BaseException:
-                conn.close()
-                raise
-        register_functions(conn)
-        conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(self.site.path / INDEX, 'ro'),))
+        self.site._ensure_file(self.table, self.id)
+        conn = sqlite3.connect(
+            chunk_uri(self.path, 'ro'),
+            uri=True,
+            timeout=self.site.busy_timeout,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            register_functions(conn)
+            conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(self.site.path / INDEX, 'ro'),))
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
 
@@ -222,7 +227,8 @@ class Plan:
     def explain(self) -> str:
         """The predicate, the pruning SQL, and every chunk with its state and verdict."""
         rows = self.site.index.execute(
-            f'SELECT id, state, format, dirty, ({self.sql}) FROM {quote(self.table)} ORDER BY id',
+            f'SELECT id, state, dirty, version, replica, ({self.sql}) '
+            f'FROM {quote(self.table)} ORDER BY id',
             self.params,
         ).fetchall()
         lines = [
@@ -231,11 +237,19 @@ class Plan:
             f'prune: {"on" if self.prune else "off (test mode)"}',
             f'sql: {self.sql}',
             f'params: {self.params!r}',
-            f'chunks: {len(rows)} considered, {sum(1 for row in rows if row[4])} kept',
+            f'chunks: {len(rows)} considered, {sum(1 for row in rows if row[5])} kept',
         ]
-        for chunk_id, state, fmt, dirty, keep in rows:
+        for chunk_id, state, dirty, version, replica, keep in rows:
             verdict = 'kept' if keep else 'pruned'
-            lines.append(f'  {as_uuid(chunk_id)} {state:<8} {fmt:<7} dirty={dirty} {verdict}')
+            if replica is None:
+                copy = 'no replica'
+            elif replica == version and state == 'sealed' and not dirty:
+                copy = f'replica v{replica}'
+            else:
+                copy = f'replica v{replica} (stale)'
+            lines.append(
+                f'  {as_uuid(chunk_id)} {state:<8} v{version} dirty={dirty} {copy}: {verdict}'
+            )
         return '\n'.join(lines)
 
 
@@ -246,7 +260,17 @@ class DropReport:
     table: str
     dropped: list[uuid.UUID] = field(default_factory=list)  # unregistered whole
     trimmed: dict[uuid.UUID, int] = field(default_factory=dict)  # rows deleted, by chunk
-    skipped: list[uuid.UUID] = field(default_factory=list)  # archived, claimed by a rewrite
+
+
+@dataclass(frozen=True)
+class Claim:
+    """A write context holding a sealed chunk: one unit of its dirty count."""
+
+    token: str
+    chunk: uuid.UUID
+    host: str
+    pid: int
+    started: str
 
 
 @dataclass
@@ -256,13 +280,22 @@ class CheckReport:
     table: str
     bad_bounds: list[tuple[uuid.UUID, str, str]] = field(default_factory=list)
     orphans: list[Path] = field(default_factory=list)
-    dirty: list[uuid.UUID] = field(default_factory=list)
+    dirty: list[uuid.UUID] = field(default_factory=list)  # dirty after any repair
+    stale_claims: list[Claim] = field(default_factory=list)  # owners no longer running
+    unclaimed: list[uuid.UUID] = field(default_factory=list)  # dirty beyond their claims
     missing: list[uuid.UUID] = field(default_factory=list)
     repaired: list[uuid.UUID] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return not (self.bad_bounds or self.orphans or self.dirty or self.missing)
+        return not (
+            self.bad_bounds
+            or self.orphans
+            or self.dirty
+            or self.stale_claims
+            or self.unclaimed
+            or self.missing
+        )
 
 
 class Writer:
@@ -361,6 +394,15 @@ class Writer:
         self._version = version
         self._adopt(info, (new.bytes, stamp))
 
+    def rotate_due(self) -> bool:
+        """Rotate the active chunk if its policy says so; True if this call rotated it."""
+        self._refresh(force=True)
+        if not self._due(self.site.clock()):
+            return False
+        seen = self.active
+        self._rotate()
+        return self.active != seen
+
     @contextmanager
     def insert(self) -> Iterator[sqlite3.Connection]:
         """The active chunk's connection inside BEGIN IMMEDIATE; commits on exit."""
@@ -396,20 +438,25 @@ class Site:
         extension_directory: Path | None,
         clock: Clock,
         cache_size: int = CACHE_SIZE,
+        use_extension: bool = True,
     ) -> None:
         self.path = path
-        self.index = index
         self.busy_timeout = busy_timeout
         self.extension_directory = extension_directory
+        self.use_extension = use_extension
         self.clock = clock
         self._writers: list[Writer] = []
         self._chunks = ChunkCache(cache_size, busy_timeout=busy_timeout)
         self._duck: duckdb.DuckDBPyConnection | None = None
         self._duck_lock = threading.Lock()
-        # Guards the shared index connection on the read path, so threads reading chunks at
-        # once (a parallel map over a plan) don't interleave statements on it.
-        self._index_lock = threading.RLock()
         self._duck_temp = path / f'.duckdb-{os.getpid()}-{uuid.uuid4().hex[:8]}'
+        # One index.db connection per thread: SQLite connections are not safe to share for
+        # transactions, and refreshes and parallel reads run in threads.
+        self._local = threading.local()
+        self._local.index = index
+        self._indexes = [index]
+        self._indexes_lock = threading.Lock()
+        self.routes: dict[uuid.UUID, str] = {}  # the conversion route of each replica built
 
     @classmethod
     def open(
@@ -421,11 +468,14 @@ class Site:
         extension_directory: str | os.PathLike[str] | None = None,
         clock: Clock | None = None,
         cache_size: int = CACHE_SIZE,
+        use_extension: bool = True,
     ) -> Self:
         """Open a site directory, creating it if allowed.
 
         `cache_size` bounds the open chunk write connections kept per thread.
-        `extension_directory` is passed to DuckDB; no extension is loaded today.
+        `extension_directory` is where DuckDB finds its sqlite extension, which converts
+        snapshots to Parquet; without it (or with `use_extension=False`) rows stream through
+        Python instead (E10). Nothing is ever installed.
         """
         site = Path(path)
         if create:
@@ -440,7 +490,19 @@ class Site:
             extension_directory=None if extension_directory is None else Path(extension_directory),
             clock=clock or _utc_now,
             cache_size=cache_size,
+            use_extension=use_extension,
         )
+
+    @property
+    def index(self) -> sqlite3.Connection:
+        """This thread's connection to index.db."""
+        conn = getattr(self._local, 'index', None)
+        if conn is None:
+            conn = connect(self.path / INDEX, busy_timeout=self.busy_timeout)
+            self._local.index = conn
+            with self._indexes_lock:
+                self._indexes.append(conn)
+        return conn
 
     def close(self) -> None:
         for writer in self._writers:
@@ -452,7 +514,11 @@ class Site:
                 self._duck.close()
                 self._duck = None
         shutil.rmtree(self._duck_temp, ignore_errors=True)
-        self.index.close()
+        with self._indexes_lock:
+            indexes, self._indexes = self._indexes, []
+        for conn in indexes:
+            conn.close()
+        self._local = threading.local()
 
     def __enter__(self) -> Self:
         return self
@@ -469,15 +535,15 @@ class Site:
 
     def info(self, table: str) -> HyperInfo:
         """A hyper table's registration."""
-        with self._index_lock:
-            return load_hyper(self.index, table)
+        return load_hyper(self.index, table)
 
     def _duckdb(self) -> duckdb.DuckDBPyConnection:
         """A DuckDB cursor: the one way this library reaches DuckDB.
 
         All cursors share one in-memory connection, made offline (no extension installs or
-        autoloads), with a private spill directory. DuckDB only ever opens Parquet files and
-        its own temporary files, never a SQLite file (E2). The caller closes the cursor.
+        autoloads), with a private spill directory. DuckDB opens Parquet files, its own
+        temporary files, and private snapshots no stdlib connection holds; never a chunk's
+        .db (E2). The caller closes the cursor.
         """
         with self._duck_lock:
             if self._duck is None:
@@ -501,29 +567,18 @@ class Site:
     def _ensure_file(self, table: str, chunk_id: uuid.UUID) -> None:
         """Create an empty chunk's file (a catalog row with no file yet is an empty chunk)."""
         if not chunk_path(self.path, table, chunk_id).exists():
-            with self._index_lock:
-                _state, fmt, _dirty = self._chunk_row(table, chunk_id)
-                if fmt != 'sqlite':  # archived, and the old file collected: plan again
-                    raise HyperError(f'chunk {chunk_id} has been archived; plan again')
-                self._open_chunk(self.info(table), chunk_id).close()
+            self._chunk_row(table, chunk_id)  # still registered?
+            self._open_chunk(self.info(table), chunk_id).close()
 
-    def _chunk_row(self, table: str, chunk_id: uuid.UUID) -> tuple[str, str, int]:
-        with self._index_lock:
-            row = self.index.execute(
-                f'SELECT state, format, dirty FROM {quote(table)} WHERE id = ?', (chunk_id.bytes,)
-            ).fetchone()
+    def _chunk_row(self, table: str, chunk_id: uuid.UUID) -> tuple[str, int, int, int | None]:
+        """A chunk's state, dirty count, version and replica version."""
+        row = self.index.execute(
+            f'SELECT state, dirty, version, replica FROM {quote(table)} WHERE id = ?',
+            (chunk_id.bytes,),
+        ).fetchone()
         if row is None:
             raise KeyError(f'no chunk {chunk_id} in {table!r}')
         return row
-
-    def _load_archived(
-        self, info: HyperInfo, chunk_id: uuid.UUID, out: sqlite3.Connection, where: Pred | None
-    ) -> int:
-        """Load an archived chunk's rows (those `where` may match) into a stdlib table."""
-        with closing(self._duckdb()) as duck:
-            return load_parquet(
-                duck, chunk_path(self.path, info.name, chunk_id, 'parquet'), info, out, where
-            )
 
     def _defer(self, relative: str, now: datetime, grace: float) -> None:
         """Inside an index transaction: queue a file for deletion once grace has passed."""
@@ -542,9 +597,14 @@ class Site:
         stats: Iterable[str] = (),
         key: str = 'id',
         grace: Duration = '60s',
-        archive_after: Duration | None = None,
+        columnar_after: Duration | None = None,
     ) -> HyperInfo:
-        """Turn an ordinary STRICT table in index.db into a hyper table."""
+        """Turn an ordinary STRICT table in index.db into a hyper table.
+
+        Stats are opt-in: the key always carries them, other columns only when named.
+        `columnar_after` builds a sealed chunk's replica ahead of time once its newest row is
+        that old (None: replicas are built only when a session needs them).
+        """
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', table):
             raise ValueError(f'hyper table names are letters, digits and _: {table!r}')
         rotation = rotation if isinstance(rotation, Rotation) else Rotation(rotation)
@@ -595,7 +655,7 @@ class Site:
             rotation=rotation,
             stats=tuple(chosen),
             grace=_seconds(grace),
-            archive_after=None if archive_after is None else _seconds(archive_after),
+            columnar_after=None if columnar_after is None else _seconds(columnar_after),
             schema_version=SCHEMA_VERSION,
             ddl=(create, *indexes),
             created=format_time(now),
@@ -619,32 +679,32 @@ class Site:
                     conn.execute('COMMIT')
                     conn.execute('DETACH DATABASE src')
                 os.replace(temp, final)
-            except BaseException:
-                temp.unlink(missing_ok=True)
+                idx.execute(
+                    'INSERT INTO "_hyper" (name, key, rotation, stats, grace, columnar_after, '
+                    'schema_version, ddl, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        table,
+                        key,
+                        str(rotation),
+                        json.dumps(list(chosen)),
+                        info.grace,
+                        info.columnar_after,
+                        SCHEMA_VERSION,
+                        json.dumps(list(info.ddl)),
+                        info.created,
+                    ),
+                )
+                idx.execute(f'DROP TABLE {name}')
+                for statement in tracking_ddl(table, chosen, types):
+                    idx.execute(statement)
+                idx.execute(
+                    f"INSERT INTO {name} (id, state, created) VALUES (?, 'active', ?)",
+                    (chunk_id.bytes, info.created),
+                )
+            except BaseException:  # nothing registered: leave no chunk file behind
+                remove_database(temp)
+                remove_database(final)
                 raise
-            idx.execute(
-                'INSERT INTO "_hyper" (name, key, rotation, stats, grace, archive_after, '
-                'schema_version, ddl, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (
-                    table,
-                    key,
-                    str(rotation),
-                    json.dumps(list(chosen)),
-                    info.grace,
-                    info.archive_after,
-                    SCHEMA_VERSION,
-                    json.dumps(list(info.ddl)),
-                    info.created,
-                ),
-            )
-            idx.execute(f'DROP TABLE {name}')
-            for statement in tracking_ddl(table, chosen, types):
-                idx.execute(statement)
-            idx.execute(
-                f'INSERT INTO {name} (id, state, format, created) '
-                "VALUES (?, 'active', 'sqlite', ?)",
-                (chunk_id.bytes, info.created),
-            )
         return info
 
     def set_rotation(self, table: str, rotation: Rotation | str | int) -> None:
@@ -653,6 +713,14 @@ class Site:
         with immediate(self.index):
             self.index.execute(
                 'UPDATE "_hyper" SET rotation = ? WHERE name = ?', (str(rotation), table)
+            )
+
+    def set_columnar_after(self, table: str, age: Duration | None) -> None:
+        """Change when replicas are built ahead of time (None: only on demand)."""
+        with immediate(self.index):
+            self.index.execute(
+                'UPDATE "_hyper" SET columnar_after = ? WHERE name = ?',
+                (None if age is None else _seconds(age), table),
             )
 
     # ---------------------------------------------------------------- writing
@@ -685,6 +753,18 @@ class Site:
             _swap_active(self.index, table, row[0], new, stamp)
         return new
 
+    def rotate_due(self, table: str) -> bool:
+        """Rotate the active chunk if its policy says it is due, with or without a writer.
+
+        A schedule table that receives no inserts never rotates on the insert path; this is
+        how maintenance moves it on. True if this call rotated.
+        """
+        writer = Writer(self, table)
+        try:
+            return writer.rotate_due()
+        finally:
+            writer.close()
+
     @contextmanager
     def update(self, table: str, row_id: uuid.UUID | bytes | str) -> Iterator[sqlite3.Connection]:
         """A write connection on the chunk holding a row, inside a transaction."""
@@ -692,14 +772,10 @@ class Site:
         key = as_blob(row_id)
         sql, params = prune_sql(Col(info.key) == key, info.stats)
         candidates = self.index.execute(
-            f'SELECT id, format FROM {quote(table)} WHERE {sql} ORDER BY id DESC', params
+            f'SELECT id FROM {quote(table)} WHERE {sql} ORDER BY id DESC', params
         ).fetchall()
-        archived = []
-        for chunk_bytes, fmt in candidates:
+        for (chunk_bytes,) in candidates:
             chunk_id = as_uuid(chunk_bytes)
-            if fmt == 'parquet':
-                archived.append(chunk_id)
-                continue
             if not chunk_path(self.path, table, chunk_id).exists():
                 continue
             with self._chunk(info, chunk_id) as conn:
@@ -709,11 +785,6 @@ class Site:
             if hit:
                 break
         else:
-            if archived:
-                raise ArchivedChunkError(
-                    f'row {as_uuid(key)} can only be in archived chunks '
-                    f'{[str(chunk) for chunk in archived]}'
-                )
             raise KeyError(f'no row {as_uuid(key)} in {table!r}')
         with self.write_chunk(table, chunk_id) as conn:
             yield conn
@@ -726,9 +797,7 @@ class Site:
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
         for _ in range(RETRIES):
-            state, fmt, _dirty = self._chunk_row(table, chunk_id)
-            if fmt == 'parquet':
-                raise ArchivedChunkError(f'chunk {chunk_id} is archived (read-only)')
+            state, *_ = self._chunk_row(table, chunk_id)
             if state != 'active':
                 break
             with self._chunk(info, chunk_id) as conn:
@@ -746,38 +815,70 @@ class Site:
         yield from self._dirty_cycle(info, chunk_id)
 
     def _dirty_cycle(self, info: HyperInfo, chunk_id: uuid.UUID) -> Iterator[sqlite3.Connection]:
-        """Write to a closing or sealed chunk: dirty + 1, write, copy _bounds, dirty - 1."""
+        """Write to a closing or sealed chunk under a claim.
+
+        Claim (dirty + 1, a _claim row with this process as owner), write, then release:
+        copy _bounds into the tracking row, dirty - 1, drop the claim, and, if the write
+        committed, bump the chunk's version so its replica is known to be stale.
+        """
         name = quote(info.name)
+        token = uuid.uuid4().hex
         with immediate(self.index):
             marked = self.index.execute(
-                f"UPDATE {name} SET dirty = dirty + 1 WHERE id = ? AND format = 'sqlite'",
-                (chunk_id.bytes,),
+                f'UPDATE {name} SET dirty = dirty + 1 WHERE id = ?', (chunk_id.bytes,)
             )
             if marked.rowcount != 1:
-                raise ArchivedChunkError(f'chunk {chunk_id} is archived or no longer registered')
+                raise KeyError(f'chunk {chunk_id} is no longer registered in {info.name!r}')
+            self.index.execute(
+                'INSERT INTO "_claim" (token, tbl, chunk, host, pid, started) '
+                'VALUES (?, ?, ?, ?, ?, ?)',
+                (token, info.name, chunk_id.bytes, HOST, os.getpid(), format_time(self.clock())),
+            )
         released = False
+        committed = False
         try:
             with self._chunk(info, chunk_id) as conn:
                 try:
                     with immediate(conn):
                         yield conn
+                    committed = True
                 finally:
                     with immediate(self.index):
                         # Read _bounds under the index lock, so the last writer copies the widest.
-                        self._release(info, chunk_id, read_bounds(conn))
+                        self._release(info, chunk_id, token, read_bounds(conn), committed)
                     released = True
         finally:
             if not released:  # failed before the release: release without copying bounds
                 with immediate(self.index):
-                    self._release(info, chunk_id, None)
+                    self._release(info, chunk_id, token, None, committed)
 
-    def _release(self, info: HyperInfo, chunk_id: uuid.UUID, bounds: Bounds | None) -> None:
-        """Inside an index transaction: copy bounds into the tracking row and dirty - 1."""
+    def _release(
+        self,
+        info: HyperInfo,
+        chunk_id: uuid.UUID,
+        token: str,
+        bounds: Bounds | None,
+        changed: bool,
+    ) -> None:
+        """Inside an index transaction: copy bounds, dirty - 1, drop the claim, bump version."""
         sets, params = _bounds_update(info, bounds or {})
-        sets = f'{sets}, dirty = dirty - 1' if sets else 'dirty = dirty - 1'
+        tail = 'dirty = dirty - 1' + (', version = version + 1' if changed else '')
+        sets = f'{sets}, {tail}' if sets else tail
         self.index.execute(
             f'UPDATE {quote(info.name)} SET {sets} WHERE id = ?', [*params, chunk_id.bytes]
         )
+        self.index.execute('DELETE FROM "_claim" WHERE token = ?', (token,))
+
+    def claims(self, table: str) -> list[Claim]:
+        """Every write context holding a chunk of `table`, with its owner."""
+        return [
+            Claim(row[0], as_uuid(row[1]), row[2], row[3], row[4])
+            for row in self.index.execute(
+                'SELECT token, chunk, host, pid, started FROM "_claim" WHERE tbl = ? '
+                'ORDER BY started',
+                (table,),
+            )
+        ]
 
     # ---------------------------------------------------------------- reading
 
@@ -786,15 +887,34 @@ class Site:
         info = self.info(table)
         sql, params = prune_sql(predicate, info.stats) if prune else ('TRUE', [])
         name = quote(table)
-        self.index.execute('BEGIN')
+        low, high = (quote(column) for column in bound_columns(info.key)[:2])
+        index = self.index
+        index.execute('BEGIN')
         try:
-            rows = self.index.execute(
-                f'SELECT id, state, format, dirty FROM {name} WHERE {sql} ORDER BY id', params
+            rows = index.execute(
+                f'SELECT id, state, dirty, version, replica, {low}, {high} FROM {name} '
+                f'WHERE {sql} ORDER BY id',
+                params,
             ).fetchall()
-            considered = self.index.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
+            considered = index.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
         finally:
-            self.index.execute('COMMIT')
-        chunks = [ChunkRef(self, table, as_uuid(row[0]), row[1], row[2], row[3]) for row in rows]
+            index.execute('COMMIT')
+        chunks = []
+        for chunk_id, state, dirty, version, replica, key_min, key_max in rows:
+            known = state == 'sealed' and not dirty
+            chunks.append(
+                ChunkRef(
+                    self,
+                    table,
+                    as_uuid(chunk_id),
+                    state,
+                    dirty,
+                    version,
+                    replica,
+                    key_min if known else None,
+                    key_max if known else None,
+                )
+            )
         return Plan(self, table, info.key, predicate, prune, sql, params, chunks, considered)
 
     # ---------------------------------------------------------------- maintenance
@@ -825,157 +945,126 @@ class Site:
                     )
         return due
 
-    def archive(self, table: str, chunk_id: uuid.UUID | bytes | str) -> Path:
-        """Convert a clean sealed chunk to Parquet, sorted by key; queue the .db for deletion.
+    # ---------------------------------------------------------------- replicas
 
-        Rows stream from the chunk (read under its write lock, so writers wait for the flip)
-        through Python into DuckDB, which writes the Parquet file (zstd, key as UUID).
-        DuckDB never opens the chunk file.
+    def refresh(self, table: str, chunk_id: uuid.UUID | bytes | str) -> Path | None:
+        """The kept Parquet replica of a sealed, clean chunk, built if missing or stale.
+
+        Returns None when the chunk is not sealed and clean, or was written while the replica
+        was built (a write cycle bumps its version): the caller snapshots it instead. A
+        replica is recorded only if the chunk's version is unchanged, and the one it
+        supersedes is queued for deletion after grace.
         """
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
-        state, fmt, dirty = self._chunk_row(table, chunk_id)
-        if fmt == 'parquet':
-            raise ArchivedChunkError(f'chunk {chunk_id} is already archived')
+        state, dirty, version, replica = self._chunk_row(table, chunk_id)
         if state != 'sealed' or dirty:
-            raise HyperError(
-                f'only a sealed chunk with dirty = 0 can be archived '
-                f'(chunk {chunk_id} is {state}, dirty = {dirty})'
+            return None
+        target = replica_path(self.path, table, chunk_id, version)
+        if replica == version and target.exists():
+            return target
+        copy = target.with_name(f'.{target.stem}.{uuid.uuid4().hex[:8]}.snap')
+        try:
+            snapshot(chunk_path(self.path, table, chunk_id), copy, busy_timeout=self.busy_timeout)
+            # Any write cycle that overlapped the copy is still claimed (dirty) or has bumped
+            # the version: either way the copy may not be version `version`.
+            state, dirty, now_version, _ = self._chunk_row(table, chunk_id)
+            if state != 'sealed' or dirty or now_version != version:
+                return None
+            metadata = {
+                'table': table,
+                'chunk': str(chunk_id),
+                'version': version,
+                'schema_version': info.schema_version,
+            }
+            with closing(self._duckdb()) as duck:
+                _rows, route = convert(
+                    duck, copy, info, target, metadata, extension=self.use_extension
+                )
+        finally:
+            remove_database(copy)
+        now = self.clock()
+        with immediate(self.index):
+            name = quote(table)
+            (previous,) = self.index.execute(
+                f'SELECT replica FROM {name} WHERE id = ?', (chunk_id.bytes,)
+            ).fetchone() or (None,)
+            recorded = self.index.execute(
+                f'UPDATE {name} SET replica = ?, replicated = ? WHERE id = ? AND version = ? '
+                "AND state = 'sealed' AND dirty = 0",
+                (version, format_time(now), chunk_id.bytes, version),
             )
-        source = chunk_path(self.path, table, chunk_id)
-        target = chunk_path(self.path, table, chunk_id, 'parquet')
-        staged = target.with_name(f'{target.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp')
-        name = quote(table)
-        with self._chunk(info, chunk_id) as conn:
-            conn.execute('BEGIN IMMEDIATE')  # writers wait until the flip is committed
-            try:
-                # Check again under the chunk's lock: another archiver may have flipped it while
-                # we waited, and its registered file must never be replaced or unlinked here.
-                # Only a holder of this lock can flip the row, so past this check the target
-                # file is ours until the flip commits.
-                state, fmt, dirty = self._chunk_row(table, chunk_id)
-                if fmt != 'sqlite' or state != 'sealed' or dirty:
-                    raise HyperError(f'chunk {chunk_id} changed before archive (now {state})')
-                with closing(self._duckdb()) as duck:
-                    write_parquet(duck, conn, info, chunk_id, staged)
-                os.replace(staged, target)
-                now = self.clock()
-                try:
-                    with immediate(self.index):
-                        flipped = self.index.execute(
-                            f"UPDATE {name} SET format = 'parquet', state = 'archived', "
-                            "archived = ? WHERE id = ? AND state = 'sealed' "
-                            "AND format = 'sqlite' AND dirty = 0",
-                            (format_time(now), chunk_id.bytes),
-                        )
-                        if flipped.rowcount != 1:
-                            raise HyperError(f'chunk {chunk_id} changed during archive')
-                        self._defer(f'{table}/{source.name}', now, info.grace)
-                except BaseException:
-                    target.unlink(missing_ok=True)
-                    raise
-            finally:
-                conn.execute('ROLLBACK')
-                staged.unlink(missing_ok=True)
-        self._chunks.discard(source)
+            if recorded.rowcount == 1 and previous is not None and previous != version:
+                old = replica_path(self.path, table, chunk_id, previous)
+                self._defer(f'{table}/{old.name}', now, info.grace)
+        if recorded.rowcount != 1:
+            target.unlink(missing_ok=True)
+            return None
+        self.routes[chunk_id] = route
         return target
 
-    def archive_due(self, table: str) -> list[uuid.UUID]:
-        """Archive every clean sealed chunk sealed longer ago than archive_after."""
+    def duckdb(self, *plans: Plan, live: bool = True, tables: Iterable[str] = ()) -> DuckSession:
+        """A DuckDB session with one view per plan, holding exactly that plan's rows.
+
+        See hypersqlite.duck: replicas are refreshed (or, with live=False, used as they are),
+        live chunks snapshotted for the session, and an inexact predicate refused.
+        """
+        from hypersqlite.duck import DuckSession
+
+        return DuckSession(self, plans, live=live, tables=tables)
+
+    def snapshot_replica(
+        self, table: str, chunk_id: uuid.UUID | bytes | str, folder: Path
+    ) -> tuple[Path, str]:
+        """A Parquet snapshot of any chunk (live ones included) in a private folder.
+
+        The chunk is copied in one backup step, so the snapshot is one point in time; nothing
+        is recorded in the index. Returns the file and the conversion route.
+        """
         info = self.info(table)
-        if info.archive_after is None:
+        chunk_id = as_uuid(chunk_id)
+        self._ensure_file(table, chunk_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f'{table}.{chunk_id}.pq'
+        copy = folder / f'{table}.{chunk_id}.snap'
+        try:
+            snapshot(chunk_path(self.path, table, chunk_id), copy, busy_timeout=self.busy_timeout)
+            metadata = {'table': table, 'chunk': str(chunk_id), 'snapshot': 'session'}
+            with closing(self._duckdb()) as duck:
+                _rows, route = convert(
+                    duck, copy, info, target, metadata, extension=self.use_extension
+                )
+        finally:
+            remove_database(copy)
+        return target, route
+
+    def warm_due(self, table: str) -> list[uuid.UUID]:
+        """Build the replicas columnar_after makes due: sealed, clean chunks without a fresh
+        replica whose newest row (the key's recorded maximum) is older than the age."""
+        info = self.info(table)
+        if info.columnar_after is None:
             return []
-        cutoff = format_time(self.clock() - timedelta(seconds=info.archive_after))
+        cutoff = id_floor(self.clock() - timedelta(seconds=info.columnar_after))
+        high = quote(bound_columns(info.key)[1])
         due = [
             as_uuid(row[0])
             for row in self.index.execute(
                 f"SELECT id FROM {quote(table)} WHERE state = 'sealed' AND dirty = 0 "
-                'AND sealed <= ? ORDER BY id',
-                (cutoff,),
+                f'AND (replica IS NULL OR replica != version) AND {high} < ? ORDER BY id',
+                (cutoff.bytes,),
             )
         ]
-        for chunk_id in due:
-            self.archive(table, chunk_id)
-        return due
+        return [chunk_id for chunk_id in due if self.refresh(table, chunk_id) is not None]
 
-    @contextmanager
-    def rewrite(
-        self, table: str, chunk_id: uuid.UUID | bytes | str
-    ) -> Iterator[sqlite3.Connection]:
-        """Thaw, edit, and freeze an archived chunk.
-
-        Claims the chunk (dirty 0 to 1, refused with ChunkBusyError unless it is archived and
-        unclaimed), loads its rows into a private SQLite file built from the recorded DDL, and
-        yields a write connection to that file inside a transaction. On a clean exit the edit
-        commits, fresh bounds are computed, a new Parquet file replaces the old one, and the
-        bounds and dirty = 0 are recorded in one index transaction. On error the copy is
-        discarded, the old file stays, and dirty goes back to 0. While claimed, every plan
-        keeps the chunk.
-        """
-        info = self.info(table)
-        chunk_id = as_uuid(chunk_id)
-        name = quote(table)
-        with immediate(self.index):
-            claimed = self.index.execute(
-                f"UPDATE {name} SET dirty = 1 WHERE id = ? AND state = 'archived' AND dirty = 0",
-                (chunk_id.bytes,),
-            )
-            if claimed.rowcount != 1:
-                raise ChunkBusyError(
-                    f'chunk {chunk_id} of {table!r} is not an unclaimed archived chunk'
-                )
-        target = chunk_path(self.path, table, chunk_id, 'parquet')
-        staged = target.with_name(target.name + '.tmp')
-        copy = target.with_suffix('.rewrite')
-        replaced = False
-        conn: sqlite3.Connection | None = None
-        try:
-            _unlink_database(copy)
-            conn = sqlite3.connect(str(copy), timeout=self.busy_timeout, isolation_level=None)
-            conn.execute('PRAGMA synchronous = OFF')  # private, and thrown away on a crash
-            for statement in info.ddl:
-                conn.execute(statement)
-            register_functions(conn)
-            self._load_archived(info, chunk_id, conn, None)
-            with immediate(conn):
-                yield conn
-            bounds, rows = compute_bounds(conn, info)
-            with closing(self._duckdb()) as duck:
-                write_parquet(duck, conn, info, chunk_id, staged)
-            conn.close()
-            conn = None
-            os.replace(staged, target)
-            replaced = True
-            with immediate(self.index):
-                sets, params = _bounds_update(info, bounds)
-                self.index.execute(
-                    f'UPDATE {name} SET {sets}, rows = ?, dirty = 0 WHERE id = ?',
-                    [*params, rows, chunk_id.bytes],
-                )
-        except BaseException:
-            if not replaced:  # the old file stands, and its recorded bounds with it
-                with immediate(self.index):
-                    self.index.execute(
-                        f'UPDATE {name} SET dirty = 0 WHERE id = ?', (chunk_id.bytes,)
-                    )
-            # Replaced but not recorded: leave dirty = 1, so plans keep the chunk and
-            # check(repair=True) recomputes its bounds.
-            raise
-        finally:
-            if conn is not None:
-                conn.close()
-            staged.unlink(missing_ok=True)
-            _unlink_database(copy)
+    # ---------------------------------------------------------------- retention
 
     def drop_before(self, table: str, when: datetime) -> DropReport:
         """Remove every row whose key is older than id_floor(when).
 
-        Sealed and archived chunks wholly before the cutoff (id_max below it, or empty and
-        named before it) are unregistered in one index transaction, their files queued for
-        deletion after grace. Every other chunk that may hold older rows (active, closing,
-        dirty, or straddling the cutoff) has them deleted through the normal write paths:
-        write_chunk for a live chunk, rewrite for an archived one. An archived chunk claimed
-        by another rewrite is skipped and reported.
+        Sealed, clean chunks wholly before the cutoff (id_max below it, or empty and named
+        before it) are unregistered in one index transaction; their .db and any replica are
+        queued for deletion after grace. Every other chunk that may hold older rows (active,
+        closing, dirty, or straddling the cutoff) has them deleted through write_chunk.
         """
         info = self.info(table)
         name = quote(table)
@@ -985,69 +1074,107 @@ class Site:
         now = self.clock()
         with immediate(self.index):
             whole = self.index.execute(
-                f"SELECT id, format FROM {name} WHERE state IN ('sealed', 'archived') "
-                f'AND dirty = 0 AND ({high} < ? OR ({high} IS NULL AND id < ?)) ORDER BY id',
+                f"SELECT id, replica FROM {name} WHERE state = 'sealed' AND dirty = 0 "
+                f'AND ({high} < ? OR ({high} IS NULL AND id < ?)) ORDER BY id',
                 (cutoff.bytes, cutoff.bytes),
             ).fetchall()
-            for chunk_bytes, fmt in whole:
+            for chunk_bytes, replica in whole:
                 chunk_id = as_uuid(chunk_bytes)
                 self.index.execute(f'DELETE FROM {name} WHERE id = ?', (chunk_bytes,))
-                self._defer(
-                    f'{table}/{chunk_path(self.path, table, chunk_id, fmt).name}', now, info.grace
-                )
+                self._defer(f'{table}/{chunk_id}.db', now, info.grace)
+                if replica is not None:
+                    old = replica_path(self.path, table, chunk_id, replica)
+                    self._defer(f'{table}/{old.name}', now, info.grace)
                 report.dropped.append(chunk_id)
         for chunk_id in report.dropped:
             self._chunks.discard(chunk_path(self.path, table, chunk_id))
         sql, params = prune_sql(Col(info.key) < cutoff, info.stats)
         straddlers = self.index.execute(
-            f'SELECT id, format FROM {name} WHERE {sql} ORDER BY id', params
+            f'SELECT id FROM {name} WHERE {sql} ORDER BY id', params
         ).fetchall()
         delete = f'DELETE FROM {name} WHERE {quote(info.key)} < ?'
-        for chunk_bytes, fmt in straddlers:
+        for (chunk_bytes,) in straddlers:
             chunk_id = as_uuid(chunk_bytes)
-            if fmt == 'sqlite':
-                try:
-                    with self.write_chunk(table, chunk_id) as conn:
-                        count = conn.execute(delete, (cutoff.bytes,)).rowcount
-                except ArchivedChunkError:  # archived since we looked
-                    fmt = 'parquet'
-                except KeyError:  # dropped since we looked
-                    continue
-            if fmt == 'parquet':
-                try:
-                    with self.rewrite(table, chunk_id) as conn:
-                        count = conn.execute(delete, (cutoff.bytes,)).rowcount
-                except ChunkBusyError:
-                    report.skipped.append(chunk_id)
-                    continue
+            try:
+                with self.write_chunk(table, chunk_id) as conn:
+                    count = conn.execute(delete, (cutoff.bytes,)).rowcount
+            except KeyError:  # dropped since we looked
+                continue
             if count:
                 report.trimmed[chunk_id] = count
         return report
 
+    # ---------------------------------------------------------------- recovery
+
+    def _registration_from_chunks(self, table: str) -> None:
+        """Re-register a hyper table from its chunks' _meta (index.db lost its _hyper row)."""
+        folder = self.path / table
+        newest = None
+        for path in sorted(folder.glob('*.db'), reverse=True) if folder.exists() else []:
+            with closing(
+                sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
+            ) as conn:
+                try:
+                    meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
+                except sqlite3.DatabaseError:
+                    continue
+            if meta.get('table') == table and 'registration' in meta:
+                newest = json.loads(meta['registration'])
+                break
+        if newest is None:
+            raise KeyError(f'not a hyper table, and no chunk records one: {table!r}')
+        with immediate(self.index):
+            self.index.execute(
+                'INSERT OR IGNORE INTO "_hyper" (name, key, rotation, stats, grace, '
+                'columnar_after, schema_version, ddl, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (
+                    table,
+                    newest['key'],
+                    newest['rotation'],
+                    json.dumps(newest['stats']),
+                    newest['grace'],
+                    newest['columnar_after'],
+                    newest['schema_version'],
+                    json.dumps(newest['ddl']),
+                    newest['created'],
+                ),
+            )
+
     def rebuild_index(self, table: str) -> list[uuid.UUID]:
         """Register chunk files the tracking table has lost; returns the chunks added.
 
-        Walks {site}/{table}/. A .db chunk is read through its _meta (its state, and that it
-        belongs to this table) and, if sealed, its _bounds; a .pq chunk through its metadata,
-        with fresh bounds from the file. Rows already in the tracking table are left alone
-        (it is created if missing). The newest unsealed .db becomes active if no chunk is,
-        the others closing as of now, so they seal after grace. If no chunk is active at the
-        end, a new one is registered. Times the files do not record (closing, sealed,
-        archived) are set to now; created comes from the chunk id. The _hyper row must exist.
+        Walks {site}/{table}/ for .db chunks, read through their _meta (that they belong to
+        this table, and their state) and, if sealed, their _bounds. Rows already in the
+        tracking table are left alone (it is created if missing, and the _hyper row is
+        restored from the newest chunk's _meta if index.db lost it). The newest unsealed chunk
+        becomes active if no chunk is, the others closing as of now, so they seal after grace.
+        If no chunk is active at the end, a new one is registered. A re-registered chunk
+        starts at version 0 with no replica; replica files found for it are queued for
+        deletion. Times the files do not record (closing, sealed) are set to now; created
+        comes from the chunk id.
         """
-        info = self.info(table)
+        try:
+            info = self.info(table)
+        except KeyError:
+            self._registration_from_chunks(table)
+            info = self.info(table)
         name = quote(table)
         folder = self.path / table
         deferred = {row[0] for row in self.index.execute('SELECT path FROM "_deferred"')}
-        files: dict[uuid.UUID, dict[str, Path]] = {}
+        databases: dict[uuid.UUID, Path] = {}
+        replicas: dict[uuid.UUID, list[Path]] = {}
         for path in sorted(folder.iterdir()) if folder.exists() else []:
-            if path.suffix not in ('.db', '.pq') or f'{table}/{path.name}' in deferred:
-                continue  # queued for deletion (archived or dropped): not a chunk any more
+            if f'{table}/{path.name}' in deferred:
+                continue  # queued for deletion: not part of the table any more
+            if (found := replica_version(path)) is not None:
+                replicas.setdefault(found[0], []).append(path)
+                continue
+            if path.suffix != '.db':
+                continue
             try:
-                chunk_id = uuid.UUID(path.stem)
+                databases[uuid.UUID(path.stem)] = path
             except ValueError:
                 continue
-            files.setdefault(chunk_id, {})[path.suffix] = path
         exists = self.index.execute(
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,)
         ).fetchone()
@@ -1056,33 +1183,21 @@ class Site:
             if exists
             else set()
         )
-        found: list[_Found] = []
-        for chunk_id, paths in sorted(files.items()):
+        found_chunks: list[_Found] = []
+        for chunk_id, path in sorted(databases.items()):
             if chunk_id in known:
                 continue
-            if '.pq' in paths:
-                with closing(self._duckdb()) as duck:
-                    meta = parquet_metadata(duck, paths['.pq'])
-                    if not _belongs(meta, table, chunk_id, default=True):
-                        continue
-                    bounds, rows = parquet_bounds(duck, paths['.pq'], info)
-                found.append(
-                    _Found(chunk_id, 'archived', 'parquet', bounds, rows, None, '.db' in paths)
-                )
-            else:
-                with closing(
-                    sqlite3.connect(
-                        chunk_uri(paths['.db'], 'ro'), uri=True, timeout=self.busy_timeout
-                    )
-                ) as conn:
-                    meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
-                    if not _belongs(meta, table, chunk_id):
-                        continue
-                    state = 'sealed' if meta.get('state') == 'sealed' else 'closing'
-                    bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
-                    rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
-                    size = live_size(conn)
-                found.append(_Found(chunk_id, state, 'sqlite', bounds, rows, size, False))
+            with closing(
+                sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
+            ) as conn:
+                meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
+                if not _belongs(meta, table, chunk_id):
+                    continue
+                state = 'sealed' if meta.get('state') == 'sealed' else 'closing'
+                bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
+                rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
+                size = live_size(conn)
+            found_chunks.append(_Found(chunk_id, state, bounds, rows, size))
         added: list[uuid.UUID] = []
         now = self.clock()
         stamp = format_time(now)
@@ -1093,37 +1208,24 @@ class Site:
             has_active = self.index.execute(
                 f"SELECT 1 FROM {name} WHERE state = 'active'"
             ).fetchone()
-            unsealed = [item for item in found if item.state == 'closing']
+            unsealed = [item for item in found_chunks if item.state == 'closing']
             if unsealed and not has_active:
                 unsealed[-1].state = 'active'
                 has_active = True
-            for item in found:
-                columns = [
-                    'id',
-                    'state',
-                    'format',
-                    'rows',
-                    'bytes',
-                    'created',
-                    'closing',
-                    'sealed',
-                    'archived',
-                ]
+            for item in found_chunks:
+                sealed = item.state == 'sealed'
+                columns = ['id', 'state', 'rows', 'bytes', 'created', 'closing', 'sealed']
                 values = [
                     item.id.bytes,
                     item.state,
-                    item.format,
-                    item.rows if item.state in ('sealed', 'archived') else None,
-                    item.size if item.state == 'sealed' else None,
+                    item.rows if sealed else None,
+                    item.size if sealed else None,
                     format_time(id_time(item.id)),
                     stamp if item.state == 'closing' else None,
-                    stamp if item.state in ('sealed', 'archived') else None,
-                    stamp if item.state == 'archived' else None,
+                    stamp if sealed else None,
                 ]
-                for column, value in zip(
-                    info.stats, [item.bounds.get(c) for c in info.stats], strict=True
-                ):
-                    if value is not None:
+                for column in info.stats:
+                    if (value := item.bounds.get(column)) is not None:
                         columns += list(bound_columns(column))
                         values += list(value)
                 marks = ', '.join('?' * len(values))
@@ -1134,14 +1236,13 @@ class Site:
                 )
                 if inserted.rowcount != 1:  # registered meanwhile
                     continue
-                if item.stale_db:
-                    self._defer(f'{table}/{item.id}.db', now, info.grace)
+                for path in replicas.get(item.id, []):
+                    self._defer(f'{table}/{path.name}', now, info.grace)
                 added.append(item.id)
             if not has_active:
                 new = id_floor(now) if info.rotation.schedule is not None else new_id(now)
                 inserted = self.index.execute(
-                    f'INSERT OR IGNORE INTO {name} (id, state, format, created) '
-                    "VALUES (?, 'active', 'sqlite', ?)",
+                    f"INSERT OR IGNORE INTO {name} (id, state, created) VALUES (?, 'active', ?)",
                     (new.bytes, stamp),
                 )
                 if inserted.rowcount != 1:
@@ -1170,49 +1271,75 @@ class Site:
         return removed
 
     def check(self, table: str, *, repair: bool = False) -> CheckReport:
-        """Verify sealed bounds, and report orphan files and chunks left dirty."""
+        """Verify sealed bounds, and report orphan files, chunks left dirty, and stale claims.
+
+        With `repair`, only claims it can tell are stale are cleared: those whose owner is a
+        process on this host that has exited, and any dirty count beyond the chunk's claims
+        (a write cycle takes its count and its claim in one transaction, so such a count has
+        no live owner). A chunk left with no claims has its bounds recomputed exactly and its
+        version bumped (the dead writer may have committed). Claims by live owners, or by
+        another host's processes, are left alone.
+        """
         info = self.info(table)
         name = quote(table)
         report = CheckReport(table)
+        stale = [claim for claim in self.claims(table) if not _alive(claim.host, claim.pid)]
+        unclaimed_sql = (
+            f'SELECT id, dirty - (SELECT count(*) FROM "_claim" c '
+            f'WHERE c.tbl = ? AND c.chunk = t.id) FROM {name} t WHERE dirty > 0'
+        )
+        orphaned: set[uuid.UUID] = set()
+        if repair:
+            with immediate(self.index):
+                for claim in stale:
+                    gone = self.index.execute(
+                        'DELETE FROM "_claim" WHERE token = ?', (claim.token,)
+                    )
+                    if gone.rowcount == 1:
+                        self.index.execute(
+                            f'UPDATE {name} SET dirty = max(dirty - 1, 0) WHERE id = ?',
+                            (claim.chunk.bytes,),
+                        )
+                        orphaned.add(claim.chunk)
+                for chunk_bytes, excess in self.index.execute(unclaimed_sql, (table,)).fetchall():
+                    if excess > 0:
+                        self.index.execute(
+                            f'UPDATE {name} SET dirty = dirty - ? WHERE id = ?',
+                            (excess, chunk_bytes),
+                        )
+                        orphaned.add(as_uuid(chunk_bytes))
+        else:
+            report.stale_claims = stale
+            report.unclaimed = [
+                as_uuid(chunk_bytes)
+                for chunk_bytes, excess in self.index.execute(unclaimed_sql, (table,))
+                if excess > 0
+            ]
         labels = [label for column in info.stats for label in bound_columns(column)]
         select = ', '.join(quote(label) for label in labels)
         rows = self.index.execute(
-            f'SELECT id, state, format, dirty, {select} FROM {name} ORDER BY id'
+            f'SELECT id, state, dirty, replica, {select} FROM {name} ORDER BY id'
         ).fetchall()
-        known = {(as_uuid(row[0]), row[2]) for row in rows}
+        known_files = {f'{as_uuid(row[0])}.db' for row in rows}
+        known_files |= {
+            replica_path(self.path, table, as_uuid(row[0]), row[3]).name
+            for row in rows
+            if row[3] is not None
+        }
         deferred = {row[0] for row in self.index.execute('SELECT path FROM "_deferred"')}
         folder = self.path / table
         for path in sorted(folder.iterdir()) if folder.exists() else []:
-            if path.name.endswith(('-wal', '-shm')):
+            if path.name.endswith(('-wal', '-shm', '-journal')):
                 continue
-            fmt = {'.db': 'sqlite', '.pq': 'parquet'}.get(path.suffix)
-            try:
-                chunk_id = uuid.UUID(path.stem)
-            except ValueError:
-                chunk_id = None
-            if (chunk_id, fmt) in known or f'{table}/{path.name}' in deferred:
+            if path.name in known_files or f'{table}/{path.name}' in deferred:
                 continue
             report.orphans.append(path)
-        for chunk_bytes, state, _fmt, dirty, *stored in rows:
+        for chunk_bytes, state, dirty, _replica, *stored in rows:
             chunk_id = as_uuid(chunk_bytes)
             broken = False
             if dirty:
                 report.dirty.append(chunk_id)
-            if state == 'archived' and dirty and repair:
-                # A rewrite that died after replacing the file: bounds from the file itself.
-                # Only safe when no rewrite of this chunk is running.
-                with closing(self._duckdb()) as duck:
-                    bounds, count = parquet_bounds(
-                        duck, chunk_path(self.path, table, chunk_id, 'parquet'), info
-                    )
-                with immediate(self.index):
-                    sets, params = _bounds_update(info, bounds)
-                    self.index.execute(
-                        f'UPDATE {name} SET {sets}, rows = ?, dirty = 0 WHERE id = ?',
-                        [*params, count, chunk_bytes],
-                    )
-                report.repaired.append(chunk_id)
-            if state != 'sealed':
+            if state != 'sealed' or dirty:  # a live writer's bounds reach the row at release
                 continue
             path = chunk_path(self.path, table, chunk_id)
             if not path.exists():
@@ -1228,16 +1355,17 @@ class Site:
                 if problem:
                     broken = True
                     report.bad_bounds.append((chunk_id, column, problem))
-            if repair and (broken or dirty):
+            if repair and (broken or (dirty == 0 and chunk_id in orphaned)):
                 with closing(self._open_chunk(info, chunk_id)) as conn:
                     rebound(conn, info)
                     with immediate(self.index):
                         sets, params = _bounds_update(info, read_bounds(conn) or {})
                         self.index.execute(
-                            f'UPDATE {name} SET {sets}, dirty = 0 WHERE id = ?',
+                            f'UPDATE {name} SET {sets}, version = version + 1 WHERE id = ?',
                             [*params, chunk_bytes],
                         )
                 report.repaired.append(chunk_id)
+                report.bad_bounds = [item for item in report.bad_bounds if item[0] != chunk_id]
         return report
 
     def _outside(self, actual: tuple[Any, Any, int], stored: tuple[Any, Any, Any]) -> str:

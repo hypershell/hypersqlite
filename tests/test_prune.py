@@ -11,8 +11,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from conftest import Clock, connect, insert, tracking
 
+from hypersqlite.errors import NotExactError
 from hypersqlite.ids import id_floor
-from hypersqlite.predicate import Atom, Col, normalize, parquet_sql, prune_sql, row_sql
+from hypersqlite.predicate import Atom, Col, duckdb_filter, normalize, prune_sql, row_sql
 from hypersqlite.site import Site
 
 STATS = ('id', 'x', 'y')
@@ -62,32 +63,36 @@ def test_time_between() -> None:
     assert params == [id_floor(t0).bytes, id_floor(t1).bytes]
 
 
-def test_parquet_sql_pushes_only_exact_atoms() -> None:
+def test_duckdb_filter_is_exact_or_refuses() -> None:
     types = {'id': 'BLOB', 'x': 'INTEGER', 'y': 'TEXT', 'z': 'REAL', 'a': 'ANY'}
     key = uuid.uuid7()
 
     def render(pred, collated: bool = False):
-        return parquet_sql(pred, key='id', types=types, collated=collated)
+        return duckdb_filter(pred, key='id', types=types, collated=collated)
 
-    assert render(None) == ('TRUE', [])
-    assert render(Col('id') == key.bytes) == ('"id" = ?', [key])  # UUID in Parquet
-    assert render(Col('id') == b'short') == ('TRUE', [])
-    assert render(Col('id') == str(key)) == ('TRUE', [])  # text never equals a BLOB key
-    assert render(Col('x') < 5) == ('"x" < ?', [5])
-    assert render(Col('x') < 5.5) == ('TRUE', [])  # DuckDB would round large integers
-    assert render(Col('x') == '5') == ('TRUE', [])  # SQLite affinity, not DuckDB casting
-    assert render(Col('x') == True) == ('TRUE', [])  # noqa: E712
-    assert render(Col('z') >= 2) == ('"z" >= ?', [2.0])
-    assert render(Col('z') == float('nan')) == ('TRUE', [])
-    assert render(Col('y') == 'a') == ('"y" = ?', ['a'])
-    assert render(Col('y') == 'a', collated=True) == ('TRUE', [])
-    assert render(Col('a') == 1) == ('TRUE', [])
-    assert render(Col('missing') == 1) == ('TRUE', [])  # a column the file lacks
-    assert render(Col('y').is_null()) == ('"y" IS NULL', [])
-    assert render(Col('x').isin([1, 'a'])) == ('TRUE', [])
-    # NOT is pushed to the atoms first, so TRUE only ever widens the result.
-    sql, params = render(~((Col('x') == '5') & (Col('y') == 'b')))
-    assert sql == '(TRUE OR "y" != ?)' and params == ['b']
+    assert render(None) == 'TRUE'
+    assert render(Col('id') == key.bytes) == f'"id" = \'{key}\'::UUID'  # UUID in Parquet
+    assert render(Col('x') < 5) == '"x" < 5'
+    assert render(Col('z') >= 2) == '"z" >= 2.0'
+    assert render(Col('y') == "it's") == "\"y\" = 'it''s'"
+    assert render(Col('y').is_null()) == '"y" IS NULL'
+    assert render(~(Col('x') == 5) | Col('y').isin(['a'])) == '("x" != 5 OR "y" IN (\'a\'))'
+    for refused in (
+        Col('id') == b'short',
+        Col('id') == str(key),  # text never equals a BLOB key
+        Col('x') < 5.5,  # DuckDB would round large integers
+        Col('x') == '5',  # SQLite affinity, not DuckDB casting
+        Col('x') == True,  # noqa: E712
+        Col('z') == float('nan'),
+        Col('a') == 1,
+        Col('missing') == 1,
+        Col('x').isin([1, 'a']),
+        ~((Col('x') == '5') & (Col('y') == 'b')),
+    ):
+        with pytest.raises(NotExactError):
+            render(refused)
+    with pytest.raises(NotExactError):
+        render(Col('y') == 'a', collated=True)
 
 
 def test_row_sql_matches_sqlite_semantics() -> None:

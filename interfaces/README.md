@@ -9,6 +9,10 @@ read, so they can be compared line for line before any of them becomes final cod
 > library; its documentation is in [../docs/](../docs/guide.md). The store and functions proposals are kept for the record in
 > [archive/](archive/README.md) and are no longer maintained.
 
+> **Surface under review.** The engine stays; the surface's names, signatures, row types and
+> read and write forms are open again before the build goes further. [scenarios.md](scenarios.md)
+> codes nine scenarios and five server routes every open way, most of them runnable.
+
 Every proposal sits on the same engine and keeps the same principles:
 
 - A library, not a server. The application plans its reads against files other programs can open.

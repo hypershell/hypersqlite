@@ -8,6 +8,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import uuid
+import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -228,6 +229,24 @@ def read_bounds(conn: sqlite3.Connection) -> Bounds | None:
     }
 
 
+def _close_all(entries: OrderedDict[Path, sqlite3.Connection]) -> None:
+    while entries:
+        entries.popitem()[1].close()
+
+
+class _Entries:
+    """One thread's cached connections: closed when the thread's locals are collected."""
+
+    __slots__ = ('__weakref__', '_finalizer', 'entries')
+
+    def __init__(self) -> None:
+        self.entries: OrderedDict[Path, sqlite3.Connection] = OrderedDict()
+        self._finalizer = weakref.finalize(self, _close_all, self.entries)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
 class ChunkCache:
     """Open chunk write connections, kept per thread and closed least recently used first.
 
@@ -244,16 +263,16 @@ class ChunkCache:
         self.busy_timeout = busy_timeout
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._caches: list[OrderedDict[Path, sqlite3.Connection]] = []
+        self._caches: weakref.WeakSet[_Entries] = weakref.WeakSet()
 
     def _entries(self) -> tuple[OrderedDict[Path, sqlite3.Connection], Counter[Path]]:
-        entries = getattr(self._local, 'entries', None)
-        if entries is None:
-            entries = self._local.entries = OrderedDict()
+        held = getattr(self._local, 'entries', None)
+        if held is None:
+            held = self._local.entries = _Entries()
             self._local.busy = Counter()
             with self._lock:
-                self._caches.append(entries)
-        return entries, self._local.busy
+                self._caches.add(held)
+        return held.entries, self._local.busy
 
     @contextmanager
     def use(self, path: Path, info: HyperInfo, chunk_id: uuid.UUID) -> Iterator[sqlite3.Connection]:
@@ -303,8 +322,7 @@ class ChunkCache:
     def close(self) -> None:
         """Close every cached connection, in every thread (the site is shutting down)."""
         with self._lock:
-            caches, self._caches = self._caches, []
-        for entries in caches:
-            while entries:
-                entries.popitem()[1].close()
+            caches, self._caches = list(self._caches), weakref.WeakSet()
+        for held in caches:
+            held.close()
         self._local = threading.local()

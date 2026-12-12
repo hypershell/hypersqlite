@@ -9,7 +9,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
-from conftest import Clock, insert, tracking
+from conftest import START, Clock, insert, tracking
 
 from hypersqlite.errors import IdRangeError
 from hypersqlite.ids import IdMinter, id_after, id_floor, id_time, new_id
@@ -86,13 +86,14 @@ def test_an_id_outside_the_tolerance_is_refused(site: Site, events, clock: Clock
         assert conn.execute('SELECT id FROM events').fetchall() == [(kept,)]
 
 
-def test_the_guard_is_off_outside_inserts(site: Site, events, clock: Clock) -> None:
+def test_the_guard_is_off_after_an_insert(site: Site, events, clock: Clock) -> None:
     events(id_tolerance='1s')
     writer = site.writer('events')
     [key] = insert(site, writer, [(1, 'a', 0.0)])
     clock.advance(hours=2)  # the guard's window from the insert above is long past
-    with site.update('events', key) as conn:  # same cached connection, guard disarmed
-        conn.execute('INSERT INTO events (id, x) VALUES (?, 2)', (new_id(clock()).bytes,))
+    with site.write_chunk('events', writer.active) as conn:  # same cached connection
+        conn.execute('INSERT INTO events (id, x) VALUES (?, 2)', (new_id(START).bytes,))
+    with site.update('events', key) as conn:  # an update changes rows in place, any time
         conn.execute('UPDATE events SET x = 5 WHERE id = ?', (key,))
     site.set_id_tolerance('events', '3h')
     assert site.info('events').id_tolerance == 3 * 3600

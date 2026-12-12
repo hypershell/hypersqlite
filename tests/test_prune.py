@@ -202,8 +202,7 @@ def test_test_mode_keeps_every_chunk(site: Site, chunks: list[uuid.UUID]) -> Non
     text = pruned.explain()
     assert 'x < 5' in text and '"x_min" < ?' in text
     lines = [line for line in text.splitlines() if line.startswith('  ')]
-    assert sum(line.endswith(' pruned') for line in lines) == 2
-    assert sum(line.endswith(' kept') for line in lines) == 2
+    assert '4 considered, 2 kept, 2 pruned' in text and len(lines) == 2  # the kept chunks
     assert 'off (test mode)' in full.explain()
 
 

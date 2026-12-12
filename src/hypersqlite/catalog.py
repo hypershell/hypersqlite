@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -77,6 +78,9 @@ BOUND_TYPES = {
 }
 
 
+COLLATE = re.compile(r'\bCOLLATE\b', re.IGNORECASE)  # a collation anywhere in DDL
+
+
 def quote(name: str) -> str:
     """Quote an SQL identifier."""
     return '"' + name.replace('"', '""') + '"'
@@ -107,14 +111,20 @@ def open_index(path: Path, *, busy_timeout: float = 30.0) -> sqlite3.Connection:
 
 @contextmanager
 def immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """A write transaction: BEGIN IMMEDIATE, COMMIT on exit, ROLLBACK on error."""
+    """A write transaction: BEGIN IMMEDIATE, COMMIT on exit, ROLLBACK on error.
+
+    If the body ended the transaction itself (conn.commit(), a ROLLBACK), there is nothing
+    left to end, and that is not an error.
+    """
     conn.execute('BEGIN IMMEDIATE')
     try:
         yield conn
     except BaseException:
-        conn.execute('ROLLBACK')
+        if conn.in_transaction:
+            conn.execute('ROLLBACK')
         raise
-    conn.execute('COMMIT')
+    if conn.in_transaction:
+        conn.execute('COMMIT')
 
 
 @dataclass(frozen=True)

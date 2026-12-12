@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import threading
 import uuid
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from cmdkit.logging import Rotation
 from cmdkit.types import TimeDelta
 
 from hypersqlite.catalog import (
+    COLLATE,
     SCHEMA_VERSION,
     HyperInfo,
     bound_columns,
@@ -79,7 +81,7 @@ INDEX = 'index.db'
 RETRIES = 10
 ID_TOLERANCE = 300.0  # seconds: the default for how far from now an inserted id may lie
 LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
-ID_GUARD = 'hypersqlite: an inserted id lies outside the table id tolerance'
+GUARD = 'hypersqlite: key refused by the write guard'
 CACHE_SIZE = 32
 HOST = socket.gethostname()
 
@@ -142,9 +144,80 @@ def _size_successor(conn: sqlite3.Connection, info: HyperInfo, now: datetime) ->
     return fresh
 
 
-def _belongs(meta: dict[str, Any], table: str, chunk_id: uuid.UUID) -> bool:
-    """Whether a chunk file's own metadata names this table and chunk."""
-    return meta.get('table') == table and meta.get('chunk') == str(chunk_id)
+class _Held:
+    """A connection owned by one thread's locals: closed when they are collected (the thread
+    ended), or by close(). sqlite3 connections cannot be weakly referenced; this can."""
+
+    __slots__ = ('__weakref__', '_finalizer', 'conn')
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._finalizer = weakref.finalize(self, conn.close)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+def _belongs(meta: dict[str, Any], info: HyperInfo, chunk_id: uuid.UUID) -> bool:
+    """Whether a chunk file's own metadata names this table, this chunk, and this registration.
+
+    A file left by an earlier registration of the same name (make_hyper interrupted after its
+    first chunk was renamed into place, then run again) names another `created`.
+    """
+    if meta.get('table') != info.name or meta.get('chunk') != str(chunk_id):
+        return False
+    try:
+        return json.loads(meta['registration'])['created'] == info.created
+    except KeyError, TypeError, ValueError:
+        return False
+
+
+def _arm(
+    conn: sqlite3.Connection,
+    info: HyperInfo,
+    *,
+    window: tuple[bytes, Callable[[], bytes]] | None = None,
+    refuse: bool = False,
+) -> None:
+    """Arm the write guard on a chunk connection, inside the caller's transaction.
+
+    Two TEMP triggers check every inserted key, and every changed key, in C: it must be a
+    16-byte UUIDv7 blob, and either inside the window (at or after `low`, before what `high()`
+    returns at that moment) or, with `refuse`, nothing is allowed at all (an update context:
+    rows are changed in place, never added or re-keyed). Arming inside the transaction means a
+    ROLLBACK also undoes it; after a COMMIT, `_disarm`.
+    """
+    key, name = quote(info.key), quote(info.name)
+    low, high = window if window is not None else (None, lambda: None)
+    conn.create_function('_hsq_high', 0, high)
+    conn.execute(
+        'CREATE TEMP TABLE IF NOT EXISTS _hsq_guard (armed INTEGER, refuse INTEGER, low BLOB)'
+    )
+    refused = (
+        '(SELECT armed FROM temp._hsq_guard) AND ((SELECT refuse FROM temp._hsq_guard) '
+        f"OR typeof(NEW.{key}) != 'blob' OR length(NEW.{key}) != 16 "
+        f"OR substr(hex(NEW.{key}), 13, 1) != '7' "
+        f'OR NEW.{key} < (SELECT low FROM temp._hsq_guard) OR NEW.{key} >= _hsq_high())'
+    )
+    conn.execute(
+        f'CREATE TEMP TRIGGER IF NOT EXISTS _hsq_insert BEFORE INSERT ON main.{name} '
+        f"WHEN {refused} BEGIN SELECT RAISE(ABORT, '{GUARD}'); END"
+    )
+    conn.execute(
+        f'CREATE TEMP TRIGGER IF NOT EXISTS _hsq_rekey BEFORE UPDATE OF {key} ON main.{name} '
+        f"WHEN NEW.{key} IS NOT OLD.{key} AND {refused} BEGIN SELECT RAISE(ABORT, '{GUARD}'); END"
+    )
+    row = (1, int(refuse), low)
+    if conn.execute('UPDATE temp._hsq_guard SET armed = ?, refuse = ?, low = ?', row).rowcount == 0:
+        conn.execute('INSERT INTO temp._hsq_guard VALUES (?, ?, ?)', row)
+
+
+def _disarm(conn: sqlite3.Connection) -> None:
+    """Turn the write guard off (outside a transaction, after a COMMIT)."""
+    try:
+        conn.execute('UPDATE temp._hsq_guard SET armed = 0')
+    except sqlite3.OperationalError:  # never armed on this connection, or the arming rolled back
+        pass
 
 
 def _alive(host: str, pid: int) -> bool:
@@ -245,31 +318,23 @@ class Plan:
         return row_sql(self.predicate, dialect, key=self.key)
 
     def explain(self) -> str:
-        """The predicate, the pruning SQL, and every chunk with its state and verdict."""
-        rows = self.site.index.execute(
-            f'SELECT id, state, dirty, version, replica, ({self.sql}) '
-            f'FROM {quote(self.table)} ORDER BY id',
-            self.params,
-        ).fetchall()
+        """The predicate, the pruning SQL, and every chunk kept, as the plan saw them."""
         lines = [
             f'table: {self.table}',
             f'predicate: {self.predicate if self.predicate is not None else "(none)"}',
             f'prune: {"on" if self.prune else "off (test mode)"}',
             f'sql: {self.sql}',
             f'params: {self.params!r}',
-            f'chunks: {len(rows)} considered, {sum(1 for row in rows if row[5])} kept',
+            f'chunks: {self.considered} considered, {len(self.chunks)} kept, {self.pruned} pruned',
         ]
-        for chunk_id, state, dirty, version, replica, keep in rows:
-            verdict = 'kept' if keep else 'pruned'
-            if replica is None:
+        for ref in self.chunks:
+            if ref.replica is None:
                 copy = 'no replica'
-            elif replica == version and state == 'sealed' and not dirty:
-                copy = f'replica v{replica}'
+            elif ref.fresh:
+                copy = f'replica v{ref.replica}'
             else:
-                copy = f'replica v{replica} (stale)'
-            lines.append(
-                f'  {as_uuid(chunk_id)} {state:<8} v{version} dirty={dirty} {copy}: {verdict}'
-            )
+                copy = f'replica v{ref.replica} (stale)'
+            lines.append(f'  {ref.id} {ref.state:<8} v{ref.version} dirty={ref.dirty} {copy}')
         return '\n'.join(lines)
 
 
@@ -424,69 +489,59 @@ class Writer:
         self._rotate()
         return self.active != seen
 
-    def _guard(self, conn: sqlite3.Connection, now: datetime | None) -> None:
-        """Arm (at now) or disarm (None) the check that inserted ids lie near now.
-
-        A TEMP trigger on the chunk connection compares each new key with a window held in a
-        TEMP table, in C: an id outside it aborts the statement. Disarmed (a NULL window), the
-        trigger passes everything, so other users of the cached connection are unaffected.
-        """
+    def _window(self) -> tuple[bytes, Callable[[], bytes]]:
+        """The id window for a batch starting now: from now - tolerance (fixed at the start)
+        to the clock's now + tolerance (read each time a key is checked, so a long batch, or
+        ids minted late in it, are never refused for being new)."""
         assert self.info is not None
-        if now is None:
-            conn.execute('UPDATE temp._hsq_window SET low = NULL, high = NULL')
-            return
-        key, name = quote(self.info.key), quote(self.table)
-        conn.execute('CREATE TEMP TABLE IF NOT EXISTS _hsq_window (low BLOB, high BLOB)')
-        conn.execute(
-            f'CREATE TEMP TRIGGER IF NOT EXISTS _hsq_ids BEFORE INSERT ON main.{name} '
-            f'WHEN NEW.{key} < (SELECT low FROM temp._hsq_window) '
-            f'OR NEW.{key} >= (SELECT high FROM temp._hsq_window) '
-            f"BEGIN SELECT RAISE(ABORT, '{ID_GUARD}'); END"
-        )
         tolerance = timedelta(seconds=self.info.id_tolerance)
-        window = (id_floor(now - tolerance).bytes, id_floor(now + tolerance + MILLISECOND).bytes)
-        if conn.execute('UPDATE temp._hsq_window SET low = ?, high = ?', window).rowcount == 0:
-            conn.execute('INSERT INTO temp._hsq_window VALUES (?, ?)', window)
+        clock = self.site.clock
+        low = id_floor(clock() - tolerance).bytes
+        return low, lambda: id_floor(clock() + tolerance + MILLISECOND).bytes
 
     @contextmanager
     def insert(self) -> Iterator[sqlite3.Connection]:
         """The active chunk's connection inside BEGIN IMMEDIATE; commits on exit.
 
-        Rows are routed by arrival: they land in the active chunk whatever their id. An id
-        further from now than the table's id_tolerance raises IdRangeError and nothing of the
-        transaction is kept.
+        Rows are routed by arrival: they land in the active chunk whatever their id. Every
+        inserted or re-keyed id must be a UUIDv7 no further from now than the table's
+        id_tolerance; one that is not raises IdRangeError, and nothing of the transaction is
+        kept. `new_id()` is an SQL function on the connection, minting at the site's clock.
         """
         for _ in range(RETRIES):
-            now = self.site.clock()
             self._refresh()
-            if self._due(now):
+            if self._due(self.site.clock()):
                 self._rotate()
+            assert self.info is not None
             with self._chunk() as conn:
                 conn.execute('BEGIN IMMEDIATE')
                 if meta_state(conn) == 'sealed':  # sealed under us since we last looked
                     conn.execute('ROLLBACK')
                     self._version = None
                     continue
+                started = self.site.clock()
+                _arm(conn, self.info, window=self._window())
+                conn.create_function('new_id', 0, lambda: self.site.new_id().bytes)
                 try:
-                    self._guard(conn, now)
-                    try:
-                        yield conn
-                    finally:
-                        self._guard(conn, None)
+                    yield conn
                 except sqlite3.IntegrityError as error:
-                    conn.execute('ROLLBACK')
-                    if ID_GUARD in str(error):
+                    if conn.in_transaction:
+                        conn.execute('ROLLBACK')
+                    if GUARD in str(error):
                         raise IdRangeError(
-                            f'an id inserted into {self.table!r} lies more than '
-                            f'{timedelta(seconds=self.info.id_tolerance)} from '  # type: ignore[union-attr]
-                            f'{format_time(now)}; the library mints ids for you (rows are '
-                            f'routed by arrival)'
+                            f'an id inserted into {self.table!r} is not a UUIDv7 within '
+                            f'{timedelta(seconds=self.info.id_tolerance)} of '
+                            f'{format_time(started)} (rows are routed by arrival: let the '
+                            f'library mint ids)'
                         ) from error
                     raise
                 except BaseException:
-                    conn.execute('ROLLBACK')
+                    if conn.in_transaction:
+                        conn.execute('ROLLBACK')
                     raise
-                conn.execute('COMMIT')
+                if conn.in_transaction:
+                    conn.execute('COMMIT')
+                _disarm(conn)
                 return
         raise HyperError(f'could not find a writable active chunk for {self.table!r}')
 
@@ -518,9 +573,9 @@ class Site:
         # One index.db connection per thread: SQLite connections are not safe to share for
         # transactions, and refreshes and parallel reads run in threads.
         self._local = threading.local()
-        self._local.index = index
-        self._indexes = [index]
+        self._indexes: weakref.WeakSet[_Held] = weakref.WeakSet()
         self._indexes_lock = threading.Lock()
+        self._local.index = self._hold(index)
         self.routes: dict[uuid.UUID, str] = {}  # the conversion route of each replica built
         self.new_id = IdMinter(clock)  # keys for new rows, at the site's clock
         self._owner = f'{HOST}:{os.getpid()}:{uuid.uuid4().hex[:12]}'  # for leases
@@ -560,16 +615,21 @@ class Site:
             use_extension=use_extension,
         )
 
+    def _hold(self, conn: sqlite3.Connection) -> _Held:
+        held = _Held(conn)
+        with self._indexes_lock:
+            self._indexes.add(held)
+        return held
+
     @property
     def index(self) -> sqlite3.Connection:
-        """This thread's connection to index.db."""
-        conn = getattr(self._local, 'index', None)
-        if conn is None:
-            conn = connect(self.path / INDEX, busy_timeout=self.busy_timeout)
-            self._local.index = conn
-            with self._indexes_lock:
-                self._indexes.append(conn)
-        return conn
+        """This thread's connection to index.db (closed when the thread's locals go)."""
+        held = getattr(self._local, 'index', None)
+        if held is None:
+            held = self._local.index = self._hold(
+                connect(self.path / INDEX, busy_timeout=self.busy_timeout)
+            )
+        return held.conn
 
     def close(self) -> None:
         for writer in self._writers:
@@ -582,9 +642,9 @@ class Site:
                 self._duck = None
         shutil.rmtree(self._duck_temp, ignore_errors=True)
         with self._indexes_lock:
-            indexes, self._indexes = self._indexes, []
-        for conn in indexes:
-            conn.close()
+            indexes, self._indexes = list(self._indexes), weakref.WeakSet()
+        for held in indexes:
+            held.close()
         self._local = threading.local()
 
     def __enter__(self) -> Self:
@@ -703,7 +763,7 @@ class Site:
             "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,)
         ).fetchone()[0]
         types = declared_types(create, tuple(chosen))
-        if 'COLLATE' in create.upper() and any(types[column] == 'TEXT' for column in chosen):
+        if COLLATE.search(create) and any(types[column] == 'TEXT' for column in chosen):
             raise ValueError('stats on TEXT columns with a collation are not supported yet')
         if idx.execute(
             "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?", (table,)
@@ -869,14 +929,27 @@ class Site:
                 break
         else:
             raise KeyError(f'no row {as_uuid(key)} in {table!r}')
-        with self.write_chunk(table, chunk_id) as conn:
-            yield conn
+        try:
+            with self.write_chunk(table, chunk_id, guard=True) as conn:
+                yield conn
+        except sqlite3.IntegrityError as error:
+            if GUARD in str(error):
+                raise HyperError(
+                    f'an update context on {table!r} changes rows in place: it cannot insert '
+                    f'rows or change a key (insert new rows with the writer, which routes them '
+                    f'to the active chunk)'
+                ) from error
+            raise
 
     @contextmanager
     def write_chunk(
-        self, table: str, chunk_id: uuid.UUID | bytes | str
+        self, table: str, chunk_id: uuid.UUID | bytes | str, *, guard: bool = False
     ) -> Iterator[sqlite3.Connection]:
-        """A write connection on one chunk inside a transaction, under one dirty cycle."""
+        """A write connection on one chunk inside a transaction, under one dirty cycle.
+
+        The raw path: rows inserted here land in this chunk, whatever it is (tests and repair
+        tools use it). With `guard`, inserts and key changes are refused, as in update().
+        """
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
         for _ in range(RETRIES):
@@ -888,21 +961,34 @@ class Site:
                 if meta_state(conn) == 'sealed':  # sealed since we read the catalog: again
                     conn.execute('ROLLBACK')
                     continue
+                if guard:
+                    _arm(conn, info, refuse=True)
                 try:  # the active chunk: no bounds to keep yet
                     yield conn
                 except BaseException:
-                    conn.execute('ROLLBACK')
+                    if conn.in_transaction:
+                        conn.execute('ROLLBACK')
                     raise
-                conn.execute('COMMIT')
+                if conn.in_transaction:
+                    conn.execute('COMMIT')
+                if guard:
+                    _disarm(conn)
                 return
-        yield from self._dirty_cycle(info, chunk_id)
+        yield from self._dirty_cycle(info, chunk_id, guard=guard)
 
-    def _dirty_cycle(self, info: HyperInfo, chunk_id: uuid.UUID) -> Iterator[sqlite3.Connection]:
+    def _dirty_cycle(
+        self, info: HyperInfo, chunk_id: uuid.UUID, *, guard: bool = False
+    ) -> Iterator[sqlite3.Connection]:
         """Write to a closing or sealed chunk under a claim.
 
-        Claim (dirty + 1, a _claim row with this process as owner), write, then release:
-        copy _bounds into the tracking row, dirty - 1, drop the claim, and, if the write
-        committed, bump the chunk's version so its replica is known to be stale.
+        Claim (dirty + 1, a _claim row with this process as owner), write, then release: copy
+        the chunk's _bounds into the tracking row, dirty - 1, drop the claim, version + 1. The
+        version is bumped whether or not the write committed (the body may have committed on
+        its own, with conn.commit()): a needless replica rebuild is cheap, a stale replica
+        read as fresh is wrong. If the release fails (index.db busy, an interrupt), it is tried
+        once more with the bounds read afresh from the file; if that fails too, the claim and
+        the dirty count stay (every plan keeps the chunk) until check(repair=True) finds this
+        process gone.
         """
         name = quote(info.name)
         token = uuid.uuid4().hex
@@ -917,40 +1003,57 @@ class Site:
                 'VALUES (?, ?, ?, ?, ?, ?)',
                 (token, info.name, chunk_id.bytes, HOST, os.getpid(), format_time(self.clock())),
             )
-        released = False
-        committed = False
+        released = written = False
         try:
             with self._chunk(info, chunk_id) as conn:
                 try:
                     with immediate(conn):
+                        if guard:
+                            _arm(conn, info, refuse=True)
                         yield conn
-                    committed = True
+                    written = True
+                    if guard:
+                        _disarm(conn)
                 finally:
                     with immediate(self.index):
                         # Read _bounds under the index lock, so the last writer copies the widest.
-                        self._release(info, chunk_id, token, read_bounds(conn), committed)
+                        self._release(info, chunk_id, token, read_bounds(conn))
                     released = True
-        finally:
-            if not released:  # failed before the release: release without copying bounds
-                with immediate(self.index):
-                    self._release(info, chunk_id, token, None, committed)
+        except Exception:
+            # A failed release after a good write: report nothing if the second try lands.
+            if released or not self._release_again(info, chunk_id, token) or not written:
+                raise
+        except BaseException:
+            if not released:
+                self._release_again(info, chunk_id, token)
+            raise
+
+    def _release_again(self, info: HyperInfo, chunk_id: uuid.UUID, token: str) -> bool:
+        """Release a claim whose first release failed, with bounds read from the file."""
+        try:
+            path = chunk_path(self.path, info.name, chunk_id)
+            with closing(
+                sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
+            ) as conn:
+                bounds = read_bounds(conn)
+            with immediate(self.index):
+                self._release(info, chunk_id, token, bounds)
+            return True
+        except Exception:  # leave the claim: plans keep the chunk; repair clears it later
+            return False
 
     def _release(
-        self,
-        info: HyperInfo,
-        chunk_id: uuid.UUID,
-        token: str,
-        bounds: Bounds | None,
-        changed: bool,
+        self, info: HyperInfo, chunk_id: uuid.UUID, token: str, bounds: Bounds | None
     ) -> None:
-        """Inside an index transaction: copy bounds, dirty - 1, drop the claim, bump version."""
+        """Inside an index transaction: copy bounds, dirty - 1, version + 1, drop the claim."""
+        if self.index.execute('DELETE FROM "_claim" WHERE token = ?', (token,)).rowcount != 1:
+            return  # released already (a repair cleared it): never count it down twice
         sets, params = _bounds_update(info, bounds or {})
-        tail = 'dirty = dirty - 1' + (', version = version + 1' if changed else '')
+        tail = 'dirty = max(dirty - 1, 0), version = version + 1'
         sets = f'{sets}, {tail}' if sets else tail
         self.index.execute(
             f'UPDATE {quote(info.name)} SET {sets} WHERE id = ?', [*params, chunk_id.bytes]
         )
-        self.index.execute('DELETE FROM "_claim" WHERE token = ?', (token,))
 
     def claims(self, table: str) -> list[Claim]:
         """Every write context holding a chunk of `table`, with its owner."""
@@ -1178,6 +1281,18 @@ class Site:
                         'DELETE FROM "_lease" WHERE name = ? AND owner = ?', (name, self._owner)
                     )
 
+    def renew(self, name: str = 'maintain', *, ttl: Duration = LEASE_TTL) -> bool:
+        """Push a lease this site object holds `ttl` past now; whether it still held it."""
+        expires = format_time(self.clock() + timedelta(seconds=_seconds(ttl)))
+        with immediate(self.index):
+            return (
+                self.index.execute(
+                    'UPDATE "_lease" SET expires = ? WHERE name = ? AND owner = ?',
+                    (expires, name, self._owner),
+                ).rowcount
+                == 1
+            )
+
     def hyper_tables(self) -> list[str]:
         """The names of every hyper table, sorted."""
         return [row[0] for row in self.index.execute('SELECT name FROM "_hyper" ORDER BY name')]
@@ -1189,19 +1304,31 @@ class Site:
 
         Per hyper table: rotate what is due (an idle schedule table never rotates on the
         insert path), seal what grace allows, and warm the replicas columnar_after makes due.
-        Then collect deferred files. Returns what it did per table, plus 'gc'.
+        Then collect deferred files. Returns what it did per table, plus 'gc'. A step that
+        fails (a chunk busy past the timeout, a file gone) is recorded under the table's
+        'errors' and the pass goes on; the next pass tries again. The lease is renewed after
+        each table, so a long pass keeps it.
         """
+        steps = (('rotated', self.rotate_due), ('sealed', self.seal_due), ('warmed', self.warm_due))
         with self.lease('maintain', keep=keep_lease) as held:
             if not held:
                 return None
             report: dict[str, Any] = {}
             for table in self.hyper_tables() if tables is None else list(tables):
-                report[table] = {
-                    'rotated': self.rotate_due(table),
-                    'sealed': self.seal_due(table),
-                    'warmed': self.warm_due(table),
-                }
-            report['gc'] = self.gc()
+                done: dict[str, Any] = {}
+                for label, step in steps:
+                    try:
+                        done[label] = step(table)
+                    except (sqlite3.Error, duckdb.Error, OSError, HyperError, KeyError) as error:
+                        done[label] = []
+                        done.setdefault('errors', []).append(f'{label}: {error}')
+                report[table] = done
+                self.renew('maintain')
+            try:
+                report['gc'] = self.gc()
+            except (sqlite3.Error, OSError) as error:
+                report['gc'] = []
+                report['gc_error'] = str(error)
             return report
 
     # ---------------------------------------------------------------- retention
@@ -1298,10 +1425,11 @@ class Site:
         tracking table are left alone (it is created if missing, and the _hyper row is
         restored from the newest chunk's _meta if index.db lost it). The newest unsealed chunk
         becomes active if no chunk is, the others closing as of now, so they seal after grace.
-        If no chunk is active at the end, a new one is registered. A re-registered chunk
-        starts at version 0 with no replica; replica files found for it are queued for
-        deletion. Times the files do not record (closing, sealed) are set to now; created
-        comes from the chunk id.
+        If no chunk is active at the end, a new one is registered. A re-registered chunk has
+        no replica, and a version past any replica file found for it (those are queued for
+        deletion). A file whose _meta names another registration of the table is left out.
+        Times the files do not record (closing, sealed) are set to now; created comes from
+        the chunk id.
         """
         try:
             info = self.info(table)
@@ -1341,7 +1469,7 @@ class Site:
                 sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
             ) as conn:
                 meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
-                if not _belongs(meta, table, chunk_id):
+                if not _belongs(meta, info, chunk_id):
                     continue
                 state = 'sealed' if meta.get('state') == 'sealed' else 'closing'
                 bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
@@ -1364,10 +1492,14 @@ class Site:
                 has_active = True
             for item in found_chunks:
                 sealed = item.state == 'sealed'
-                columns = ['id', 'state', 'rows', 'bytes', 'created', 'closing', 'sealed']
+                # Past any replica left on disk, so a refresh never writes over a file in grace.
+                versions = [replica_version(path)[1] for path in replicas.get(item.id, [])]
+                columns = ['id', 'state', 'version', 'rows', 'bytes', 'created', 'closing']
+                columns.append('sealed')
                 values = [
                     item.id.bytes,
                     item.state,
+                    max(versions, default=-1) + 1,
                     item.rows if sealed else None,
                     item.size if sealed else None,
                     format_time(id_time(item.id)),
@@ -1426,9 +1558,10 @@ class Site:
         With `repair`, only claims it can tell are stale are cleared: those whose owner is a
         process on this host that has exited, and any dirty count beyond the chunk's claims
         (a write cycle takes its count and its claim in one transaction, so such a count has
-        no live owner). A chunk left with no claims has its bounds recomputed exactly and its
-        version bumped (the dead writer may have committed). Claims by live owners, or by
-        another host's processes, are left alone.
+        no live owner). In the same index transaction each such chunk gets the bounds its file
+        records and a new version (the dead writer may have committed), so no reader sees it
+        clean with old bounds. A sealed chunk whose bounds are still wrong is recomputed
+        exactly. Claims by live owners, or by another host's processes, are left alone.
         """
         info = self.info(table)
         name = quote(table)
@@ -1438,26 +1571,40 @@ class Site:
             f'SELECT id, dirty - (SELECT count(*) FROM "_claim" c '
             f'WHERE c.tbl = ? AND c.chunk = t.id) FROM {name} t WHERE dirty > 0'
         )
-        orphaned: set[uuid.UUID] = set()
+        repaired: set[uuid.UUID] = set()
         if repair:
+            # One index transaction: drop the stale claims, lower each dirty count by its
+            # excess, and give each chunk it touched the bounds its file records (_bounds widens
+            # with every committed write, the dead writer's included) and a new version.
             with immediate(self.index):
+                touched: dict[bytes, int] = {}
                 for claim in stale:
                     gone = self.index.execute(
                         'DELETE FROM "_claim" WHERE token = ?', (claim.token,)
                     )
                     if gone.rowcount == 1:
-                        self.index.execute(
-                            f'UPDATE {name} SET dirty = max(dirty - 1, 0) WHERE id = ?',
-                            (claim.chunk.bytes,),
-                        )
-                        orphaned.add(claim.chunk)
+                        touched[claim.chunk.bytes] = touched.get(claim.chunk.bytes, 0) + 1
                 for chunk_bytes, excess in self.index.execute(unclaimed_sql, (table,)).fetchall():
                     if excess > 0:
-                        self.index.execute(
-                            f'UPDATE {name} SET dirty = dirty - ? WHERE id = ?',
-                            (excess, chunk_bytes),
-                        )
-                        orphaned.add(as_uuid(chunk_bytes))
+                        touched[chunk_bytes] = touched.get(chunk_bytes, 0) + excess
+                for chunk_bytes, count in touched.items():
+                    chunk_id = as_uuid(chunk_bytes)
+                    path = chunk_path(self.path, table, chunk_id)
+                    bounds: Bounds = {}
+                    if path.exists():
+                        with closing(
+                            sqlite3.connect(
+                                chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout
+                            )
+                        ) as conn:
+                            bounds = read_bounds(conn) or {}
+                    sets, params = _bounds_update(info, bounds)
+                    tail = 'dirty = max(dirty - ?, 0), version = version + 1'
+                    sets = f'{sets}, {tail}' if sets else tail
+                    self.index.execute(
+                        f'UPDATE {name} SET {sets} WHERE id = ?', [*params, count, chunk_bytes]
+                    )
+                    repaired.add(chunk_id)
         else:
             report.stale_claims = stale
             report.unclaimed = [
@@ -1484,6 +1631,7 @@ class Site:
             if path.name in known_files or f'{table}/{path.name}' in deferred:
                 continue
             report.orphans.append(path)
+        report.repaired.extend(sorted(repaired))
         for chunk_bytes, state, dirty, _replica, *stored in rows:
             chunk_id = as_uuid(chunk_bytes)
             broken = False
@@ -1499,13 +1647,19 @@ class Site:
                 sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
             ) as conn:
                 actual, _ = compute_bounds(conn, info)
-            for position, column in enumerate(info.stats):
-                low, high, nulls = stored[3 * position : 3 * position + 3]
-                problem = self._outside(actual[column], (low, high, nulls))
-                if problem:
-                    broken = True
-                    report.bad_bounds.append((chunk_id, column, problem))
-            if repair and (broken or (dirty == 0 and chunk_id in orphaned)):
+            problems = self._bound_problems(info, actual, stored)
+            if problems:  # look again: a writer may have released since the first read
+                again = self.index.execute(
+                    f'SELECT state, dirty, {select} FROM {name} WHERE id = ?', (chunk_bytes,)
+                ).fetchone()
+                if again is None or again[0] != 'sealed' or again[1]:
+                    problems = []
+                elif list(again[2:]) != stored:
+                    problems = self._bound_problems(info, actual, list(again[2:]))
+            for column, problem in problems:
+                broken = True
+                report.bad_bounds.append((chunk_id, column, problem))
+            if repair and broken:
                 with closing(self._open_chunk(info, chunk_id)) as conn:
                     rebound(conn, info)
                     with immediate(self.index):
@@ -1514,9 +1668,21 @@ class Site:
                             f'UPDATE {name} SET {sets}, version = version + 1 WHERE id = ?',
                             [*params, chunk_bytes],
                         )
-                report.repaired.append(chunk_id)
+                if chunk_id not in repaired:
+                    report.repaired.append(chunk_id)
                 report.bad_bounds = [item for item in report.bad_bounds if item[0] != chunk_id]
         return report
+
+    def _bound_problems(
+        self, info: HyperInfo, actual: dict[str, Any], stored: list[Any]
+    ) -> list[tuple[str, str]]:
+        """Each stats column whose stored bounds fail to cover the actual ones, and why."""
+        found = []
+        for position, column in enumerate(info.stats):
+            low, high, nulls = stored[3 * position : 3 * position + 3]
+            if problem := self._outside(actual[column], (low, high, nulls)):
+                found.append((column, problem))
+        return found
 
     def _outside(self, actual: tuple[Any, Any, int], stored: tuple[Any, Any, Any]) -> str:
         """Why stored bounds fail to cover the actual ones ('' if they do), compared in SQL."""

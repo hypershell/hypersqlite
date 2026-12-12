@@ -181,7 +181,9 @@ def test_rebuild_index_after_losing_the_tracking_table(site: Site, history, cloc
         chunk_id = chunks[name]
         assert {b: after[chunk_id][b] for b in bounds} == {b: before[chunk_id][b] for b in bounds}
         assert after[chunk_id]['rows'] == before[chunk_id]['rows'] == 2
-        assert (after[chunk_id]['version'], after[chunk_id]['replica']) == (0, None)
+        assert after[chunk_id]['replica'] is None
+        # A version past any replica file left behind, so a refresh never reuses its name.
+        assert after[chunk_id]['version'] == (1 if name in 'AD' else 0)
     assert every_key(site) == keys
     # Replicas of re-registered chunks are not trusted: they are queued for deletion.
     deferred = {row[0] for row in site.index.execute('SELECT path FROM "_deferred"')}

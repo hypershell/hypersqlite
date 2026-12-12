@@ -95,14 +95,14 @@ def test_a_write_cycle_stales_the_replica(site: Site, sealed, clock: Clock) -> N
     assert site.check('events').ok
 
 
-def test_a_failed_write_does_not_stale_the_replica(site: Site, sealed) -> None:
+def test_a_failed_write_still_stales_the_replica(site: Site, sealed) -> None:
     chunk_id, keys = sealed
     site.refresh('events', chunk_id)
     with pytest.raises(RuntimeError), site.update('events', keys[0]) as conn:
         conn.execute('UPDATE events SET x = 50 WHERE id = ?', (keys[0],))
         raise RuntimeError('rolled back')
-    row = row_of(site, chunk_id)
-    assert (row['version'], row['replica'], row['dirty']) == (0, 0, 0)
+    row = row_of(site, chunk_id)  # stale by one version: a rebuild is cheap, a wrong read is not
+    assert (row['version'], row['replica'], row['dirty']) == (1, 0, 0)
 
 
 def test_refresh_refuses_live_and_dirty_chunks(site: Site, sealed) -> None:

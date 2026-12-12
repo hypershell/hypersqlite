@@ -30,7 +30,7 @@ A tracking row has these columns:
 
 - `id`: the chunk's UUIDv7.
 - `state`: `active`, `closing` or `sealed`.
-- `version`: the number of committed write cycles since the seal.
+- `version`: the number of write cycles since the seal. Every cycle counts, committed or not.
 - `replica`: the version the kept replica was built from, or NULL.
 - `dirty`: the number of open write cycles.
 - `rows`, `bytes`: set at the seal.
@@ -44,7 +44,10 @@ A chunk is an ordinary SQLite database in WAL mode with `auto_vacuum = INCREMENT
 
 - **The table**, under its own name, created from the recorded DDL, with its indexes.
 - **`_meta`**: its table, its chunk id, its state, the schema version, and the table's whole
-  registration as JSON. `rebuild_index` can restore `_hyper` from the newest chunk.
+  registration as JSON. `rebuild_index` can restore `_hyper` from the newest chunk, and it
+  registers only files whose registration matches the table's (a file from an earlier `make_hyper`
+  of the same name is left out). A re-registered chunk gets a version past any replica file found
+  for it.
 - **`_bounds`** (sealed chunks): per stats column, the minimum, maximum and NULL count.
 - **Triggers** (sealed chunks): after each insert, and after each update of a stats column, they
   widen `_bounds` to cover the new value. They never narrow them.
@@ -73,12 +76,16 @@ version and the registration.
    1. In one `index.db` transaction it increments `dirty` and inserts a `_claim` row with the
       process's host and pid.
    2. It writes the chunk in its own transaction.
-   3. In one `index.db` transaction it copies `_bounds`, decrements `dirty`, deletes the claim and,
-      if the write committed, increments `version`.
+   3. In one `index.db` transaction it copies `_bounds`, decrements `dirty`, deletes the claim and
+      increments `version`. The version moves even if the write rolled back, because the body may
+      have committed on its own; a needless replica rebuild is cheap, a stale replica read as fresh
+      is wrong.
 
-   A process that dies between the first and last steps leaves `dirty` raised and its claim
-   behind. Every plan keeps the chunk, and `check --repair` clears the claim once the process is
-   gone.
+   If the last step fails, it is tried once more with the bounds read from the chunk file. If that
+   fails too, or the process dies between the first and last steps, `dirty` stays raised and the
+   claim stays behind. Every plan keeps the chunk. Once the process is gone, `check --repair`
+   deletes the claim, lowers `dirty`, copies the file's `_bounds` and increments `version`, all in
+   one `index.db` transaction.
 5. **A replica is fresh** when `state = 'sealed'`, `dirty = 0` and `replica = version`. A refresh
    reads the version, copies the chunk, checks the version again, builds the file, and records
    `replica = version` only where the version is still the same (compare-and-set). The replica it
@@ -87,9 +94,11 @@ version and the registration.
 6. **Files are deleted only after grace.** Dropped chunks and superseded replicas go to
    `_deferred` with a time, and `gc` deletes them after that time, so a reader that planned just
    before the change can finish.
-7. **Inserted ids lie within `id_tolerance` of now.** A TEMP trigger on the active chunk's
-   connection compares each new key with a window, during `Writer.insert` only, and aborts the
-   statement if the key falls outside it.
+7. **Inserted ids lie within `id_tolerance` of now.** During `Writer.insert`, TEMP triggers on the
+   active chunk's connection check every inserted key and every changed key: it must be a 16-byte
+   UUIDv7, no older than the tolerance before the batch began and no newer than the tolerance after
+   the clock at that moment. A key that fails aborts the transaction. In an update context the same
+   triggers refuse every insert and every key change, since an update changes rows in place.
 8. **The application's `index.db` connection cannot write bookkeeping.** An SQLite authorizer on
    `store.index` refuses inserts, updates, deletes and DDL on tracking tables and library tables.
 
@@ -100,5 +109,6 @@ version and the registration.
 - `index.db` transactions are short and use `BEGIN IMMEDIATE`.
 - A writer process keeps a per-thread cache of open chunk connections.
 - Each thread uses its own connection to `index.db`.
-- Maintenance runs under the lease, so at most one process seals, warms and collects at a time.
-  Writers and readers never need the lease.
+- `maintain` runs under the lease, so at most one maintenance pass runs at a time, and it renews
+  the lease after each table. The single steps (`rotate_due`, `seal_due`, `warm_due`, `gc`) do not
+  take the lease. Writers and readers never need it.

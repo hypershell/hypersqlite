@@ -33,10 +33,10 @@ from typing import TYPE_CHECKING, Any
 
 import duckdb
 
-from hypersqlite.catalog import quote, table_columns
+from hypersqlite.catalog import COLLATE, quote, table_columns
 from hypersqlite.chunk import chunk_uri, replica_path
 from hypersqlite.predicate import duckdb_filter
-from hypersqlite.replica import DUCK_TYPES, duck_type, duckdb_connect
+from hypersqlite.replica import duck_type, duckdb_connect
 
 if TYPE_CHECKING:
     from hypersqlite.site import ChunkRef, Plan, Site
@@ -55,6 +55,38 @@ class Source:
     state: str
     verdict: str  # 'replica', 'refreshed', 'snapshot', 'stale replica', 'left out'
     path: Path | None
+
+
+def _affinity(declared: str) -> str:
+    """SQLite's column affinity for a declared type (the rules of datatype3.html, 3.1)."""
+    upper = declared.upper()
+    if 'INT' in upper:
+        return 'BIGINT'
+    if any(word in upper for word in ('CHAR', 'CLOB', 'TEXT')):
+        return 'VARCHAR'
+    if not upper or 'BLOB' in upper:
+        return 'BLOB'
+    if any(word in upper for word in ('REAL', 'FLOA', 'DOUB')):
+        return 'DOUBLE'
+    return 'NUMERIC'
+
+
+def _ordinary_type(declared: str, found: set[str]) -> str:
+    """The DuckDB type for an ordinary table's column: from the values it holds, which in
+    SQLite need not match the declared type; by affinity when it holds none."""
+    if found == {'integer'}:
+        return 'BIGINT'
+    if found and found <= {'integer', 'real'}:
+        return 'DOUBLE'
+    if found == {'blob'}:
+        return 'BLOB'
+    if found:
+        return 'VARCHAR'
+    return {'NUMERIC': 'DOUBLE'}.get(_affinity(declared), _affinity(declared))
+
+
+def _as_text(value: Any) -> str:
+    return value.hex() if isinstance(value, bytes) else str(value)
 
 
 class DuckSession:
@@ -83,7 +115,7 @@ class DuckSession:
                     plan.predicate,
                     key=info.key,
                     types={column.name: column.type for column in columns},
-                    collated='COLLATE' in info.ddl[0].upper(),
+                    collated=bool(COLLATE.search(info.ddl[0])),
                 )
             jobs = [(plan.table, ref) for plan in plans for ref in plan.chunks]
             with ThreadPoolExecutor(max(1, min(workers, len(jobs) or 1))) as pool:
@@ -141,11 +173,36 @@ class DuckSession:
             columns = index.execute(f'PRAGMA table_info({quote(name)})').fetchall()
             if not columns:
                 raise KeyError(f'no table {name!r} in index.db')
-            definition = ', '.join(
-                f'{quote(column[1])} {DUCK_TYPES.get(column[2].upper(), "VARCHAR")}'
+            kinds = [
+                {
+                    row[0]
+                    for row in index.execute(
+                        f'SELECT DISTINCT typeof({quote(column[1])}) FROM {quote(name)}'
+                    )
+                }
+                - {'null'}
                 for column in columns
+            ]
+            types = [
+                _ordinary_type(column[2], kind) for column, kind in zip(columns, kinds, strict=True)
+            ]
+            definition = ', '.join(
+                f'{quote(column[1])} {kind}' for column, kind in zip(columns, types, strict=True)
             )
             rows = index.execute(f'SELECT * FROM {quote(name)}').fetchall()
+            text = [
+                i
+                for i, (kind, found) in enumerate(zip(types, kinds, strict=True))
+                if kind == 'VARCHAR' and found - {'text'}
+            ]
+            if text:  # a mixed column: carry every value as text
+                rows = [
+                    tuple(
+                        _as_text(value) if i in text and value is not None else value
+                        for i, value in enumerate(row)
+                    )
+                    for row in rows
+                ]
         finally:
             index.close()
         self.connection.execute(f'CREATE TABLE {quote(name)} ({definition})')

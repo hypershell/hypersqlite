@@ -5,8 +5,8 @@ is not chosen yet. This folder holds the candidates, each written as the documen
 read, so they can be compared line for line before any of them becomes final code.
 
 > **Chosen: [tables](tables/README.md)**, at the interface gate (2026-12-12), with the
-> recommendations in [comparison.md](comparison.md) on every open question. The library is being
-> built on it. The store and functions proposals are kept for the record in
+> recommendations in [comparison.md](comparison.md) on every open question. It is now the
+> library; its documentation is in [../docs/](../docs/guide.md). The store and functions proposals are kept for the record in
 > [archive/](archive/README.md) and are no longer maintained.
 
 Every proposal sits on the same engine and keeps the same principles:

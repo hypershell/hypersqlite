@@ -1,0 +1,262 @@
+# Reference
+
+Every public call, with its signature, what it does, and what it raises. The [guide](guide.md)
+explains the model. Everything below is importable from `hypersqlite`, except the commands, which
+live in `hypersqlite.commands`.
+
+Conventions:
+
+- A *duration* is text (`'90s'`, `'5m'`, `'2h'`), a number of seconds, or a `timedelta`.
+- A *row id* is a `uuid.UUID`, its 16 bytes, or its text form. Ids are stored as 16-byte `BLOB`s.
+  The library returns `uuid.UUID` and accepts any of the three.
+- Connections are stdlib `sqlite3` connections in autocommit mode. A *write connection* is handed
+  out inside a transaction that the library commits on a clean exit and rolls back on an exception.
+  A *read connection* is read-only, has `ts(id)` registered (a key's time as text), and has
+  `index.db` attached as `idx`.
+
+## Store
+
+```python
+Store(path, *, clock=None, test_mode=None, busy_timeout=30.0, extension_directory=None)
+```
+
+Opens the site directory `path`, creating it if needed.
+
+- `clock`: a function returning an aware `datetime`, used for minting ids, rotation, grace, the
+  `columnar_after` age and leases. The default is the system clock in UTC. Tests inject one.
+- `test_mode`: when true, plans never prune. The default is true if `HYPERSQLITE_TEST_MODE` is set
+  to anything but empty or `0`.
+- `busy_timeout`: seconds to wait for a lock held by another connection.
+- `extension_directory`: where DuckDB finds its `sqlite` extension, which builds replicas. The
+  default is `HYPERSQLITE_DUCKDB_EXTENSIONS`. Without it, rows stream through Python.
+
+A `Store` is a context manager. `close()` closes its connections.
+
+| Member | Behaviour |
+|---|---|
+| `store.index` | The application's connection to `index.db`. Reads anything. Writes and DDL on tracking rows or library tables raise `sqlite3.DatabaseError` (not authorized). |
+| `store.table(name) -> Table` | A handle on a table in `index.db`, ordinary or hyper. Raises `KeyError` if there is none. Handles are cached. |
+| `store.tables() -> list[str]` | Every application table in `index.db`, sorted. Library tables are left out. |
+| `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. |
+| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
+| `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. |
+| `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table. |
+| `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. |
+| `store.duckdb(*sources, live=True, tables=()) -> DuckSession` | One DuckDB session over several plans or tables, a view each. Ordinary tables in `sources` or `tables` are copied in. |
+| `store.info() -> list[dict]` | `Table.info()` for every table. `describe(info)` renders it as text. |
+| `store.test_mode` | Whether plans prune. |
+| `store.site` | The engine underneath (`hypersqlite.site.Site`), for tools and tests. Its connections are the library's own. |
+
+## Table
+
+A handle on one table in `index.db`. It works the same before and after the table is made hyper.
+
+### Description
+
+| Member | Behaviour |
+|---|---|
+| `table.name`, `table.columns` | The name, and the column names in order. |
+| `table.is_hyper` | Whether the table is hyper. |
+| `table.c` | The columns, for predicates: `tasks.c.status`, or `tasks.c['status']`. An unknown name raises at once. |
+| `table.key` | A hyper table's key column, or an ordinary table's single-column primary key. |
+| `table.policy -> Policy \| None` | `rotation` (a CmdKit `Rotation`), `stats` (the key first), `grace`, `columnar_after` (may be `None`) and `id_tolerance` (both in seconds). `None` for an ordinary table. |
+
+### Making a table hyper
+
+```python
+table.make_hyper(rotation, *, stats=(), columnar_after=None, id_tolerance='5m', grace='60s') -> Policy
+```
+
+Moves the table's rows into its first chunk in one transaction. From then on, `index.db` holds the
+table's tracking rows under the same name.
+
+- `rotation`: a size (`'64K'`, `'512MB'`, the active chunk's live size) or a schedule (`'@hourly'`,
+  `'0 * * * *'`), as CmdKit's `Rotation` reads it. A schedule names each new chunk by its scheduled
+  time.
+- `stats`: the columns whose bounds sealed chunks record, so predicates on them prune. The key
+  always has stats.
+- `columnar_after`: warm a sealed chunk's replica once its newest row is this old. `None` means
+  replicas are built only on demand.
+- `id_tolerance`: how far from now an inserted id may lie.
+- `grace`: how long a closing chunk waits before it is sealed, and how long a superseded file waits
+  before it is deleted.
+
+Raises `ValueError` in these cases:
+- the table is not `STRICT`;
+- it lacks a single-column `BLOB` primary key named `id`;
+- it has triggers;
+- it is already hyper;
+- `stats` names an unknown column, or a TEXT column of a table that uses `COLLATE`.
+
+```python
+table.set_policy(*, rotation=None, columnar_after=False, id_tolerance=None) -> Policy
+```
+
+Changes policies. Each one governs only what happens next. `columnar_after=None` turns warming off.
+Leaving an argument out changes nothing. Which columns carry stats cannot change.
+
+### Writing
+
+| Call | Behaviour |
+|---|---|
+| `table.new_id() -> UUID` | As `store.new_id()`. |
+| `table.insert(rows) -> list[UUID] \| None` | Inserts mappings from column name to value in one transaction, running `INSERT INTO t (...) VALUES (...)` once per distinct set of keys. On a hyper table it mints a key for each row without one and returns every row's key in order. On an ordinary table it returns `None`. Raises `ValueError` for an unknown column, `IdRangeError` for an id outside the tolerance, and whatever `sqlite3` raises. On any error, nothing from the call is kept. |
+| `with table.batch() as conn` | A write transaction for your own SQL. On a hyper table this is the active chunk inside `BEGIN IMMEDIATE`, after a rotation if one was due, with `new_id()` as an SQL function. An inserted id outside the tolerance raises `IdRangeError` and rolls back the batch. On an ordinary table it is `store.index` inside `BEGIN IMMEDIATE`. |
+| `with table.update(row_id) as conn` | A write transaction on the chunk that holds the row. A closing or sealed chunk goes through the dirty cycle (a claim, widened bounds, a version bump, a stale replica). Raises `KeyError` if no chunk holds the row. |
+| `for conn, ids in table.update_many(row_ids)` | One write transaction per chunk, yielding the chunk's connection and the 16-byte ids it holds. Every id is found first. An unknown id raises `KeyError` and nothing changes. Each chunk commits when the loop moves on, and leaving early rolls back only the chunk in hand. |
+
+### Reading
+
+```python
+table.plan(predicate=None, *, prune=None) -> Plan
+```
+
+Returns the chunks that may hold matching rows. A chunk is kept if it is active, closing or dirty,
+or if its recorded bounds may match. With `prune=False`, or in test mode, every chunk is kept. On an
+ordinary table, the plan has one chunk: `index.db`. Raises `ValueError` for an unknown column.
+
+`table.duckdb(*, live=True, tables=())` is `table.plan().duckdb(...)`.
+
+#### Predicates
+
+| Expression | Meaning |
+|---|---|
+| `c.x == v`, `!=`, `<`, `<=`, `>`, `>=` | comparison with a value (not `None`) |
+| `c.x.between(a, b)` | `a <= x <= b` |
+| `c.x.isin(values)` | `x IN (...)` |
+| `c.x.is_null()`, `c.x.not_null()` | NULL tests |
+| `c.id.time_between(start, end)` | on the key: rows minted from `start` up to, but not including, `end` |
+| `p & q`, `p \| q`, `~p` | and, or, not |
+| `column.stats` | whether the column carries stats, so it can prune |
+
+### Operations
+
+| Call | Behaviour |
+|---|---|
+| `table.rotate() -> UUID` | Closes the active chunk now and starts a new one. |
+| `table.rotate_due() -> bool` | Rotates if the policy says the chunk is due. |
+| `table.seal_due() -> list[UUID]` | Seals closing chunks whose grace has passed. |
+| `table.refresh(chunk_id) -> Path \| None` | Builds a sealed, clean chunk's replica if it has no fresh one. Returns `None` if the chunk is not eligible, or if it was written while the replica was being built. |
+| `table.warm_due() -> list[UUID]` | Builds the replicas `columnar_after` makes due. |
+| `table.check(*, repair=False) -> CheckReport` | See below. |
+| `table.drop_before(when) -> DropReport` | Removes every row whose id is older than `when`. Returns `report.dropped` (chunks unregistered whole) and `report.trimmed` (rows deleted, by chunk). |
+| `table.rebuild_index() -> list[UUID]` | Registers chunk files the tracking rows have lost, restoring the table's registration from a chunk if needed. |
+| `table.info() -> dict` | For a hyper table: policies, chunk counts by state, fresh replicas, rows and bytes recorded for closed chunks, and dirty chunks. For an ordinary table: its row count. |
+
+`CheckReport` fields:
+- `bad_bounds`: (chunk, column, why) for each sealed chunk whose recorded bounds miss its rows;
+- `orphans`: files no chunk accounts for;
+- `missing`: chunks whose file is gone;
+- `dirty`: chunks dirty after any repair;
+- `stale_claims`: claims whose process on this host has exited;
+- `unclaimed`: chunks whose dirty count exceeds their claims;
+- `repaired`: what repair fixed;
+- `ok`: true if nothing above is wrong.
+
+With `repair=True`, only stale claims and unclaimed dirty counts are cleared, and those chunks' bounds
+are recomputed.
+
+## Plan
+
+| Member | Behaviour |
+|---|---|
+| `plan.chunks`, `iter(plan)`, `len(plan)` | The kept chunks, oldest first. |
+| `plan.considered`, `plan.pruned` | Chunks in the table, and how many were left out. |
+| `plan.predicate`, `plan.prune`, `plan.chunks_read` | What the plan was made with, and how many chunks the helpers have opened. |
+| `plan.where(alias=None) -> (str, dict)` | The predicate on one chunk's rows, in SQLite, with named parameters `:_w0`, `:_w1`, and so on. |
+| `plan.explain() -> str` | The predicate and the pruning SQL, then every chunk with its state, version, dirty count, replica and verdict, then the predicate's columns that carry no stats. |
+| `plan.duckdb(*, live=True, tables=()) -> DuckSession` | A session whose view holds exactly this plan's rows. |
+
+### Templates
+
+The helpers below take a *template*: SQL for one chunk, with `{where}` in its `WHERE` clause.
+`{where:t}` qualifies the predicate's columns with the alias `t`. The template must contain
+`{where}` and use named parameters only, and parameter names starting with `_w` belong to the plan.
+A template that breaks these rules raises `ValueError`. AND your conditions onto `{where}` and never
+OR them. The library cannot check that, but `verify` and test mode can.
+
+| Helper | Behaviour |
+|---|---|
+| `plan.query(template, params=None, *, newest_first=False)` | Runs the template on each kept chunk in turn and chains the rows. One chunk is open at a time. |
+| `plan.merge(template, params=None, *, key=itemgetter(0), reverse=False)` | Rows in one order across chunks. Each chunk's rows must come in key order, or `ValueError` is raised. Every kept chunk is held open at once. |
+| `plan.latest(n, template, params=None, *, key=itemgetter(0)) -> list` | The `n` rows with the newest keys, newest first. The template must `ORDER BY` the key `DESC`. Chunks whose recorded newest key is older than the `n`th row found are skipped. |
+| `plan.map(fn, *, workers=None) -> list` | `fn(conn, chunk)` on every kept chunk in threads, each with its own connection. Results come back in chunk order. |
+| `plan.verify(template, params=None) -> int` | Runs the template pruned and unpruned and compares the rows as multisets. Returns the row count, or raises `PlanMismatchError`. |
+
+## Chunk
+
+| Member | Behaviour |
+|---|---|
+| `with chunk as conn` | A read connection to the chunk's `.db`, or to `index.db` for an ordinary table. |
+| `chunk.open()` | The same connection without the context manager. The caller closes it. |
+| `chunk.where`, `chunk.params`, `chunk.render(template, params=None)` | The plan's predicate, and a template filled in with it. |
+| `chunk.id`, `chunk.state` | The chunk's id, and `active`, `closing` or `sealed` (`ordinary` for `index.db`). |
+| `chunk.upper` | The chunk's recorded newest key if it is sealed and clean, else `None`. |
+| `chunk.ref` | The engine's view of the chunk: `version`, `replica`, `fresh`, `key_min`, `key_max`. |
+
+## DuckSession
+
+What `.duckdb()` returns: a context manager holding one DuckDB connection.
+
+| Member | Behaviour |
+|---|---|
+| `duck.execute(sql, params=None)`, `duck.sql(sql)` | DuckDB SQL over the session's views and copies. |
+| `duck.explain() -> str` | Per table: the view's filter, then each chunk's source (`replica`, `refreshed`, `snapshot`, `stale replica`, `left out`). |
+| `duck.sources` | The same, as `Source(table, chunk, state, verdict, path)` records. |
+| `duck.close()` | Closes the connection and removes the session's snapshots. |
+
+Building a session raises `NotExactError` if a plan's predicate cannot be written exactly in DuckDB
+SQL. Nothing is built in that case.
+
+## Errors
+
+| Name | Raised when |
+|---|---|
+| `HyperError` | Base class of the library's errors. Also raised for a chunk that changed under an operation. |
+| `IdRangeError` | An inserted id lay further from now than the table's `id_tolerance`. The transaction is rolled back. |
+| `PlanMismatchError` | `Plan.verify` found different rows with pruning on and off. |
+| `NotExactError` | `.duckdb()` was given a predicate DuckDB would not evaluate exactly as SQLite does. |
+| `KeyError` | An unknown table, or a row id no chunk holds. |
+| `ValueError` | An unknown column, a bad template, rows out of the order a helper needs, or a bad policy. |
+| `sqlite3.DatabaseError` (not authorized) | `store.index` tried to write a tracking row or a library table. |
+
+## The `db` commands (`hypersqlite.commands`)
+
+An application lists `DbCommand` among its commands. The site is the application's
+`database.path` setting (`<PREFIX>_DATABASE_PATH` in the environment), by default `db` in the
+program's lib directory. `maintain`, `seal` and `warm` take the maintenance lease, and exit with
+status 75 if another process holds it.
+
+| Command | Behaviour | Exit status |
+|---|---|---|
+| `db info` | Each table: hyper or ordinary, its policies, chunk counts and fresh replicas. | 0 |
+| `db check [TABLE ...] [--repair]` | `Table.check`, one line per problem, or `ok`. | 65 if anything is left wrong |
+| `db maintain [--loop] [--interval 60s]` | One pass, or a pass every interval until interrupted. | 75 if the lease is held elsewhere |
+| `db rotate TABLE` | Rotate now. | 0 |
+| `db seal [TABLE ...]` | Seal what is due. | 75 without the lease |
+| `db warm [TABLE ...] [--chunk ID]` | Build the replicas that are due, or one chunk's (for one table). | 75 without the lease, 1 if the chunk is not sealed and clean |
+| `db gc` | Collect deferred files. | 0 |
+| `db drop TABLE --before TIME [--yes]` | Without `--yes`, say how many chunks may hold older rows. With it, run `drop_before`. | 0 |
+| `db rebuild TABLE` | `rebuild_index`. | 0 |
+
+Unknown or non-hyper table names exit with status 2.
+
+### Mixins for the application's own commands
+
+| Mixin | Gives |
+|---|---|
+| `Database` | The settings `database.path` and `database.timeout`, and `self.store`, opened on first use and closed when the command ends. `Database.database_clock` is a class attribute that tests set to inject a clock. |
+| `MaintainedDatabase` | Everything in `Database`, plus `--no-maintain` and `database.maintain_every` (default 60 s). `self.maintain()` runs a maintenance pass under the lease at most once per interval and returns what it did, or `None`. Call it from the command's own loop. A kept lease is given back when the command ends. |
+
+```python
+class Serve(Application, MaintainedDatabase):
+    """Accept tasks and record them."""
+
+    name = 'serve'
+
+    def run(self) -> None:
+        tasks = self.store.table('task')
+        for batch in incoming():
+            tasks.insert(batch)
+            self.maintain()
+```

@@ -41,6 +41,10 @@ reading of the evidence, and the choice stays open.
 
 ## Axis 1. Scoping a chunk query
 
+> **Ruled 2026-12-12: B, the predicate-carrying TEMP view, is the read behavior** (literal or
+> function form; the TEMP-table form is out). Whether `{where}` stays alongside it is still open.
+> Not yet built.
+
 Code: [`scenarios/scoping.py`](scenarios/scoping.py). Evidence: [E11](../experiments/e11_temp_view.md).
 
 - **A · `{where}` template** (runs, today). The application writes `{where}` (or `{where:t}`
@@ -483,6 +487,11 @@ with task.batch() as conn:  # the active chunk
 use the same types.
 
 ### Axis 10. The maintenance default
+
+> **Ruled 2026-12-12: automatic by default, triggered by inserts, under the lease.** One pass runs
+> in a short-lived thread on the extension route, or in a subprocess (inline if that cannot start)
+> on the streaming route. There is no standing thread. A store-level switch turns it off for
+> `db maintain` from cron or the API. Rotation stays on the insert path. Not yet built.
 
 Rotation of idle tables, sealing, replica warming and garbage collection run where the
 application lets them. Evidence: [E12](../experiments/e12_maintenance_thread.md).

@@ -20,7 +20,7 @@ from test_claims import dead_pid, leave_claim
 from hypersqlite.catalog import immediate
 from hypersqlite.chunk import replica_path
 from hypersqlite.errors import HyperError, IdRangeError
-from hypersqlite.ids import new_id
+from hypersqlite.ids import new_id, parse_time
 from hypersqlite.predicate import Col
 from hypersqlite.site import Site
 
@@ -303,3 +303,73 @@ def test_an_ordinary_table_keeps_its_types_in_duckdb(site: Site, events) -> None
             'blob': 'BLOB',
         }
         assert session.execute('SELECT cores + 1 FROM hosts').fetchone() == (9,)
+
+
+# ---------------------------------------------------------------- the maintenance lease
+
+
+@pytest.fixture
+def warmable(site: Site, events, clock: Clock) -> list[uuid.UUID]:
+    """Three sealed chunks whose replicas columnar_after makes due."""
+    events(rotation='@hourly', grace='0s', columnar_after='1m')
+    writer = site.writer('events')
+    chunks = []
+    for _ in range(3):
+        insert(site, writer, [(1, 'a', 0.0)])
+        chunks.append(writer.active)
+        clock.advance(hours=1)
+    insert(site, writer, [(2, 'b', 0.0)])
+    site.seal_due('events')
+    return chunks
+
+
+def expiry(site: Site) -> str:
+    return site.index.execute(
+        'SELECT expires FROM "_lease" WHERE name = ?', ('maintain',)
+    ).fetchone()[0]
+
+
+def test_a_long_step_keeps_its_lease(site: Site, warmable, clock: Clock, monkeypatch) -> None:
+    real = Site.refresh
+    seen = []
+
+    def slow_refresh(self, table, chunk_id):
+        clock.advance(minutes=2)  # each chunk's replica takes two minutes
+        seen.append(parse_time(expiry(site)) > clock())  # the lease has not lapsed
+        return real(self, table, chunk_id)
+
+    monkeypatch.setattr(Site, 'refresh', slow_refresh)
+    report = site.maintain(['events'])
+    assert report is not None and len(report['events']['warmed']) == 3
+    assert seen == [True, True, True] and 'lease_lost' not in report
+
+
+def test_a_pass_stops_when_its_lease_is_taken(site: Site, warmable, clock, monkeypatch) -> None:
+    real = Site.refresh
+
+    def taken_over(self, table, chunk_id):
+        clock.advance(minutes=6)  # past the expiry; another process takes the lease
+        site.index.execute('UPDATE "_lease" SET owner = ? WHERE name = ?', ('other', 'maintain'))
+        return real(self, table, chunk_id)
+
+    monkeypatch.setattr(Site, 'refresh', taken_over)
+    report = site.maintain(['events'])
+    assert report is not None and report.get('lease_lost') is True
+    owner = site.index.execute('SELECT owner FROM "_lease" WHERE name = ?', ('maintain',))
+    assert owner.fetchone() == ('other',)  # the new holder's lease is left alone
+
+
+def test_a_process_that_would_skip_takes_no_write_lock(site: Site, events, tmp_path) -> None:
+    events()
+    with site.lease('maintain', keep=True) as held:
+        assert held
+    other = Site.open(site.path, busy_timeout=0.2, clock=site.clock)
+    blocker = sqlite3.connect(site.path / 'index.db', isolation_level=None)
+    try:
+        blocker.execute('BEGIN IMMEDIATE')  # someone holds index.db's write lock
+        with other.lease('maintain') as held:  # held elsewhere: no lock needed to say so
+            assert held is False
+        blocker.execute('ROLLBACK')
+    finally:
+        blocker.close()
+        other.close()

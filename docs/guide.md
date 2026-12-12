@@ -99,6 +99,12 @@ Predicates are built from `table.c` (or `hypersqlite.Col`) with comparisons, `be
 `is_null`, `not_null`, `id.time_between(start, end)`, and `&`, `|` and `~`. Pruning runs in SQL
 against `index.db`, so SQLite's own comparison rules decide which chunks are kept.
 
+> **Ruled, not yet built (2026-12-12).** Every chunk connection a read opens will be seeded with
+> a TEMP view named like the table, carrying the plan's predicate, so `SELECT ... FROM task ...`
+> needs no `{where}`. Two limits stay. The view scopes only the unqualified name: `main.task`
+> still reaches every row. And write contexts use the table itself. Whether `{where}` stays
+> alongside the view is still open.
+
 ### The read contract
 
 **The SQL you run on a chunk must imply the plan's predicate.** The plan left out chunks that
@@ -195,10 +201,26 @@ store.maintain()  # returns what it did, or None if another process holds the le
 ```
 
 A pass runs under a **lease** in `index.db`, so one process maintains a store at a time. A lease
-whose holder died lapses after five minutes. There is no background thread. Call `maintain()`
+whose holder died lapses after five minutes. A pass renews it as it goes, between chunks, so a long
+pass keeps it, and stops if another process has taken it over. A process that finds the lease held
+elsewhere skips without taking a write lock. There is no background thread. Call `maintain()`
 where it suits your program: from its main loop, from a CmdKit command using the
 `MaintainedDatabase` mixin (`self.maintain()` runs a pass at most once a minute), or from cron with
 `db maintain`.
+
+> **Ruled, not yet built (2026-12-12).** Maintenance will run itself by default.
+>
+> - An insert checks whether a pass is due, first in the process and then against the lease.
+> - The process that wins starts a thread that runs that one pass and exits; the insert returns at
+>   once.
+> - Where DuckDB's sqlite extension is missing, the pass runs in a subprocess instead, or inline if
+>   one cannot start. Streaming rows through Python in a thread stalls the inserts (E12).
+> - The library keeps no standing thread.
+> - A store-level switch, not yet named, turns automatic maintenance off. Then `db maintain` from
+>   cron or a Kubernetes CronJob, or `store.maintain()` from the application, takes it over.
+>   Rotation stays on the insert path either way.
+> - Automatic mode relies on SQLite's file locking. On a network filesystem, turn it off and run
+>   one maintainer.
 
 ### The `db` commands
 

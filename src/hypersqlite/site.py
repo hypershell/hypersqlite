@@ -148,6 +148,10 @@ def _size_successor(conn: sqlite3.Connection, info: HyperInfo, now: datetime) ->
     return fresh
 
 
+class _LeaseLost(Exception):  # noqa: N818 - internal signal, never escapes maintain()
+    """The maintenance lease was taken over mid-pass."""
+
+
 class _Held:
     """A connection owned by one thread's locals: closed when they are collected (the thread
     ended), or by close(). sqlite3 connections cannot be weakly referenced; this can."""
@@ -584,6 +588,7 @@ class Site:
         self.routes: dict[uuid.UUID, str] = {}  # the conversion route of each replica built
         self.new_id = IdMinter(clock)  # keys for new rows, at the site's clock
         self._owner = f'{HOST}:{os.getpid()}:{uuid.uuid4().hex[:12]}'  # for leases
+        self._heartbeat: tuple[str, float, datetime] | None = None  # (lease, ttl s, renewed)
 
     @classmethod
     def open(
@@ -1124,6 +1129,7 @@ class Site:
             )
         ]
         for chunk_id in due:
+            self._beat()
             with self._chunk(info, chunk_id) as conn:
                 rows = seal(conn, info)  # bounds computed outside the index lock
                 size = live_size(conn)
@@ -1251,7 +1257,12 @@ class Site:
                 (cutoff.bytes,),
             )
         ]
-        return [chunk_id for chunk_id in due if self.refresh(table, chunk_id) is not None]
+        built = []
+        for chunk_id in due:
+            self._beat()
+            if self.refresh(table, chunk_id) is not None:
+                built.append(chunk_id)
+        return built
 
     # ---------------------------------------------------------------- maintenance
 
@@ -1267,16 +1278,21 @@ class Site:
         """
         now = self.clock()
         expires = format_time(now + timedelta(seconds=_seconds(ttl)))
-        with immediate(self.index):
-            row = self.index.execute(
-                'SELECT owner, expires FROM "_lease" WHERE name = ?', (name,)
-            ).fetchone()
-            held = row is None or row[0] == self._owner or parse_time(row[1]) <= now
-            if held:
-                self.index.execute(
-                    'INSERT OR REPLACE INTO "_lease" (name, owner, expires) VALUES (?, ?, ?)',
-                    (name, self._owner, expires),
-                )
+        query = 'SELECT owner, expires FROM "_lease" WHERE name = ?'
+
+        def free(row: tuple[str, str] | None) -> bool:
+            return row is None or row[0] == self._owner or parse_time(row[1]) <= now
+
+        # Read first, outside any transaction: a process that would skip takes no write lock.
+        held = free(self.index.execute(query, (name,)).fetchone())
+        if held:
+            with immediate(self.index):
+                held = free(self.index.execute(query, (name,)).fetchone())  # still free?
+                if held:
+                    self.index.execute(
+                        'INSERT OR REPLACE INTO "_lease" (name, owner, expires) VALUES (?, ?, ?)',
+                        (name, self._owner, expires),
+                    )
         try:
             yield held
         finally:
@@ -1298,6 +1314,20 @@ class Site:
                 == 1
             )
 
+    def _beat(self, *, force: bool = False) -> None:
+        """Inside a maintenance pass: renew its lease once a fifth of the expiry has gone by,
+        so no step outlives the lease. Raises _LeaseLost if another process took it over."""
+        beat = self._heartbeat
+        if beat is None:
+            return
+        name, ttl, last = beat
+        now = self.clock()
+        if not force and (now - last).total_seconds() < ttl / 5:
+            return
+        if not self.renew(name, ttl=timedelta(seconds=ttl)):
+            raise _LeaseLost(name)
+        self._heartbeat = (name, ttl, now)
+
     def hyper_tables(self) -> list[str]:
         """The names of every hyper table, sorted."""
         return [row[0] for row in self.index.execute('SELECT name FROM "_hyper" ORDER BY name')]
@@ -1311,29 +1341,37 @@ class Site:
         insert path), seal what grace allows, and warm the replicas columnar_after makes due.
         Then collect deferred files. Returns what it did per table, plus 'gc'. A step that
         fails (a chunk busy past the timeout, a file gone) is recorded under the table's
-        'errors' and the pass goes on; the next pass tries again. The lease is renewed after
-        each table, so a long pass keeps it.
+        'errors' and the pass goes on; the next pass tries again. The lease is renewed
+        between chunks within a step once a fifth of its expiry has passed, and after each
+        table, so no step outlives it; if another process took it over, the pass stops and
+        reports 'lease_lost'.
         """
         steps = (('rotated', self.rotate_due), ('sealed', self.seal_due), ('warmed', self.warm_due))
         with self.lease('maintain', keep=keep_lease) as held:
             if not held:
                 return None
             report: dict[str, Any] = {}
-            for table in self.hyper_tables() if tables is None else list(tables):
-                done: dict[str, Any] = {}
-                for label, step in steps:
-                    try:
-                        done[label] = step(table)
-                    except (sqlite3.Error, duckdb.Error, OSError, HyperError, KeyError) as error:
-                        done[label] = []
-                        done.setdefault('errors', []).append(f'{label}: {error}')
-                report[table] = done
-                self.renew('maintain')
+            self._heartbeat = ('maintain', _seconds(LEASE_TTL), self.clock())
             try:
-                report['gc'] = self.gc()
-            except (sqlite3.Error, OSError) as error:
-                report['gc'] = []
-                report['gc_error'] = str(error)
+                for table in self.hyper_tables() if tables is None else list(tables):
+                    done: dict[str, Any] = {}
+                    for label, step in steps:
+                        try:
+                            done[label] = step(table)
+                        except (sqlite3.Error, duckdb.Error, OSError, HyperError, KeyError) as e:
+                            done[label] = []
+                            done.setdefault('errors', []).append(f'{label}: {e}')
+                    report[table] = done
+                    self._beat(force=True)
+                try:
+                    report['gc'] = self.gc()
+                except (sqlite3.Error, OSError) as error:
+                    report['gc'] = []
+                    report['gc_error'] = str(error)
+            except _LeaseLost:  # another process took the lease over: stop, it carries on
+                report['lease_lost'] = True
+            finally:
+                self._heartbeat = None
             return report
 
     # ---------------------------------------------------------------- retention
@@ -1548,6 +1586,7 @@ class Site:
             params += [len(prefix), prefix]
         removed = []
         for (relative,) in self.index.execute(query, params).fetchall():
+            self._beat()
             path = self.path / relative
             self._chunks.discard(path)
             for suffix in ('', '-wal', '-shm'):

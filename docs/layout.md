@@ -113,4 +113,7 @@ version and the registration.
 - Each thread uses its own connection to `index.db`.
 - `maintain` runs under the lease, so at most one maintenance pass runs at a time, and it renews
   the lease after each table. The single steps (`rotate_due`, `seal_due`, `warm_due`, `gc`) do not
-  take the lease. Writers and readers never need it.
+  take the lease. Writers and readers never need it. A pass renews the lease between chunks, and
+  a process that finds it held elsewhere reads that without taking the write lock.
+- Ruled, not yet built (2026-12-12): automatic maintenance triggered by inserts. It relies on
+  SQLite's file locking, so on a network filesystem it is turned off and one maintainer runs.

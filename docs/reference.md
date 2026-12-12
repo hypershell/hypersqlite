@@ -40,8 +40,8 @@ A `Store` is a context manager. `close()` closes its connections.
 | `store.table(name) -> Table` | A handle on a table in `index.db`, ordinary or hyper. Raises `KeyError` if there is none. Handles are cached. |
 | `store.tables() -> list[str]` | Every application table in `index.db`, sorted. Library tables are left out. |
 | `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. |
-| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on; the lease is renewed after each table. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
-| `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. |
+| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on. The lease is renewed between chunks within a step and after each table; if another process took it over, the pass stops and the report has `'lease_lost': True`. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
+| `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. A lease held elsewhere is reported without taking `index.db`'s write lock. |
 | `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table. |
 | `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. |
 | `store.duckdb(*sources, live=True, tables=()) -> DuckSession` | One DuckDB session over several plans or tables, a view each. Ordinary tables in `sources` or `tables` are copied in. |
@@ -263,3 +263,14 @@ class Serve(Application, MaintainedDatabase):
             tasks.insert(batch)
             self.maintain()
 ```
+
+## Ruled, not yet built (2026-12-12)
+
+- **Reads:** every chunk connection a read opens is seeded with a TEMP view named like the table,
+  carrying the plan's predicate, so chunk SQL needs no `{where}`. `main.<table>` bypasses the view,
+  and write contexts use the table itself. Whether `{where}` stays is open.
+- **Maintenance:** automatic by default, triggered by inserts under the lease. One pass runs in a
+  short-lived thread, or in a subprocess without the DuckDB sqlite extension; there is no standing
+  thread. A store-level switch, not yet named, turns it off, handing maintenance to `db maintain`
+  or `store.maintain()`. Rotation stays on the insert path. On network filesystems, turn it off and
+  run one maintainer.

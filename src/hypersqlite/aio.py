@@ -18,13 +18,15 @@ pool when the thread rule says so.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from string.templatelib import Template
 from typing import Any, overload
 
 import msgspec
 
+from hypersqlite.block import hold
 from hypersqlite.expr import Assign, Where
 from hypersqlite.hatch import run
 from hypersqlite.planner import Planned
@@ -56,6 +58,30 @@ class Store:
     def scoped(self, *conditions: Where) -> Store:
         """The same store narrowed (see hypersqlite.Store.scoped); no I/O, so not awaited."""
         return Store(self.sync.scoped(*conditions))
+
+    # -- transactions
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[Store]:
+        """`async with db.transaction() as tx:` (see hypersqlite.Store.transaction), every call
+        inside it awaited.
+
+        The block holds one connection from open to close, and every statement inside runs on
+        it, whichever thread carries the call; two calls in one block (gathered, say) take
+        turns on it. The task that opened it is marked, so a write through the store itself
+        from that task raises instead of waiting on the block's own lock; other tasks wait for
+        the lock as for any.
+        """
+        view = await self._run(self.sync._begin)  # BEGIN IMMEDIATE may wait: off the loop
+        block = view._block
+        assert block is not None
+        with hold(view._index_path()):
+            try:
+                yield Store(view)
+            except BaseException:
+                await asyncio.shield(self._run(block.end, False))
+                raise
+            await self._run(block.end, True)
 
     # -- reads
 
@@ -123,6 +149,7 @@ class Store:
     @overload
     async def duck[R](self, template: Template, *, into: type[R]) -> list[R]: ...
     async def duck(self, template: Template, *, into: type | None = None) -> list[Any]:
+        self.sync._not_a_block('duck()')
         return await self._run(run, self.sync, template, into)
 
     # -- upkeep and lifetime

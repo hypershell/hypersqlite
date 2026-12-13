@@ -30,6 +30,7 @@ from hypersqlite.errors import (
     NotExactError,
     PlanMismatchError,
     ScopeError,
+    TransactionError,
 )
 from hypersqlite.expr import (
     Column,
@@ -59,4 +60,5 @@ __all__ = [
     'id_floor', 'id_time',
     'Role', 'Roles', 'See', 'Budget', 'Who',
     'HyperError', 'IdRangeError', 'NotExactError', 'PlanMismatchError', 'ScopeError', 'BudgetError',
+    'TransactionError',
 ]  # fmt: skip

@@ -30,9 +30,10 @@
 
 from __future__ import annotations
 
+import copy
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -476,6 +477,15 @@ class RoleStore:
 
     def duck(self, *args: Any, **kwargs: Any) -> Any:
         raise ScopeError(f'role {self.name!r}: no hatch, since raw SQL could read hidden columns')
+
+    @contextmanager
+    def transaction(self) -> Iterator[RoleStore]:
+        """A block over ordinary tables (see hypersqlite.Store.transaction), with this role's
+        scope, columns and grants applied to every call inside it."""
+        with self._store.transaction() as inner:
+            view = copy.copy(self)
+            view._store = inner
+            yield view
 
 
 def _live_rows(path: Path) -> int:

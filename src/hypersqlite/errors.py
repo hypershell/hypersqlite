@@ -5,7 +5,14 @@
 
 """Exceptions."""
 
-__all__ = ['HyperError', 'NotExactError', 'IdRangeError', 'PlanMismatchError', 'ScopeError']
+__all__ = [
+    'HyperError',
+    'NotExactError',
+    'IdRangeError',
+    'PlanMismatchError',
+    'ScopeError',
+    'TransactionError',
+]
 
 
 class HyperError(Exception):
@@ -27,3 +34,9 @@ class PlanMismatchError(HyperError):
 class ScopeError(HyperError, PermissionError):
     """A write that would leave a row outside a scoped store's scope, or a call the scope
     refuses (the hatch without `scoped_duck_rows`, or past it; a join to a scoped model)."""
+
+
+class TransactionError(HyperError):
+    """A call a transaction block refuses: a write to a hyper table through it, a nested block,
+    a DuckDB route inside it, a write through the store itself from the thread or task holding
+    the block (it would wait on its own lock), or a block used after it closed."""

@@ -27,7 +27,8 @@ from __future__ import annotations
 import copy
 import sqlite3
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -37,8 +38,9 @@ from typing import TYPE_CHECKING, Any, overload
 import msgspec
 
 from hypersqlite import tables
-from hypersqlite.catalog import quote
-from hypersqlite.errors import ScopeError
+from hypersqlite.block import Block, BlockExecutor, held, hold
+from hypersqlite.catalog import immediate, quote
+from hypersqlite.errors import ScopeError, TransactionError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where, resolve
 from hypersqlite.ids import datetime_text, new_id
@@ -98,6 +100,7 @@ class Store:
     executor: Executor
     models: list[type]
     scope: tuple[Where, ...]
+    _block: Block | None  # set on a transaction's view of the store
     duck_rows: int | None
     duck_rows_per_chunk: int
     scoped_duck_rows: int | None
@@ -146,6 +149,7 @@ class Store:
         self.models = []
         self.scope = ()
         self._owner = True
+        self._block = None
         try:
             for model in models:
                 self.create(model)
@@ -222,7 +226,26 @@ class Store:
 
     def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned:
         """The plan for a query, without running it (`engine='duckdb'` forces that route)."""
+        if self._block is not None:
+            return self._plan_in_block(query, engine)
         return plan(self, query, engine=engine)
+
+    def _plan_in_block(self, query: Query[Any], engine: str | None) -> Planned:
+        """Inside a block every read runs on SQLite: a DuckDB read may refresh a replica, which
+        writes index.db, whose lock the block holds. A hyper query joined to an ordinary table
+        is refused: its ordinary side would be read as it was before the block's writes."""
+        self._block.check()  # type: ignore[union-attr]
+        if engine == 'duckdb' or (query.is_aggregate and not query.distributive):
+            raise TransactionError(
+                'a transaction reads on SQLite only: run DuckDB queries (median, '
+                "count_distinct, quantile, engine='duckdb') outside the block"
+            )
+        if query.joined is not None and info_of(query.model).hyper:
+            raise TransactionError(
+                'a join from a hyper table reads its ordinary side outside the transaction, '
+                "without the block's writes: run it outside the block"
+            )
+        return plan(self, query, engine='sqlite')
 
     def all[R](self, query: Query[R], *, engine: str | None = None) -> list[R]:
         """Every row the query yields, typed as its row type."""
@@ -251,6 +274,75 @@ class Store:
         if row is None:
             return None
         return decoder(model, list(info.columns.values()))([row])[0]
+
+    # -- transactions
+
+    @contextmanager
+    def transaction(self) -> Iterator[Store]:
+        """A block over ordinary tables: `with db.transaction() as tx:`, all or nothing.
+
+        It takes index.db's write lock when it opens (others wait for it, up to
+        `busy_timeout`, as for any held lock: keep it to milliseconds, and never await another
+        service inside it). Inside, every call on an ordinary model (reads and writes) runs in
+        the one transaction, and a read sees the block's own writes. A hyper table cannot join:
+        a write to one through the block raises, and a read stands outside it, on committed
+        data. It commits on a clean exit, and rolls back and re-raises on any exception. Blocks
+        do not nest, and while one is open, a write through the store itself from the same
+        thread or task raises (it would wait on the block's own lock): write through `tx`.
+        """
+        view = self._begin()
+        with hold(view._index_path()):
+            try:
+                yield view
+            except BaseException:
+                view._block.end(commit=False)  # type: ignore[union-attr]
+                raise
+            view._block.end(commit=True)  # type: ignore[union-attr]
+
+    def _begin(self) -> Store:
+        """Open a block and return the store's view of it (no context marked: the caller)."""
+        if self._block is not None or held(self._index_path()):
+            raise TransactionError('transactions do not nest: one block at a time')
+        block = Block(
+            self._index_path(),
+            busy_timeout=self.engine._busy_timeout,
+            authorizer=self.engine._authorizer,
+        )
+        view = copy.copy(self)
+        view._owner = False
+        view._block = block
+        view.executor = BlockExecutor(self.executor, block)
+        return view
+
+    def _index_path(self) -> Path:
+        return self.engine.path / 'index.db'
+
+    def _writing(self, model: type) -> None:
+        """Before any write: through a block, not to a hyper table; through the store, not from
+        the thread or task holding a block (its lock would wait on itself)."""
+        if self._block is not None:
+            self._block.check()
+            if info_of(model).hyper:
+                raise TransactionError(
+                    f'{model.__name__} is a hyper table: it cannot join a transaction (each '
+                    'chunk is its own file); write it outside the block'
+                )
+            return
+        if held(self._index_path()):
+            raise TransactionError(
+                'this thread or task holds an open transaction on this store: write through '
+                'the block (`tx`), or after it closes'
+            )
+
+    @contextmanager
+    def _ordinary(self) -> Iterator[sqlite3.Connection]:
+        """A write on index.db: a savepoint in the block's transaction, or one of its own."""
+        if self._block is not None:
+            with self._block.savepoint() as conn:
+                yield conn
+            return
+        with immediate(self.engine._write_index()) as conn:
+            yield conn
 
     # -- writes
 
@@ -294,6 +386,7 @@ class Store:
         model = type(batch[0])
         if any(type(row) is not model for row in batch):
             raise TypeError('insert_many() takes rows of one model per call')
+        self._writing(model)
         info = info_of(model)
         cols = list(info.columns.values())
         mappings = []
@@ -307,10 +400,19 @@ class Store:
                 stored['id'] = None
             mappings.append(stored)
             out.append(values)
-        ids = self.engine.table(info.table).insert(mappings)
-        if ids is not None:
-            for values, minted in zip(out, ids, strict=True):
+        if info.hyper:
+            ids = self.engine.table(info.table).insert(mappings)
+            for values, minted in zip(out, ids or [], strict=True):
                 values['id'] = minted
+        else:
+            names = list(mappings[0])
+            marks = ', '.join('?' * len(names))
+            columns_sql = ', '.join(quote(n) for n in names)
+            with self._ordinary() as conn:
+                conn.executemany(
+                    f'INSERT INTO {quote(info.table)} ({columns_sql}) VALUES ({marks})',
+                    [tuple(m[n] for n in names) for m in mappings],
+                )
         return [model(**values) for values in out]
 
     def _build(self, model: type, data: Mapping[str, Any] | msgspec.Struct) -> Any:
@@ -369,6 +471,7 @@ class Store:
         Returns the updated row, or None if no row has the key (or the scope hides it). A
         change that would take the row out of the scope raises ScopeError and changes nothing.
         """
+        self._writing(model)
         info = info_of(model)
         changes = self._assignments(model, assigns, values)
         table = self.engine.table(info.table)
@@ -383,7 +486,7 @@ class Store:
         if not self._may_set(model, key):
             return None
         try:
-            with table.update(key) as conn:
+            with self._ordinary() if not info.hyper else table.update(key) as conn:
                 row = conn.execute(sql, [*params, key_value]).fetchone()
                 if row is None:
                     return None
@@ -420,6 +523,7 @@ class Store:
         info = info_of(model)
         if query.joined is not None or query.is_aggregate or query.limit_ is not None:
             raise TypeError('set_where() takes a plain where() query')
+        self._writing(model)
         changes = self._assignments(model, assigns, values)
         self._check_set_where(model, changes)
         planned = self.plan(query)
@@ -427,13 +531,12 @@ class Store:
         sets = ', '.join(f'{quote(a.info.name)} = ?' for a in changes)
         sql = f'UPDATE {quote(info.table)} SET {sets} WHERE {where}'
         params = [*[encode(a.info, a.value) for a in changes], *wparams]
-        table = self.engine.table(info.table)
         report = WriteReport()
         for fragment in planned.fragments:
             chunk = fragment.chunk
             try:
                 if chunk is None:
-                    with table.batch() as conn:
+                    with self._ordinary() as conn:
                         changed = conn.execute(sql, params).rowcount
                 else:
                     with self.engine.site.write_chunk(info.table, chunk, guard=True) as conn:
@@ -458,6 +561,7 @@ class Store:
         or one the scope hides, is listed in the report's `missing`, and the rest are written.
         On a scoped store a column the scope reads cannot be set.
         """
+        self._writing(model)
         info = info_of(model)
         planned: dict[Any, list[Assign]] = {}
         for key, values in changes.items():
@@ -520,10 +624,10 @@ class Store:
             raise TypeError(
                 'delete_where() with no condition deletes every row: pass all=True to mean it'
             )
+        self._writing(model)
         planned = self.plan(query)
         where, wparams = row_sql(planned.predicate, key=info.key)
         name = quote(info.table)
-        table = self.engine.table(info.table)
         report = WriteReport()
         for fragment in planned.fragments:
             chunk = fragment.chunk
@@ -538,7 +642,7 @@ class Store:
                     continue  # nothing to delete: the chunk and its replica are left alone
             try:
                 if chunk is None:
-                    with table.batch() as conn:
+                    with self._ordinary() as conn:
                         gone = conn.execute(f'DELETE FROM {name} WHERE {where}', wparams).rowcount
                 else:
                     with self.engine.site.write_chunk(
@@ -589,17 +693,17 @@ class Store:
         """Find every key under the scope, group them by chunk, then write: one transaction on
         an ordinary table, one per chunk, in order, on a hyper table. `write` returns the keys
         it changed; a key not found, or whose row went before the write, is `missing`."""
+        self._writing(model)
         info = info_of(model)
         given = list(dict.fromkeys(keys))  # in the order given, once each
         report = WriteReport()
         if not given:
             return report
         scope = self._scope_sql(model)
-        table = self.engine.table(info.table)
         done: list[Any] = []
         if not info.hyper:
             try:
-                with table.batch() as conn:
+                with self._ordinary() as conn:
                     stored = self._found(conn, info, given, scope)
                     present = [k for k in given if encode(info.key_info, k) in stored]
                     done = write(conn, present, scope) if present else []
@@ -738,7 +842,12 @@ class Store:
         """
         from hypersqlite.hatch import run
 
+        self._not_a_block('duck()')
         return run(self, template, into)
+
+    def _not_a_block(self, what: str) -> None:
+        if self._block is not None:
+            raise TransactionError(f'a transaction has no {what}: use the store')
 
     # -- async
 
@@ -747,6 +856,7 @@ class Store:
         """The same store, awaitable, with the same names."""
         from hypersqlite.aio import Store as AsyncStore
 
+        self._not_a_block('aio')
         return AsyncStore(self)
 
     # -- upkeep
@@ -756,12 +866,14 @@ class Store:
         process holds it): rotate what is due, seal what grace allows, build the replicas
         `columnar_after` makes due, delete files whose grace has passed. Run it from a timer or
         cron (`db maintain`), or call it here."""
+        self._not_a_block('maintain()')
         return self.engine.maintain(keep_lease=keep_lease)
 
     # -- lifetime
 
     def close(self) -> None:
         """Close the pool, every read connection and the engine (a scoped store: nothing)."""
+        self._not_a_block('close()')
         if self._owner:
             self.executor.close()
             self.engine.close()

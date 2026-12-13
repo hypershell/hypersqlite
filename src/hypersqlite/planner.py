@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING, Any
 from hypersqlite.catalog import quote
 from hypersqlite.chunk import chunk_path
 from hypersqlite.duck import DuckSession, exact_filter
-from hypersqlite.errors import NotExactError, ScopeError
+from hypersqlite.errors import NotExactError, ScopeError, TransactionError
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
@@ -556,6 +556,11 @@ def _plan_sqlite(
             except sqlite3.OperationalError as error:
                 if 'integer overflow' not in str(error):
                     raise
+                if getattr(store, '_block', None) is not None:  # no DuckDB inside a block
+                    raise TransactionError(
+                        'an integer sum overflows on SQLite, and its exact rerun needs DuckDB: '
+                        'run it outside the transaction'
+                    ) from error
                 return _plan_duck(store, query, minfo, pred).run()  # an exact sum (HUGEINT)
             merged: dict[tuple, list[list[Any]]] = {}
             for rows in parts:

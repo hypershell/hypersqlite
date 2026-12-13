@@ -11,8 +11,8 @@ are built from its typed columns, and a planner decides which chunks to read, wh
 and how to combine the parts. Sealed chunks get Parquet replicas that DuckDB reads for the
 aggregates SQLite cannot split per chunk. The SQLite chunk stays the source of truth.
 
-**Status:** a design spike (`0.0.0a0` on PyPI only reserves the name). The library here runs and
-is tested, but there is no release yet.
+**Status:** alpha, `0.1.0a0`. The library runs and is tested, and its interfaces may still
+change. Nothing past `0.0.0a0`, which only reserves the name, is on PyPI yet.
 
 ```python
 import msgspec

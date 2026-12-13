@@ -37,7 +37,10 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e12_maintenance_thread.py` | Does refreshing replicas in a thread of the writing process stall its inserts? | `E12_CHUNKS`, `E12_CHUNK_ROWS`, `E12_SECONDS`, `E12_BATCH` |
 | `e13_typed_columns.py` | Can a msgspec.Struct model type its class attribute as an expression for pyright and mypy, at no cost to msgspec? | `E13_NUMBER` |
 | `e14_rows_into_structs.py` | The cheapest path from a chunk cursor to a list of Structs, and its time under the GIL | `E14_SIZES`, `E14_BUSY_ROWS`, `E14_BATCH` |
+| `e15_chunk_executor.py` | The chunk executor at 1–8 workers: scans, partial aggregates, newest N, get; its cost to a writer; the asyncio bridge; the free-threaded build | `E15_ACTIVE_ROWS`, `E15_BATCH`, `E15_CALLS`, `E15_CHUNKS`, `E15_CHUNK_ROWS`, `E15_KEYS`, `E15_RENDER`, `E15_REPEAT`, `E15_SECONDS`, `E15_WORKERS` |
 | `e16_operator_rules.py` | Do the planner's operator rules agree with one SQLite file, on SQLite chunks and on DuckDB replicas? Where do the engines disagree? | `E16_EXAMPLES`, `E16_HOURS`, `E16_PER_HOUR` |
 | `e17_known_updates.py` | Updates that name their values: bounds widened before the write; a bulk set broken part-way | `E17_UPDATES`, `E17_PER_HOUR` |
+| `e18_scope_service.py` | The scope from a JWT through five Litestar routes: does it reach every path, can a caller get around it, what does it cost? | `E18_REQUESTS` |
+| `e19_hatch_tstrings.py` | Raw DuckDB SQL as a t-string: can a value reach the SQL text, or the SQL reach rows around a scope? What does it cost? | `E19_PER_HOUR`, `E19_HOURS`, `E19_RUNS`, `E19_EXAMPLES` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

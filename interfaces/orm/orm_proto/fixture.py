@@ -23,7 +23,7 @@ from uuid import UUID
 
 import msgspec
 
-from orm_proto import NULL, Col, Hyper, Indexed, Key, Ref, Stat, Store, Table
+from orm_proto import NULL, Col, Hyper, Indexed, Key, Ref, Stat, Store, Table, default
 
 
 class Host(Table):
@@ -38,7 +38,7 @@ class Task(Hyper, rotate='@hourly', grace='0s'):
     host: Ref[Host | None] = NULL
     exit_code: Col[int | None] = NULL
     duration: Col[float | None] = NULL
-    args: Col[str] = ''
+    args: Col[str] = default('')
 
 
 class StatusStats(msgspec.Struct):

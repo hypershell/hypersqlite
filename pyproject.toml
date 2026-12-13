@@ -47,6 +47,8 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+# Experiment results are generated: their code blocks quote probes as the checkers saw them.
+extend-exclude = ["experiments/*.md"]
 
 [tool.ruff.format]
 quote-style = "single"

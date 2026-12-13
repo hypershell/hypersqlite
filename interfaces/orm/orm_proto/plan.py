@@ -77,11 +77,10 @@ def decoder(row_type: type, sources: Sequence[ColumnInfo | Agg[Any] | None]) -> 
 
     def decode(rows: list[tuple]) -> list[Any]:
         out = []
-        for row in rows:
-            if convert:
-                row = list(row)
-                for i, fn in convert:
-                    row[i] = fn(row[i])
+        for found in rows:
+            row = list(found)
+            for i, fn in convert:
+                row[i] = fn(row[i])
             out.append(row_type(**dict(zip(names, row, strict=True))))
         return out
 

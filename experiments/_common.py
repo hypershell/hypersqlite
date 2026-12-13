@@ -436,7 +436,7 @@ def write_result(script: str, title: str, sections: Sequence[tuple[str, str]]) -
 
 
 def scrub(text: str) -> str:
-    """Replace local scratch and home paths so results carry no machine-specific paths."""
+    """Replace scratch, extension and home paths so results carry no machine-specific paths."""
     roots = [scratch('.').resolve(), scratch('.')]
     for root in sorted(
         {str(r) for r in roots} | {str(r).replace('/private/', '/', 1) for r in roots},
@@ -444,4 +444,8 @@ def scrub(text: str) -> str:
         reverse=True,
     ):
         text = text.replace(root, '$SCRATCH')
+    if extensions := os.environ.get('HYPERSQLITE_DUCKDB_EXTENSIONS'):
+        real = str(Path(extensions).resolve())
+        for root in sorted({extensions, real, real.replace('/private/', '/', 1)}, key=len)[::-1]:
+            text = text.replace(root, '$EXTENSIONS')
     return text.replace(str(Path.home()), '~')

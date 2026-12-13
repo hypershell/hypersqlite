@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from string.templatelib import Template
 from typing import Any, overload
 
 import msgspec
@@ -129,6 +130,10 @@ def _equalities(pred: Pred | None) -> dict[str, Any]:
 class Store:
     """A HyperSQLite site seen through models."""
 
+    engine: hypersqlite.Store
+    executor: Executor
+    models: list[type]
+
     def __init__(
         self,
         path: str | Path,
@@ -149,7 +154,7 @@ class Store:
         else:
             self.engine = hypersqlite.Store(path, clock=clock, test_mode=test_mode)
             self.executor = Executor(workers)
-            self.models: list[type] = []
+            self.models = []
             self._owner = True
         self.scope = _scope
         for model in models:
@@ -223,9 +228,9 @@ class Store:
     # -- writes
 
     @overload
-    def insert[M](self, rows: M) -> M: ...
-    @overload
     def insert[M](self, rows: Sequence[M]) -> list[M]: ...
+    @overload
+    def insert[M](self, rows: M) -> M: ...
     def insert(self, rows: Any) -> Any:
         """Insert one row or a list of rows of one model, in one transaction.
 
@@ -372,7 +377,11 @@ class Store:
 
     # -- the hatch
 
-    def duck[R](self, template: Any, *, into: type[R] | None = None) -> list[R]:
+    @overload
+    def duck(self, template: Template) -> list[tuple[Any, ...]]: ...
+    @overload
+    def duck[R](self, template: Template, *, into: type[R]) -> list[R]: ...
+    def duck(self, template: Template, *, into: type | None = None) -> list[Any]:
         """Raw DuckDB SQL as a t-string over pruned, scoped views (orm_proto.hatch)."""
         from orm_proto.hatch import run
 
@@ -437,9 +446,9 @@ class AsyncStore:
         return await self._run(self.sync.get, model, key)
 
     @overload
-    async def insert[M](self, rows: M) -> M: ...
-    @overload
     async def insert[M](self, rows: Sequence[M]) -> list[M]: ...
+    @overload
+    async def insert[M](self, rows: M) -> M: ...
     async def insert(self, rows: Any) -> Any:
         return await self._run(self.sync.insert, rows)
 
@@ -449,8 +458,14 @@ class AsyncStore:
     async def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
         return await self._run(self.sync.set_where, query, *assigns, **values)
 
-    async def duck[R](self, template: Any, *, into: type[R] | None = None) -> list[R]:
-        return await self._run(self.sync.duck, template, into=into)
+    @overload
+    async def duck(self, template: Template) -> list[tuple[Any, ...]]: ...
+    @overload
+    async def duck[R](self, template: Template, *, into: type[R]) -> list[R]: ...
+    async def duck(self, template: Template, *, into: type | None = None) -> list[Any]:
+        from orm_proto.hatch import run
+
+        return await self._run(run, self.sync, template, into)
 
     def scoped(self, *conditions: Where) -> AsyncStore:
         return AsyncStore(self.sync.scoped(*conditions))

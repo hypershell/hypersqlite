@@ -27,12 +27,12 @@ from pathlib import Path
 from typing import Any, ClassVar, dataclass_transform
 
 from cmdkit.types import TimeDelta
+from hypersqlite.parquet import parquet_bounds
 
 from hypersqlite.catalog import HyperInfo, bound_columns, connect, immediate, quote
 from hypersqlite.chunk import chunk_path, open_chunk, read_bounds, rebound
 from hypersqlite.errors import ArchivedChunkError, ChunkBusyError, HyperError
 from hypersqlite.ids import as_blob, as_uuid, format_time, id_floor, id_time, new_id
-from hypersqlite.parquet import parquet_bounds
 from hypersqlite.predicate import Col, Pred
 from hypersqlite.site import CheckReport, ChunkRef, DropReport, Site
 

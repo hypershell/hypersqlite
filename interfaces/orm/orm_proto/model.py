@@ -62,6 +62,7 @@ __all__ = [
     'Ref',
     'MINT',
     'NULL',
+    'default',
     'ColumnInfo',
     'ModelInfo',
     'info_of',
@@ -71,6 +72,13 @@ __all__ = [
 MINT: Any = uuid.UUID(int=0)
 # A NULL default for a marked column, typed Any: a checker refuses `= None` on a descriptor type.
 NULL: Any = None
+
+
+def default(value: Any) -> Any:
+    """Any other default for a marked column: `args: Col[str] = default('')`. Typed Any, for the
+    same reason as NULL: a checker reads `= ''` as assigning a str to the descriptor."""
+    return value
+
 
 SQL_TYPES: dict[type, str] = {
     uuid.UUID: 'BLOB',

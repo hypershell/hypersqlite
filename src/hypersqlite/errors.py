@@ -5,7 +5,7 @@
 
 """Exceptions."""
 
-__all__ = ['HyperError', 'NotExactError', 'IdRangeError', 'PlanMismatchError']
+__all__ = ['HyperError', 'NotExactError', 'IdRangeError', 'PlanMismatchError', 'ScopeError']
 
 
 class HyperError(Exception):
@@ -22,3 +22,8 @@ class IdRangeError(HyperError):
 
 class PlanMismatchError(HyperError):
     """Plan.verify found that the pruned read and the full read disagree."""
+
+
+class ScopeError(HyperError, PermissionError):
+    """A write that would leave a row outside a scoped store's scope, or a call the scope
+    refuses (the hatch without `scoped_duck_rows`, or past it; a join to a scoped model)."""

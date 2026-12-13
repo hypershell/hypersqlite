@@ -156,6 +156,66 @@ the first `connections` chunks it reads and opens the rest for one read each, so
 more chunks than that never closes a connection just before its next use (E21). A `get` costs
 about 0.1 ms on a chunk whose connection is open and about 0.45 ms on one that is not (E20).
 
+## Scoped stores
+
+`db.scoped(condition, ...)` is the same store, narrowed: each condition holds one model's columns
+and is ANDed into every read of that model, and checked on every write. Conditions add up, and
+the narrowed store shares the engine (closing it closes nothing).
+
+```python
+mine = db.scoped(Task.owner == 'ada')
+mine.all(Task.where(Task.status == 'failed'))  # ada's failed tasks only
+mine.get(Task, key)  # None when the row is someone else's
+mine.insert(Task, {'status': 'queued'})  # owner stamped: 'ada'
+mine.set(Task, key, owner='grace')  # ScopeError: the row would leave the scope
+```
+
+- **Reads.** The scope prunes like any condition. A row it hides is missing: `get` answers
+  None and `set` changes nothing. A join to a model the store scopes is refused.
+- **Inserts.** `insert(Task, data)` builds the row from a mapping or a Struct (a request body,
+  say): a column left out takes the scope's equality on it (`Task.owner == 'ada'` stamps
+  `'ada'`), else the model's default. Only an equality stamps: a column left out under any other
+  scope (`Task.owner.isin([...])`) refuses with ScopeError. A row given whole is checked, and a
+  column left at its default is stamped. A row outside the scope refuses.
+- **Sets.** `set` refuses, inside its transaction, a change that takes the row out of the scope.
+  `set_where` changes only rows in scope and refuses to set a column the scope reads.
+
+## The hatch: DuckDB SQL
+
+`db.duck(t'...')` runs DuckDB SQL written as a template string. An interpolated model or
+`where()` query names a relation holding exactly its rows (pruned, with the store's scope
+applied); any other value is bound as a parameter; an interpolated column is its quoted name.
+A plain string is refused: only a t-string keeps values out of the SQL text.
+
+```python
+class HostP50(msgspec.Struct):
+    host: str | None
+    p50: float | None
+
+
+since = '6h'
+db.duck(
+    t"""
+    SELECT {Task.host} AS host, median({Task.duration}) AS p50
+    FROM {Task.where(Task.id.since(since))} GROUP BY host ORDER BY host
+""",
+    into=HostP50,
+)
+```
+
+On a scoped store the hatch is refused unless the store was made with `scoped_duck_rows=N`. Then
+the scoped rows are counted first and more than N refuse (they are never cut short), copied into
+temporary tables, the engine's own relations dropped, and DuckDB's file access switched off and
+its configuration locked: the SQL cannot reach a row around the scope by name or by file
+(E18, E19). DuckDB runs with at most `workers` threads.
+
+## Awaiting
+
+`hypersqlite.aio.Store` has the same names and arguments, awaited: `await db.all(query)`,
+`await db.insert(Task, data)`, `await db.duck(t'...')`. Open one with
+`hypersqlite.aio.Store(path, Task)` or take `db.aio` from a store. Each call makes one hop off the
+event loop to a thread and runs there as the sync call does.
+
 ## The rules that keep answers the same everywhere
 
 Every query must give the same rows on SQLite chunks, on DuckDB replicas and on one plain SQLite

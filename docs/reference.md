@@ -114,6 +114,7 @@ Store(
     duck_rows=250_000,
     duck_rows_per_chunk=0,
     connections=64,
+    scoped_duck_rows=None,
     test_mode=None,
 )
 ```
@@ -125,7 +126,9 @@ uses: the pool for partial aggregates, which runs when a plan keeps two or more 
 `parallel_rows` rows, and DuckDB's own threads. A distributive aggregate runs in DuckDB when
 every chunk it keeps is sealed with a fresh replica and their rows exceed `duck_rows +
 duck_rows_per_chunk × chunks`; `duck_rows=None` turns that off. `connections` bounds the read
-connections each thread keeps. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
+connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
+most that many rows (None: a scoped store refuses the hatch). `test_mode` (default:
+`HYPERSQLITE_TEST_MODE`) turns pruning off.
 
 | Call | Returns |
 |---|---|
@@ -135,8 +138,12 @@ connections each thread keeps. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) tu
 | `db.plan(query)` | a `Planned`: `route`, `schedule`, `fragments`, `predicate`, `routed` (why it went to DuckDB), `explain()` |
 | `db.explain(query)` | the route, the schedule, the predicate and the chunks kept |
 | `db.insert(row)`, `db.insert(rows)` | the row or rows back, MINT keys minted; one transaction |
+| `db.insert(Model, data)`, `db.insert(Model, [data, ...])` | the same, each row built from a mapping or a Struct: a column left out takes the scope's equality, else the model's default |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
 | `db.set_where(query, *assigns, **values)` | a `SetReport`: one transaction per chunk, in order; stops at the first failure |
+| `db.scoped(*conditions)` | the same store, narrowed: each condition (one model's columns) ANDed into reads of its model and checked on writes |
+| `db.duck(t'...', into=None)` | DuckDB SQL as a t-string (below): tuples, or `into` Structs |
+| `db.aio` | the same store, awaitable (`hypersqlite.aio.Store`) |
 | `db.maintain(keep_lease=False)` | one maintenance pass (None: another process holds the lease) |
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |
@@ -159,10 +166,45 @@ and `complete` (nothing failed).
 
 DuckDB runs with `workers` threads, on the planner's route as everywhere else.
 
+### Scope
+
+| On a scoped store | Does |
+|---|---|
+| reads, `get` | the scope ANDed in; a hidden row is missing (None) |
+| a join to a scoped model | ScopeError |
+| `insert(row)` | a scope equality on a column left at its default is stamped; a row outside the scope raises ScopeError |
+| `insert(Model, data)` | a column left out takes the scope's equality on it; left out under any other scope, ScopeError |
+| `set` | None for a hidden row; ScopeError, nothing changed, when the row would leave the scope |
+| `set_where` | rows in scope only; ScopeError when it sets a column the scope reads |
+| `duck()` | ScopeError unless the store has `scoped_duck_rows`, and when the scoped rows exceed it |
+
+### The hatch
+
+`db.duck(template, *, into=None)` takes a t-string of DuckDB SQL:
+
+| Interpolated | Becomes |
+|---|---|
+| a model, or a `where()` query | a relation holding exactly its rows, pruned, with the scope applied |
+| a column | its quoted name |
+| a t-string | part of the SQL |
+| any other value | a bound parameter |
+
+A plain `str`, a conversion (`{x!r}`) or a format spec is refused, as is a query with an order,
+a limit, a join or an aggregate (shape the rows in the SQL). `into` must name exactly the
+result's columns. On a scoped store the rows are copied into temporary tables and DuckDB's file
+access and configuration are locked.
+
+### Awaiting
+
+`hypersqlite.aio.Store(path, *models, **options)`, or `Store(sync_store)`, or `db.aio`: the same
+methods, awaited (`scoped` returns an awaitable store at once). `sync` is the store beneath.
+`async with` closes it.
+
 ## Errors
 
 | Error | When |
 |---|---|
 | `TypeError` | a value of the wrong type, an `into` that does not fit, `and` between conditions, a write to a key, a column the model lacks |
 | `ValueError` | a negative limit, a quantile outside 0..1, a whole-query aggregate forced onto SQLite |
+| `ScopeError` | a write that would leave a row outside a scoped store's scope; a scoped hatch without `scoped_duck_rows`, or past it; a join to a scoped model (a `HyperError` and a `PermissionError`) |
 | `HyperError`, `IdRangeError`, `NotExactError`, `PlanMismatchError` | from the engine: see its [reference](engine-reference.md) |

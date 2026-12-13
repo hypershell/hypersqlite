@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The awaitable face: `hypersqlite.aio.Store` has the sync store's names and arguments, awaited.
+
+    from hypersqlite.aio import Store
+
+    db = Store('data/site', Task)                    # or hypersqlite.Store(...).aio
+    async def search(db: Store, owner: str) -> list[Task]:
+        return await db.all(Task.where(Task.owner == owner).newest(50))
+
+One spelling serves both faces: which one a function holds is in its annotation and its import,
+not in the call. Each awaited call makes one hop off the event loop, to a thread, and runs
+there exactly as the sync call does: rows in that thread, partial aggregates on the store's
+pool when the thread rule says so.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from string.templatelib import Template
+from typing import Any, overload
+
+import msgspec
+
+from hypersqlite.expr import Assign, Where
+from hypersqlite.hatch import run
+from hypersqlite.planner import Planned
+from hypersqlite.query import Query
+from hypersqlite.store import SetReport
+from hypersqlite.store import Store as SyncStore
+
+__all__ = ['Store']
+
+
+class Store:
+    """A store, awaitable: `Store(path, *models, **options)`, or `Store(sync_store)`."""
+
+    sync: SyncStore
+
+    def __init__(self, store: SyncStore | str | Path, *models: type, **options: Any) -> None:
+        if isinstance(store, SyncStore):
+            if models or options:
+                raise TypeError('Store(sync_store) takes no models or options')
+            self.sync = store
+        else:
+            self.sync = SyncStore(store, *models, **options)
+
+    async def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    # -- scope
+
+    def scoped(self, *conditions: Where) -> Store:
+        """The same store narrowed (see hypersqlite.Store.scoped); no I/O, so not awaited."""
+        return Store(self.sync.scoped(*conditions))
+
+    # -- reads
+
+    async def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned:
+        return await self._run(self.sync.plan, query, engine=engine)
+
+    async def all[R](self, query: Query[R], *, engine: str | None = None) -> list[R]:
+        return await self._run(self.sync.all, query, engine=engine)
+
+    async def first[R](self, query: Query[R]) -> R | None:
+        return await self._run(self.sync.first, query)
+
+    async def explain(self, query: Query[Any]) -> str:
+        return await self._run(self.sync.explain, query)
+
+    async def get[M](self, model: type[M], key: Any) -> M | None:
+        return await self._run(self.sync.get, model, key)
+
+    # -- writes
+
+    @overload
+    async def insert[M](self, model: type[M], data: Mapping[str, Any] | msgspec.Struct, /) -> M: ...
+    @overload
+    async def insert[M](
+        self, model: type[M], data: Sequence[Mapping[str, Any] | msgspec.Struct], /
+    ) -> list[M]: ...
+    @overload
+    async def insert[M](self, rows: Sequence[M], /) -> list[M]: ...
+    @overload
+    async def insert[M](self, rows: M, /) -> M: ...
+    async def insert(self, rows: Any, data: Any = None, /) -> Any:
+        if data is None:
+            return await self._run(self.sync.insert, rows)
+        return await self._run(self.sync.insert, rows, data)
+
+    async def set[M](self, model: type[M], key: Any, *assigns: Assign, **values: Any) -> M | None:
+        return await self._run(self.sync.set, model, key, *assigns, **values)
+
+    async def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
+        return await self._run(self.sync.set_where, query, *assigns, **values)
+
+    # -- the hatch
+
+    @overload
+    async def duck(self, template: Template) -> list[tuple[Any, ...]]: ...
+    @overload
+    async def duck[R](self, template: Template, *, into: type[R]) -> list[R]: ...
+    async def duck(self, template: Template, *, into: type | None = None) -> list[Any]:
+        return await self._run(run, self.sync, template, into)
+
+    # -- upkeep and lifetime
+
+    async def maintain(self, *, keep_lease: bool = False) -> dict[str, Any] | None:
+        return await self._run(self.sync.maintain, keep_lease=keep_lease)
+
+    async def close(self) -> None:
+        await self._run(self.sync.close)
+
+    async def __aenter__(self) -> Store:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()

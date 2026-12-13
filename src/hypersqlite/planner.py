@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 from hypersqlite.catalog import quote
 from hypersqlite.chunk import chunk_path
 from hypersqlite.duck import DuckSession
+from hypersqlite.errors import ScopeError
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
@@ -138,6 +139,12 @@ class Planned:
 
 
 def _scoped(store: Store, query: Query[Any]) -> Pred | None:
+    """The query's condition and the model's scope, ANDed and resolved against the clock.
+
+    A join to a model the store scopes is refused: its rows would come through unfiltered.
+    """
+    if query.joined is not None and any(s.models == {query.joined} for s in store.scope):
+        raise ScopeError(f'a join to {query.joined.__name__}, which this store scopes')
     parts: list[Pred] = []
     if query.condition is not None:
         parts.append(query.condition.pred)

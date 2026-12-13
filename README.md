@@ -46,16 +46,22 @@ with Store('data/site', Task) as db:  # creates what is missing
     )  # list[Summary]
     print(db.explain(Task.where(Task.status == 'queued').newest(10)))
 
+    failed = Task.where(Task.status == 'failed')
+    p50 = db.duck(t'SELECT median({Task.duration}) FROM {failed}')  # DuckDB SQL, values bound
+
     db.maintain()  # rotate, seal, build replicas, collect files (or `db maintain` from cron)
 ```
 
 pyright and mypy type all of it: `Task.status` is a `Column[str]`, `db.get` returns `Task |
-None`, and a query `into(Summary)` returns `list[Summary]`.
+None`, and a query `into(Summary)` returns `list[Summary]`. `db.scoped(condition)` narrows a
+store for one caller (reads filtered, writes checked, inserts stamped), and
+`hypersqlite.aio.Store` has the same names, awaited.
 
 ## Documentation
 
 - [docs/guide.md](docs/guide.md) is the user guide: models, writing, reading, how a query runs,
-  and the rules that keep answers the same on every route.
+  the rules that keep answers the same on every route, scoped stores, the DuckDB hatch and
+  the awaitable store.
 - [docs/reference.md](docs/reference.md) covers every public name, its arguments and what it
   raises.
 - [docs/layout.md](docs/layout.md) describes the files on disk and the guarantees the library

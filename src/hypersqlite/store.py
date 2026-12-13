@@ -9,6 +9,11 @@
     db.all(Task.where(Task.status == 'failed').newest(100))
     db.set(Task, key, status='completed')             # the updated row, or None
     db.set_where(Task.where(Task.status == 'queued'), status='cancelled')
+    ada = db.scoped(Task.owner == 'ada')              # the same store, narrowed
+    ada.insert(Task, {'status': 'queued'})            # owner stamped from the scope
+    db.duck(t'SELECT median(duration) FROM {Task}')   # the hatch: DuckDB SQL, a t-string
+
+`db.aio` is the same store with the same names, awaitable (`hypersqlite.aio.Store`).
 
 Reads, lookups and writes run in the calling thread. The pool (`workers`, at most) runs only the
 per-chunk partials of an aggregate whose plan keeps two or more chunks averaging `parallel_rows`
@@ -18,23 +23,31 @@ rows. A distributive aggregate over sealed chunks with fresh replicas holding mo
 
 from __future__ import annotations
 
+import copy
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, overload
+from string.templatelib import Template
+from typing import TYPE_CHECKING, Any, overload
 
 import msgspec
 
 from hypersqlite import tables
 from hypersqlite.catalog import quote
+from hypersqlite.errors import ScopeError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
-from hypersqlite.expr import Assign, Column, Where
+from hypersqlite.expr import Assign, Column, Where, resolve
+from hypersqlite.ids import new_id
 from hypersqlite.model import MINT, ColumnInfo, info_of
 from hypersqlite.planner import Planned, decoder, plan
-from hypersqlite.predicate import row_sql
+from hypersqlite.predicate import And, Pred, row_sql
 from hypersqlite.query import Query
+from hypersqlite.scope import columns, equalities, holds
+
+if TYPE_CHECKING:
+    from hypersqlite.aio import Store as AsyncStore
 
 __all__ = ['Store', 'SetReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
 
@@ -80,6 +93,7 @@ class Store:
     scope: tuple[Where, ...]
     duck_rows: int | None
     duck_rows_per_chunk: int
+    scoped_duck_rows: int | None
 
     def __init__(
         self,
@@ -91,6 +105,7 @@ class Store:
         duck_rows: int | None = DUCK_ROWS,
         duck_rows_per_chunk: int = DUCK_ROWS_PER_CHUNK,
         connections: int = CONNECTIONS,
+        scoped_duck_rows: int | None = None,
         test_mode: bool | None = None,
     ) -> None:
         """Open (or create) the site at `path`, and create each model's table if missing.
@@ -100,14 +115,20 @@ class Store:
         own threads. A distributive aggregate runs in DuckDB when every chunk it keeps is sealed
         with a fresh replica and their rows exceed `duck_rows + duck_rows_per_chunk × chunks`
         (`duck_rows=None`: never). `connections` bounds the read connections each thread keeps
-        open. `test_mode` (default: `HYPERSQLITE_TEST_MODE`)
-        turns pruning off, so every chunk is read: a check that pruning never drops a row.
+        open. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at most that many
+        scoped rows (more refuse; None, the default: a scoped store refuses the hatch).
+        `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off, so every chunk is read:
+        a check that pruning never drops a row.
         """
         self.engine = tables.Store(path, clock=clock, test_mode=test_mode)
         self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
         self.duck_rows, self.duck_rows_per_chunk = duck_rows, duck_rows_per_chunk
+        if scoped_duck_rows is not None and scoped_duck_rows < 0:
+            raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')
+        self.scoped_duck_rows = scoped_duck_rows
         self.models = []
         self.scope = ()
+        self._owner = True
         try:
             for model in models:
                 self.create(model)
@@ -133,6 +154,33 @@ class Store:
             }
             self.engine.table(info.table).make_hyper(policy['rotate'], stats=info.stats, **extra)
 
+    # -- scope
+
+    def scoped(self, *conditions: Where) -> Store:
+        """The same store, with conditions ANDed into every read and checked on every write.
+
+        A condition holds one model's columns and narrows that model only; conditions add up.
+        Its equalities (`Task.owner == 'ada'`) stamp inserts. A row the scope hides is missing
+        to `get`, `set` and every query. The narrowed store shares the engine: closing it
+        closes nothing.
+        """
+        for condition in conditions:
+            if not isinstance(condition, Where):
+                raise TypeError(f'a scope is a condition, not {type(condition).__name__}')
+            if len(condition.models) != 1:
+                raise TypeError("a scope condition holds one model's columns")
+        narrowed = copy.copy(self)
+        narrowed.scope = (*self.scope, *conditions)
+        narrowed._owner = False
+        return narrowed
+
+    def _scope_of(self, model: type) -> Pred | None:
+        """The model's scope on this store, resolved against the clock (None: unscoped)."""
+        parts = [s.pred for s in self.scope if s.models == {model}]
+        if not parts:
+            return None
+        return resolve(parts[0] if len(parts) == 1 else And(tuple(parts)), self.engine.clock())
+
     # -- reads
 
     def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned:
@@ -153,7 +201,7 @@ class Store:
         return self.plan(query).explain()
 
     def get[M](self, model: type[M], key: Any) -> M | None:
-        """The row with this key, or None."""
+        """The row with this key, or None (also when the scope hides it)."""
         info = info_of(model)
         key_col: Column[Any] = info.expressions[info.key]
         planned = self.plan(Query(model).where(key_col == key).limit(1))
@@ -170,14 +218,28 @@ class Store:
     # -- writes
 
     @overload
-    def insert[M](self, rows: Sequence[M]) -> list[M]: ...
+    def insert[M](self, model: type[M], data: Mapping[str, Any] | msgspec.Struct, /) -> M: ...
     @overload
-    def insert[M](self, rows: M) -> M: ...
-    def insert(self, rows: Any) -> Any:
+    def insert[M](
+        self, model: type[M], data: Sequence[Mapping[str, Any] | msgspec.Struct], /
+    ) -> list[M]: ...
+    @overload
+    def insert[M](self, rows: Sequence[M], /) -> list[M]: ...
+    @overload
+    def insert[M](self, rows: M, /) -> M: ...
+    def insert(self, rows: Any, data: Any = None, /) -> Any:
         """Insert one row, or a list of rows of one model, in one transaction.
 
-        A Hyper row whose id is MINT gets one minted; the rows come back with their ids.
+        `insert(Task, {...})` (or any Struct with the fields named) builds the row: a column left
+        out takes the scope's equality on it, else the model's default. A Hyper row whose id is
+        MINT gets one minted; the rows come back with their ids.
         """
+        if isinstance(rows, type):
+            model = rows
+            single = isinstance(data, Mapping | msgspec.Struct)
+            built = [self._build(model, d) for d in ([data] if single else list(data))]
+            made = self.insert(built)
+            return made[0] if single else made
         single = isinstance(rows, msgspec.Struct)
         batch = [rows] if single else list(rows)
         if not batch:
@@ -205,14 +267,61 @@ class Store:
         made = [model(**values) for values in out]
         return made[0] if single else made
 
+    def _build(self, model: type, data: Mapping[str, Any] | msgspec.Struct) -> Any:
+        """A model row from named values: left-out columns stamped from the scope's equalities,
+        else the model's defaults. A left-out column with no default and no equality refuses."""
+        info = info_of(model)
+        if isinstance(data, msgspec.Struct):
+            values = {f: getattr(data, f) for f in data.__struct_fields__}
+        elif isinstance(data, Mapping):
+            values = dict(data)
+        else:
+            raise TypeError(f'insert({model.__name__}, ...) takes a mapping or a Struct')
+        unknown = set(values) - set(info.columns)
+        if unknown:
+            raise TypeError(f'{model.__name__} has no column {sorted(unknown)[0]!r}')
+        scope = self._scope_of(model)
+        stamps = equalities(scope)
+        scoped = columns(scope)
+        for name, column in info.columns.items():
+            if name in values:
+                continue
+            if name in stamps:
+                values[name] = stamps[name]
+            elif not column.has_default:
+                if name in scoped:
+                    raise ScopeError(
+                        f'{column.qualname} was left out, and the scope ({scope}) is not an '
+                        'equality on it to stamp'
+                    )
+                raise TypeError(f'{model.__name__}: {name!r} was left out and has no default')
+        return model(**values)
+
     def _prepare(self, model: type, values: dict[str, Any]) -> dict[str, Any]:
-        """A row's values before an insert (the scope stamps and checks them, phase 2)."""
+        """A row's values before an insert: on a scoped store, stamped and checked."""
+        scope = self._scope_of(model)
+        if scope is None:
+            return values
+        info = info_of(model)
+        for name, value in equalities(scope).items():
+            if values[name] == value:
+                continue
+            column = info.columns[name]
+            if column.has_default and values[name] == _default_of(model, name):
+                values[name] = value  # left at its default: stamped
+            else:
+                raise ScopeError(f'{column.qualname}={values[name]!r} is out of scope ({scope})')
+        if info.hyper and values[info.key] == MINT and info.key in columns(scope):
+            values[info.key] = new_id(self.engine.clock())  # minted here, to check the scope
+        if not holds(scope, values):
+            raise ScopeError(f'{model.__name__} row is out of scope ({scope})')
         return values
 
     def set[M](self, model: type[M], key: Any, *assigns: Assign, **values: Any) -> M | None:
         """Update one row by key: `set(Task, k, status='done')`, or `Task.status.to('done')`.
 
-        Returns the updated row, or None if no row has the key.
+        Returns the updated row, or None if no row has the key (or the scope hides it). A
+        change that would take the row out of the scope raises ScopeError and changes nothing.
         """
         info = info_of(model)
         changes = self._assignments(model, assigns, values)
@@ -238,11 +347,19 @@ class Store:
         return decoder(model, cols)([row])[0]
 
     def _may_set(self, model: type, key: Any) -> bool:
-        """Whether set() may touch this key (the scope hides rows, phase 2)."""
-        return True
+        """Whether set() may touch this key: not when the scope hides the row."""
+        return self._scope_of(model) is None or self.get(model, key) is not None
 
     def _check_set(self, model: type, stored: Mapping[str, Any]) -> None:
-        """Refuse a change, inside its transaction (the scope, phase 2)."""
+        """Refuse a change that takes the row out of the scope, inside its transaction."""
+        scope = self._scope_of(model)
+        if scope is None:
+            return
+        info = info_of(model)
+        row = decoder(model, list(info.columns.values()))([tuple(stored.values())])[0]
+        values = dict(zip(info.columns, msgspec.structs.astuple(row), strict=True))
+        if not holds(scope, values):
+            raise ScopeError(f'this change takes the row out of scope ({scope})')
 
     def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
         """Set columns on every row a query matches: one transaction per chunk, one after
@@ -250,7 +367,8 @@ class Store:
 
         The first failure stops the call: the chunks before it stay committed and the report
         says which. Assignments are constants, so the same call again changes only the rows
-        not yet changed and finishes the job.
+        not yet changed and finishes the job. On a scoped store only rows in scope change, and
+        a column the scope reads cannot be set.
         """
         model = query.model
         info = info_of(model)
@@ -282,7 +400,13 @@ class Store:
         return report
 
     def _check_set_where(self, model: type, changes: Sequence[Assign]) -> None:
-        """Refuse a bulk change before it starts (the scope, phase 2)."""
+        """Refuse a bulk change to a column the scope reads, before it starts."""
+        scoped = columns(self._scope_of(model))
+        for change in changes:
+            if change.info.name in scoped:
+                raise ScopeError(
+                    f'set_where() cannot change a scoped column ({change.info.qualname})'
+                )
 
     def _assignments(
         self, model: type, assigns: Iterable[Assign], values: Mapping[str, Any]
@@ -304,6 +428,30 @@ class Store:
             raise TypeError('set() needs at least one column')
         return out
 
+    # -- the hatch
+
+    @overload
+    def duck(self, template: Template) -> list[tuple[Any, ...]]: ...
+    @overload
+    def duck[R](self, template: Template, *, into: type[R]) -> list[R]: ...
+    def duck(self, template: Template, *, into: type | None = None) -> list[Any]:
+        """Raw DuckDB SQL as a t-string over pruned, scoped views (see hypersqlite.hatch).
+
+        A scoped store refuses unless made with `scoped_duck_rows`, and refuses past it.
+        """
+        from hypersqlite.hatch import run
+
+        return run(self, template, into)
+
+    # -- async
+
+    @property
+    def aio(self) -> AsyncStore:
+        """The same store, awaitable, with the same names."""
+        from hypersqlite.aio import Store as AsyncStore
+
+        return AsyncStore(self)
+
     # -- upkeep
 
     def maintain(self, *, keep_lease: bool = False) -> dict[str, Any] | None:
@@ -316,12 +464,22 @@ class Store:
     # -- lifetime
 
     def close(self) -> None:
-        """Close the pool, every read connection and the engine."""
-        self.executor.close()
-        self.engine.close()
+        """Close the pool, every read connection and the engine (a scoped store: nothing)."""
+        if self._owner:
+            self.executor.close()
+            self.engine.close()
 
     def __enter__(self) -> Store:
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _default_of(model: type, name: str) -> Any:
+    """A field's default value (msgspec.NODEFAULT when it has none, or a factory makes it)."""
+    fields = model.__struct_fields__  # type: ignore[attr-defined]
+    given = model.__struct_defaults__  # type: ignore[attr-defined]
+    offset = len(fields) - len(given)
+    i = fields.index(name)
+    return given[i - offset] if i >= offset else msgspec.NODEFAULT

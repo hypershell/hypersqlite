@@ -5,19 +5,30 @@
 sealed chunks for analytics.
 
     class Task(Hyper, rotate='@hourly'):
+        owner: Stat[str]
         status: Stat[str]
         exit_code: Col[int | None] = NULL
 
     with Store('data/site', Task) as db:
-        task = db.insert(Task(status='queued'))
+        task = db.insert(Task(owner='ada', status='queued'))
         db.set(Task, task.id, status='done', exit_code=0)
         db.all(Task.where(Task.status == 'done').newest(10))
+        mine = db.scoped(Task.owner == 'ada')     # reads narrowed, writes checked
+        db.duck(t'SELECT median(x) FROM {Task}')  # the hatch: DuckDB SQL as a t-string
+
+`hypersqlite.aio.Store` is the same store with the same names, awaitable.
 
 The typed surface is the interface. The engine beneath it, chunk files
 tracked in index.db, is `hypersqlite.tables`; whether it is public is not ruled.
 """
 
-from hypersqlite.errors import HyperError, IdRangeError, NotExactError, PlanMismatchError
+from hypersqlite.errors import (
+    HyperError,
+    IdRangeError,
+    NotExactError,
+    PlanMismatchError,
+    ScopeError,
+)
 from hypersqlite.expr import (
     Column,
     Where,
@@ -43,5 +54,5 @@ __all__ = [
     'Query', 'Page', 'Column', 'Where', 'Planned', 'SetReport',
     'count', 'sum', 'avg', 'min', 'max', 'median', 'count_distinct', 'quantile',
     'id_floor', 'id_time',
-    'HyperError', 'IdRangeError', 'NotExactError', 'PlanMismatchError',
+    'HyperError', 'IdRangeError', 'NotExactError', 'PlanMismatchError', 'ScopeError',
 ]  # fmt: skip

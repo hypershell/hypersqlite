@@ -5,11 +5,13 @@
 
 A host table (ordinary, in index.db) and a task table (hyper, rotated hourly: four sealed
 chunks and an active one), with invented data and an injected clock. A plain SQLite file, the
-oracle, receives the same writes; every answer is compared with it.
+oracle, receives the same writes; every answer is compared with it. Two of them are run again
+on the awaitable store, `hypersqlite.aio.Store`, which has the same names.
 
     uv run python examples/scenarios.py
 """
 
+import asyncio
 import random
 import sqlite3
 import tempfile
@@ -30,6 +32,7 @@ from hypersqlite import (
     Stat,
     Store,
     Table,
+    aio,
     avg,
     count,
     default,
@@ -206,6 +209,13 @@ def s9_newest(world: World) -> list[Task]:
     return world.db.all(Task.where(Task.status == 'failed').newest(100))
 
 
+# ---------------------------------------------------------------- the same, awaited
+
+
+async def s4_s9_awaited(db: aio.Store, key: uuid.UUID) -> tuple[Task | None, list[Task]]:
+    return await db.get(Task, key), await db.all(Task.where(Task.status == 'failed').newest(100))
+
+
 # ---------------------------------------------------------------- checks
 
 
@@ -265,7 +275,10 @@ def main() -> None:
     ).fetchall()
     assert [t.id for t in s9_newest(world)] == ids(want9)
 
-    print('nine scenarios agree with the oracle')
+    got, newest = asyncio.run(s4_s9_awaited(world.db.aio, key))
+    assert got == row and [t.id for t in newest] == ids(want9)
+
+    print('nine scenarios agree with the oracle (sync and awaited)')
     print(world.db.explain(Task.where(Task.status == 'failed').newest(100)))
     world.close()
 

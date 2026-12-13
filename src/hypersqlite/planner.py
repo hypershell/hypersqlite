@@ -56,7 +56,7 @@ from hypersqlite.errors import NotExactError, ScopeError, TransactionError
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
-from hypersqlite.predicate import And, Pred, row_sql
+from hypersqlite.predicate import And, Pred, row_sql, window
 from hypersqlite.query import Query
 
 if TYPE_CHECKING:
@@ -362,6 +362,18 @@ def _chunks(
     return list(engine_plan.chunks), lambda: engine_plan.considered, engine_plan
 
 
+def _route_refs(
+    store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, refs: Sequence[Any]
+) -> Sequence[Any]:
+    """The chunks the routing rule is applied to: the plan's, or for a role whose scope hides
+    rows (`store.windowed`) the chunks its time window keeps, as its budget counts them. The
+    plan's would move the route, and DuckDB's float sums with it, at a key the role cannot see.
+    """
+    if query.model not in store.windowed or not refs or refs[0] is None:
+        return refs
+    return list(_engine_plan(store, minfo, window(pred, minfo.key)).chunks)
+
+
 def _routed(store: Store, query: Query[Any], refs: Sequence[Any]) -> str:
     """Why a distributive aggregate over these chunks runs in DuckDB, or '' to stay on SQLite.
 
@@ -488,7 +500,8 @@ def _plan_sqlite(
 
     ex: Executor = store.executor
     if query.is_aggregate:
-        routed = _routed(store, query, chunk_refs()) if route else ''
+        decide = _route_refs(store, query, minfo, pred, chunk_refs()) if route else []
+        routed = _routed(store, query, decide) if route else ''
         if routed:
             return _plan_duck(store, query, minfo, pred, planned['engine'], routed=routed)
         groups = [b.col(g) for g in query.groups]
@@ -502,7 +515,10 @@ def _plan_sqlite(
         select = ', '.join(groups + partial_cols)
         group_by = f' GROUP BY {", ".join(groups)}' if groups else ''
         sql = f'SELECT {select} FROM {from_clause}{group_by}'
-        fresh, rest, why = _split(store, query, chunk_refs()) if route else ([], [], '')
+        fresh, rest, why = _split(store, query, decide) if route else ([], [], '')
+        if fresh and decide is not chunk_refs():  # the window decided: the plan's chunks run
+            fresh = [r for r in chunk_refs() if r.fresh and r.rows is not None]
+            rest = [r for r in chunk_refs() if not (r.fresh and r.rows is not None)]
         if fresh and pred is not None and not exact_filter(store.engine.site, minfo.table, pred):
             fresh, rest, why = [], [], ''  # no exact DuckDB form: every chunk on SQLite
         frags = (

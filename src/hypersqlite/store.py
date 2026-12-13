@@ -104,6 +104,7 @@ class Store:
     duck_rows: int | None
     duck_rows_per_chunk: int
     scoped_duck_rows: int | None
+    windowed: frozenset[type]  # models whose aggregate route the time window decides (roles)
     roles: Roles | None
 
     def __init__(
@@ -148,6 +149,7 @@ class Store:
         self.roles = roles
         self.models = []
         self.scope = ()
+        self.windowed = frozenset()
         self._owner = True
         self._block = None
         try:

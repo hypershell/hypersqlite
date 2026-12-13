@@ -28,6 +28,7 @@ __all__ = [
     'normalize',
     'prune_sql',
     'key_range',
+    'window',
     'bounds_sql',
     'row_sql',
     'duckdb_filter',
@@ -315,6 +316,26 @@ def key_range(pred: Pred | None, key: str) -> tuple[bytes | None, bytes | None] 
         if hi is not None and (high is None or hi < high):
             high = hi
     return (low, high) if found else None
+
+
+_MILLIS = (1 << 80) - 1  # a UUIDv7's bits below its milliseconds
+
+
+def window(pred: Pred | None, key: str) -> Pred | None:
+    """The time window a condition keeps: its bounds on the key (top-level ANDs only), widened
+    to whole milliseconds, and nothing else. None: no bound on the key, so every chunk."""
+    found = key_range(pred, key)
+    if found is None:
+        return None
+    low, high = found
+    parts: list[Pred] = []
+    if low is not None:
+        parts.append(Atom(key, '>=', (uuid.UUID(int=as_uuid(low).int & ~_MILLIS),)))
+    if high is not None:
+        parts.append(Atom(key, '<=', (uuid.UUID(int=as_uuid(high).int | _MILLIS),)))
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else And(tuple(parts))
 
 
 def duckdb_key(value: Any) -> Any:

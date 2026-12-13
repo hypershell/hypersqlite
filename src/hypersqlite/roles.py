@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import copy
 import sqlite3
-import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -47,9 +46,8 @@ import msgspec
 
 from hypersqlite.errors import ScopeError
 from hypersqlite.expr import Agg, Assign, Column, Where
-from hypersqlite.ids import as_uuid
 from hypersqlite.model import ColumnInfo, info_of
-from hypersqlite.predicate import And, Atom, Pred, key_range
+from hypersqlite.predicate import Pred, window
 from hypersqlite.query import Query
 from hypersqlite.scope import columns as pred_columns
 from hypersqlite.scope import equalities
@@ -69,7 +67,6 @@ __all__ = [
     'RoleStore',
     'RolePlan',
     'projection',
-    'window',
 ]
 
 
@@ -309,6 +306,8 @@ class RoleStore:
             _check_insert(model, see, condition)  # a callable's condition, now it is known
             conditions.append(condition)
         self._store = store.scoped(*conditions)  # private: its rows are not projected
+        # a scope that hides rows: the route of an aggregate comes from the time window too
+        self._store.windowed = frozenset(m for m in role.models if self._windowed(m))
 
     # -- what the role sees
 
@@ -573,7 +572,7 @@ class Counted:
     considered: int | Callable[[], int]
 
     def value(self, name: str) -> int:
-        found = getattr(self, name)
+        found: int | Callable[[], int] = getattr(self, name)
         return found() if callable(found) else found
 
 
@@ -599,26 +598,6 @@ class RolePlan:
                 'to the millisecond',
             ]
         )
-
-
-_MILLIS = (1 << 80) - 1  # a UUIDv7's bits below its milliseconds
-
-
-def window(pred: Pred | None, key: str) -> Pred | None:
-    """The time window a condition keeps: its bounds on the key (top-level ANDs only), widened
-    to whole milliseconds, and nothing else. None: no bound on the key, so every chunk."""
-    found = key_range(pred, key)
-    if found is None:
-        return None
-    low, high = found
-    parts: list[Pred] = []
-    if low is not None:
-        parts.append(Atom(key, '>=', (uuid.UUID(int=as_uuid(low).int & ~_MILLIS),)))
-    if high is not None:
-        parts.append(Atom(key, '<=', (uuid.UUID(int=as_uuid(high).int | _MILLIS),)))
-    if not parts:
-        return None
-    return parts[0] if len(parts) == 1 else And(tuple(parts))
 
 
 def _live_rows(path: Path) -> int:

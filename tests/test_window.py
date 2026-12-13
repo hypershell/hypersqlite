@@ -6,9 +6,11 @@
 A sealed chunk records its first and last key, and the bounds of its Stat columns, over every
 row it holds, the hidden ones included. A count that followed those bounds would move at a
 hidden row's key or value. The window count follows only the bounds on the key, widened to whole
-milliseconds: a caller learns at most the millisecond of a chunk's first or last row.
+milliseconds: a caller learns at most the millisecond of a chunk's first or last row. The route
+an aggregate takes comes from the same window, since DuckDB's float sums round unlike SQLite's.
 """
 
+import math
 import random
 import re
 import uuid
@@ -17,12 +19,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import jwt
 import pytest
 from litestar import Litestar
 from litestar.testing import TestClient
 from world import Task, World, build
 
+from hypersqlite.expr import count
+from hypersqlite.expr import sum as total
+from hypersqlite.predicate import window
 from hypersqlite.roles import (
     Budget,
     BudgetError,
@@ -32,7 +38,6 @@ from hypersqlite.roles import (
     RoleStore,
     See,
     Who,
-    window,
 )
 from hypersqlite.server import Auth, router
 
@@ -78,13 +83,19 @@ def kept(view: RoleStore, query: Any) -> int:
     return 0
 
 
+def _owner(world: World, key: uuid.UUID) -> str:
+    row = world.db.get(Task, key)
+    assert row is not None
+    return row.owner
+
+
 def hidden_edges(world: World) -> list[uuid.UUID]:
     """The recorded first and last keys of sealed chunks that are rows the role cannot see."""
     edges = []
     for ref in world.db.engine.site.plan('task').chunks:
         if ref.key_min is not None:
             edges += [uuid.UUID(bytes=ref.key_min), uuid.UUID(bytes=ref.key_max)]
-    found = [e for e in edges if world.db.get(Task, e).owner != ME]
+    found = [e for e in edges if _owner(world, e) != ME]
     assert found
     return found
 
@@ -207,3 +218,75 @@ def test_over_http_after_and_a_stat_column_answer_alike(world: World) -> None:
             for v in ('', 'a', 'failed', 'queued', 'zzzz'):
                 found = client.get('/task', params={'status': v}, headers=head)
                 assert (found.status_code, found.text) == (whole.status_code, whole.text)
+
+
+def _planted(world: World) -> uuid.UUID:
+    """One row of the role's in each sealed chunk, with a duration a DuckDB float sum rounds
+    unlike an exact one; the role's other rows given away. The first chunk's last key, hidden."""
+    db = world.db
+    sealed = [r for r in db.engine.site.plan('task').chunks if r.key_min is not None]
+    found = []
+    for ref in sealed:
+        low, high = uuid.UUID(bytes=ref.key_min), uuid.UUID(bytes=ref.key_max)
+        found.append(db.all(Task.where((Task.id >= low) & (Task.id <= high) & (Task.owner == ME))))
+    duck = duckdb.connect()
+    duck.execute('SET threads = 1')
+    rng = random.Random(1)
+    choices = [1.0, -1.0, 1e100, -1e100, 1e16, -1e16, 0.1, 3.3, 2.0**53]
+    while True:
+        values = [rng.choice(choices) * rng.random() for _ in sealed]
+        values[0] = 0.0
+        summed = duck.execute('SELECT fsum(x) FROM (SELECT unnest(?) AS x)', [values[1:]])
+        if summed.fetchone()[0] != math.fsum(values[1:]):  # type: ignore[index]
+            break
+    for rows, value in zip(found, values, strict=True):
+        db.set(Task, rows[0].id, duration=value)
+        for row in rows[1:]:
+            db.set(Task, row.id, owner='zed')
+    world.clock.advance(hours=1)
+    db.engine.maintain()
+    db.duck(t'SELECT count(*) FROM {Task}')  # the replicas, fresh again
+    edge = uuid.UUID(bytes=sealed[0].key_max)
+    assert _owner(world, edge) != ME
+    return edge
+
+
+def test_the_route_comes_from_the_window(tmp_path: Path) -> None:
+    """On one worker, every key in a hidden edge's millisecond gives the same aggregate to the
+    last bit, at every routing bar. From the plan's own chunks the route, and the sum, would
+    move at the edge."""
+    made = build(tmp_path, hours=8, per_hour=40)
+    try:
+        if made.db.engine.test_mode:
+            pytest.skip('test mode keeps every chunk')
+        made.db.executor.workers = 1
+        made.db.roles = ROLES
+        made.db.members.add(ISSUER, ME, 'owner')
+        edge = _planted(made)
+        role = view(made, 'owner')
+        keys = same_millisecond(edge, random.Random(7))
+        moved = []
+        for bar in range(0, 400, 10):
+            role._store.duck_rows, role._store.duck_rows_per_chunk = bar, 0
+            for where in (lambda k: Task.id > k, lambda k: Task.id >= k):
+                answers = {
+                    tuple(
+                        sorted(
+                            role.all(Task.where(where(k)).agg(n=count(), s=total(Task.duration)))[
+                                0
+                            ].items()
+                        )
+                    )
+                    for k in keys
+                }
+                assert len(answers) == 1, (bar, answers)
+            role._store.windowed = frozenset()  # the plan's own chunks decide, as before
+            before, at = uuid.UUID(int=edge.int - 1), edge
+            plain = [
+                role.all(Task.where(Task.id > k).agg(s=total(Task.duration))) for k in (before, at)
+            ]
+            moved.append(plain[0] != plain[1])
+            role._store.windowed = frozenset({Task})
+        assert any(moved)  # without the window the answer moves at the hidden key
+    finally:
+        made.close()

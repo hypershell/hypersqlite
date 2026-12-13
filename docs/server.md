@@ -69,6 +69,7 @@ ROLES = Roles(
                 where=lambda who: Task.owner == who.sub,
                 update={Task.status, Task.duration},
                 insert={Task.command},
+                delete=True,
             )
         }
     ),
@@ -89,6 +90,7 @@ to it.
 | `where=` | a condition, or a function from the identity (`who`) to one. It is ANDed into every read, and every write is checked against it (a scope) | every row |
 | `update=` | the columns the role may `set` (only columns it reads, never the key) | none |
 | `insert=` | the columns the role may give on insert. Any other column takes the scope's equality (`Task.owner == who.sub` stamps the owner) or the model's default. With a scope that reads a column other than the key, the key is not among them and must be one the library mints (`Key[UUID] = MINT`, as every `Hyper` model's is): a TypeError when the role is made, or when `as_role` applies a scope that is a function | none: no inserts |
+| `delete=` | whether the role may delete rows in its scope | False |
 
 `See()` alone is every row and column, read only.
 
@@ -165,8 +167,13 @@ view.set(Task, key, owner='grace')  # ScopeError: owner is not a column the role
 ```
 
 `as_role` returns a `RoleStore` with the store's names: `all`, `first`, `get`, `plan`,
-`explain`, `insert`, `insert_many`, `set`, `set_where`, `transaction()` (a block with the
-role applied to every call in it), and `schema()` (what the role reads and changes). For a role
+`explain`, `insert`, `insert_many`, `set`, `set_many`, `set_where`, `delete`, `delete_many`,
+`delete_where`, `transaction()` (a block with the role applied to every call in it), and
+`schema()` (what the role reads and changes). The deletes need `delete=True`, else a
+`ScopeError`. A key the scope hides is a key with no row: `delete` says no row went, and
+`set_many` and `delete_many` list it in the report's `missing`. The budget counts `set_where`
+and `delete_where` as it counts their query, and `set_many` and `delete_many` as the query for
+their keys; `get`, `set` and `delete`, by one key, are not counted. For a role
 with a row scope, `plan()` returns a `RolePlan` (above). It has
 no hatch, because raw SQL could read a hidden column. The caller vouches for `who` and for its
 holding the role: `as_role` does not read the membership table, and the Server checks both.
@@ -185,7 +192,8 @@ For each model the roles name, the router serves these routes for the caller's a
 | `GET /{table}/{key}` | the row with this key | 200, or 404 when it is missing or the role's scope hides it |
 | `POST /{table}` | insert a JSON object (`insert`), or a list of them in one transaction (`insert_many`) | 201, with the rows as stored; 409 when a key is taken |
 | `PATCH /{table}/{key}` | set columns from a JSON object | 200 with the row, or 404 |
-| `GET /_schema` | the active role, and for each model it sees: its table, key, columns (name, type, nullable), what it may update and insert, and its budget | 200 |
+| `DELETE /{table}/{key}` | delete the row | 204, or 404 when it is missing or the role's scope hides it; 403 without the role's delete grant |
+| `GET /_schema` | the active role, and for each model it sees: its table, key, columns (name, type, nullable), what it may update and insert, whether it may delete, and its budget | 200 |
 
 **Search.** The query string is the filter:
 

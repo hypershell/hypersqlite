@@ -22,7 +22,8 @@
   always read). `where=` is a condition, or a function from the identity to one: ANDed into every
   read and checked on every write (a scope). `update=` names the columns the role may set, and
   `insert=` the columns it may give when it inserts (any other column takes the scope's
-  equality or the model's default); both are empty by default.
+  equality or the model's default); both are empty by default. `delete=True` lets it delete
+  rows in its scope.
 - A role whose scope reads a column other than the key inserts only with a key the library
   mints (`Key[UUID] = MINT`), and may not give the key: a key it chose could meet a row it
   cannot see, and the refusal would tell it that row exists.
@@ -93,6 +94,7 @@ class See:
     where: Condition = None
     update: frozenset[Column[Any]] = frozenset()
     insert: frozenset[Column[Any]] = frozenset()
+    delete: bool = False
 
     def __init__(
         self,
@@ -101,11 +103,15 @@ class See:
         where: Condition = None,
         update: Iterable[Column[Any]] = (),
         insert: Iterable[Column[Any]] = (),
+        delete: bool = False,
     ) -> None:
+        if not isinstance(delete, bool):
+            raise TypeError(f'See(delete=...) is True or False, not {delete!r}')
         object.__setattr__(self, 'columns', None if columns is None else frozenset(columns))
         object.__setattr__(self, 'where', where)
         object.__setattr__(self, 'update', frozenset(update))
         object.__setattr__(self, 'insert', frozenset(insert))
+        object.__setattr__(self, 'delete', delete)
 
     def condition(self, who: Who) -> Where | None:
         """The scope for this identity."""
@@ -325,8 +331,8 @@ class RoleStore:
         return projection(model, self.readable(model))
 
     def schema(self) -> dict[str, Any]:
-        """Per model the role sees: its table, key, columns (name, type, nullable), and which
-        it may update and give on insert."""
+        """Per model the role sees: its table, key, columns (name, type, nullable), which it
+        may update and give on insert, whether it may delete, and its budget."""
         out: dict[str, Any] = {}
         for model, see in self.role.models.items():
             info = info_of(model)
@@ -343,6 +349,7 @@ class RoleStore:
                 ],
                 'update': sorted(c.info.name for c in see.update),
                 'insert': sorted(c.info.name for c in see.insert),
+                'delete': see.delete,
                 'budget': {
                     k: v
                     for k, v in vars(self.role.budget).items()
@@ -552,6 +559,51 @@ class RoleStore:
         checked = self._check(query)
         self._budget(checked)
         return self._store.set_where(query, *assigns, **values)
+
+    def set_many(
+        self, model: type, changes: Mapping[Any, Mapping[str, Any] | Sequence[Assign]]
+    ) -> WriteReport:
+        """Set each row's own columns, by key, as `set` checks each; the budget counts the
+        query for those keys. A key the scope hides is `missing`, as a key with no row."""
+        for values in changes.values():
+            if isinstance(values, Mapping):
+                self._updates(model, (), values)
+            elif isinstance(values, Sequence) and not isinstance(values, str):
+                self._updates(model, [a for a in values if isinstance(a, Assign)], {})
+        self._budget_keys(model, list(changes))
+        return self._store.set_many(model, changes)
+
+    def delete(self, model: type, key: Any) -> bool:
+        """Delete one row in scope, where the role's See grants deletes; False for a key with
+        no row or one the scope hides. Not counted against the budget, as `get` is not."""
+        self._may_delete(model)
+        return self._store.delete(model, key)
+
+    def delete_many(self, model: type, keys: Iterable[Any]) -> WriteReport:
+        """Delete the rows in scope with these keys; the budget counts the query for them."""
+        self._may_delete(model)
+        given = list(keys)
+        self._budget_keys(model, given)
+        return self._store.delete_many(model, given)
+
+    def delete_where(self, query: Query[Any], *, all: bool = False) -> WriteReport:
+        """Delete the rows in scope a plain `where()` query matches; counted as `set_where`."""
+        self._may_delete(query.model)
+        checked = self._check(query)
+        self._budget(checked)
+        return self._store.delete_where(query, all=all)
+
+    def _may_delete(self, model: type) -> None:
+        if not self.see(model).delete:
+            raise ScopeError(f'role {self.name!r} may not delete from {model.__name__}')
+
+    def _budget_keys(self, model: type, keys: list[Any]) -> None:
+        """A keyed bulk call's budget: the query for those keys, counted as any query."""
+        if not keys or self.role.budget == Budget():
+            return
+        info = info_of(model)
+        column: Any = info.expressions[info.key]
+        self._budget(self._check(model.where(column.isin(keys))))  # type: ignore[attr-defined]
 
     def duck(self, *args: Any, **kwargs: Any) -> Any:
         raise ScopeError(f'role {self.name!r}: no hatch, since raw SQL could read hidden columns')

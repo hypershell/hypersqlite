@@ -17,6 +17,7 @@ Generated routes, per model the roles name, for the active role:
 - `GET /{table}/{key}`: the row (200), or 404 when it is missing or the scope hides it.
 - `POST /{table}`: insert a JSON object, or a list of them (201; 409 when a key is taken).
 - `PATCH /{table}/{key}`: set columns from a JSON object (200), or 404.
+- `DELETE /{table}/{key}`: delete the row (204), or 404; 403 without the role's delete grant.
 - `GET /_schema`: what the active role reads and changes (200).
 
 Rows stream as NDJSON, or MessagePack when the request accepts `application/msgpack`; a search
@@ -47,6 +48,7 @@ import msgspec
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from litestar import Request, Response, Router, get, patch, post
+from litestar import delete as delete_route
 from litestar.config.app import AppConfig
 from litestar.di import Dependency, Provide
 from litestar.exceptions import (
@@ -555,7 +557,15 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
             raise NotFoundException(f'no {model.__name__} {key}')
         return _one(request, row)
 
-    return [search, fetch, create, change]
+    @delete_route(f'/{table}/{{key:str}}', operation_id=f'delete_{name}', status_code=204)
+    async def remove(request: Request[Any, Any, Any], key: Annotated[str, PathParameter()]) -> None:
+        view = await gate.aview(request)
+        view._may_delete(model)  # 403 before the key is read
+        went = await asyncio.to_thread(view.delete, model, _key(model, key))
+        if not went:
+            raise NotFoundException(f'no {model.__name__} {key}')
+
+    return [search, fetch, create, change, remove]
 
 
 def _refused(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

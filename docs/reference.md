@@ -250,12 +250,12 @@ with`). `sync` is the store beneath.
 ### Roles
 
 `Roles(default=None, **roles)` names the application's roles. `Role(models, budget=Budget())`
-maps each model to a `See(columns=None, where=None, update=(), insert=())`. `Budget(chunks=None,
+maps each model to a `See(columns=None, where=None, update=(), insert=(), delete=False)`. `Budget(chunks=None,
 rows=None, bytes=None)` bounds a query's kept chunks, rows and bytes; for a role whose scope reads
 a column other than the key they are counted on the query's time window, the bounds on the key
 widened to whole milliseconds. `Who(iss, sub, claims={})` is a verified
 identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `insert_many`,
-`set`, `set_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
+`set`, `set_many`, `set_where`, `delete`, `delete_many`, `delete_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
 projection Struct). For a role with a row scope, `plan()` returns a `RolePlan` (in `hypersqlite.roles`):
 `query`, `operator`, `predicate`, `windowed`, `run()` and `explain()`, with no chunk ids, files,
 bounds or route. What a role can and cannot learn is in [server.md](server.md). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and

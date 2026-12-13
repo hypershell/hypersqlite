@@ -56,12 +56,20 @@ DUCK_TYPES = {
 def duckdb_connect(
     extension_directory: str | os.PathLike[str] | None = None,
     temp_directory: str | os.PathLike[str] | None = None,
+    threads: int | None = None,
 ) -> duckdb.DuckDBPyConnection:
-    """An in-memory DuckDB connection that never installs or autoloads an extension."""
+    """An in-memory DuckDB connection that never installs or autoloads an extension.
+
+    `threads` caps DuckDB's own threads (None: DuckDB's default, one per core).
+    """
     config: dict[str, Any] = {
         'autoinstall_known_extensions': False,
         'autoload_known_extensions': False,
     }
+    if threads is not None:
+        if threads < 1:
+            raise ValueError(f'threads must be at least 1, not {threads}')
+        config['threads'] = threads
     if extension_directory is not None:
         config['extension_directory'] = str(extension_directory)
     if temp_directory is not None:

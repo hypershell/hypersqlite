@@ -105,22 +105,34 @@ short for `Model.where().newest(n)`. Each method returns a new query.
 ## Store
 
 ```python
-Store(path, *models, clock=None, workers=4, parallel_after=1, connections=64, test_mode=None)
+Store(
+    path,
+    *models,
+    clock=None,
+    workers=4,
+    parallel_rows=10_000,
+    duck_rows=250_000,
+    duck_rows_per_chunk=4_000,
+    connections=64,
+    test_mode=None,
+)
 ```
 
 Opens (or creates) the site at `path` and creates what is missing for each model: the table,
 the hyper policy, the stats and the indexes. `clock` (a callable returning an aware datetime)
-replaces the wall clock for rotation, ids and windows. `workers` is the largest pool partial
-aggregates may use, and `parallel_after` the number of chunks a plan must exceed before they use
-it. `connections` bounds the read connections each thread keeps. `test_mode` (default:
-`HYPERSQLITE_TEST_MODE`) turns pruning off.
+replaces the wall clock for rotation, ids and windows. `workers` is the most threads a query
+uses: the pool for partial aggregates, which runs when a plan keeps two or more chunks averaging
+`parallel_rows` rows, and DuckDB's own threads. A distributive aggregate runs in DuckDB when
+every chunk it keeps is sealed with a fresh replica and their rows exceed `duck_rows +
+duck_rows_per_chunk × chunks`; `duck_rows=None` turns that off. `connections` bounds the read
+connections each thread keeps. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 
 | Call | Returns |
 |---|---|
 | `db.get(Model, key)` | the row, or None |
 | `db.all(query, engine=None)` | `list[R]`; `engine='duckdb'` forces the DuckDB route, `'sqlite'` refuses a whole-query aggregate |
 | `db.first(query)` | `R \| None`; reading stops at the first row |
-| `db.plan(query)` | a `Planned`: `route`, `schedule`, `fragments`, `predicate`, `explain()` |
+| `db.plan(query)` | a `Planned`: `route`, `schedule`, `fragments`, `predicate`, `routed` (why it went to DuckDB), `explain()` |
 | `db.explain(query)` | the route, the schedule, the predicate and the chunks kept |
 | `db.insert(row)`, `db.insert(rows)` | the row or rows back, MINT keys minted; one transaction |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
@@ -140,10 +152,12 @@ and `complete` (nothing failed).
 | rows, ordered | same SQL, ORDER BY | k-way merge | calling thread |
 | newest(n) | top n by key | first n by key | calling thread, newest first, stops early |
 | get(key) | point lookup | first hit | calling thread, newest chunk first |
-| count, sum, min, max, avg | partials | reduce | the pool past `parallel_after` chunks, else the calling thread |
+| count, sum, min, max, avg | partials | reduce | the pool for 2+ chunks averaging `parallel_rows`, else the calling thread; DuckDB past the routing rule |
 | group | partial groups | merge by group | as above |
 | join to an ordinary table | join, `index.db` attached | concatenate | calling thread |
 | median, count_distinct, quantile | none | none | the whole query in DuckDB |
+
+DuckDB runs with `workers` threads, on the planner's route as everywhere else.
 
 ## Errors
 

@@ -32,12 +32,12 @@ from typing import Any
 from hypersqlite.chunk import chunk_uri
 from hypersqlite.ids import register_functions
 
-__all__ = ['Fragment', 'Executor', 'WORKERS', 'PARALLEL_AFTER', 'CONNECTIONS']
+__all__ = ['Fragment', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS']
 
 type Decode = Callable[[list[tuple]], list[Any]]
 
-WORKERS = 4  # the largest pool a store may use for partial aggregates
-PARALLEL_AFTER = 1  # the pool runs only when a plan keeps more chunks than this (E20)
+WORKERS = 4  # the largest pool a store may use: partial aggregates, and DuckDB's threads
+PARALLEL_ROWS = 10_000  # the pool runs when 2+ chunks average at least this many rows (E20)
 CONNECTIONS = 64  # read connections kept open per thread
 
 
@@ -52,6 +52,7 @@ class Fragment:
     upper: bytes | None = None  # the chunk's recorded newest key, when sealed and clean
     index: Path | None = None  # index.db, attached read-only as idx (joins to ordinary tables)
     reach: bytes | None = None  # from Site.walk: no fragment after this one holds a newer key
+    rows: int | None = None  # the chunk's recorded rows, when sealed (None while live)
     decode: Decode | None = field(default=None, compare=False)  # rows to values; None: tuples
 
 
@@ -80,7 +81,7 @@ class Executor:
         self,
         workers: int = WORKERS,
         *,
-        parallel_after: int = PARALLEL_AFTER,
+        parallel_rows: int = PARALLEL_ROWS,
         connections: int = CONNECTIONS,
     ) -> None:
         if workers < 1:
@@ -88,7 +89,7 @@ class Executor:
         if connections < 1:
             raise ValueError(f'connections must be at least 1, not {connections}')
         self.workers = workers
-        self.parallel_after = parallel_after
+        self.parallel_rows = parallel_rows
         self.connections = connections
         self._pool: ThreadPoolExecutor | None = None
         self._local = threading.local()
@@ -163,8 +164,15 @@ class Executor:
         return out[:limit]
 
     def parallel(self, fragments: Sequence[Fragment]) -> bool:
-        """Whether partials over these fragments run on the pool (the thread rule)."""
-        return self.workers > 1 and len(fragments) > self.parallel_after
+        """Whether partials over these fragments run on the pool (the thread rule).
+
+        Two or more fragments whose chunks average `parallel_rows` rows or more. The average is
+        over chunks with recorded rows (sealed ones); a plan of live chunks alone stays in order.
+        """
+        if self.workers < 2 or len(fragments) < 2:
+            return False
+        known = [f.rows for f in fragments if f.rows is not None]
+        return bool(known) and sum(known) >= self.parallel_rows * len(known)
 
     def partials(self, fragments: Sequence[Fragment]) -> list[list[Any]]:
         """Every fragment of an aggregate; on the pool past the threshold. In fragment order."""

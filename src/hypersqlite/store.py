@@ -11,7 +11,9 @@
     db.set_where(Task.where(Task.status == 'queued'), status='cancelled')
 
 Reads, lookups and writes run in the calling thread. The pool (`workers`, at most) runs only the
-per-chunk partials of an aggregate whose plan keeps more than `parallel_after` chunks.
+per-chunk partials of an aggregate whose plan keeps two or more chunks averaging `parallel_rows`
+rows. A distributive aggregate over sealed chunks with fresh replicas holding more than
+`duck_rows + duck_rows_per_chunk × chunks` rows runs in DuckDB, its threads capped at `workers`.
 """
 
 from __future__ import annotations
@@ -27,14 +29,17 @@ import msgspec
 
 from hypersqlite import tables
 from hypersqlite.catalog import quote
-from hypersqlite.execute import CONNECTIONS, PARALLEL_AFTER, WORKERS, Executor, Fragment
+from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where
 from hypersqlite.model import MINT, ColumnInfo, info_of
 from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import row_sql
 from hypersqlite.query import Query
 
-__all__ = ['Store', 'SetReport']
+__all__ = ['Store', 'SetReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
+
+DUCK_ROWS = 250_000  # the routing rule's fixed part (E20, E21)
+DUCK_ROWS_PER_CHUNK = 4_000  # and its part per chunk kept
 
 
 @dataclass
@@ -72,6 +77,8 @@ class Store:
     executor: Executor
     models: list[type]
     scope: tuple[Where, ...]
+    duck_rows: int | None
+    duck_rows_per_chunk: int
 
     def __init__(
         self,
@@ -79,19 +86,25 @@ class Store:
         *models: type,
         clock: Callable[[], datetime] | None = None,
         workers: int = WORKERS,
-        parallel_after: int = PARALLEL_AFTER,
+        parallel_rows: int = PARALLEL_ROWS,
+        duck_rows: int | None = DUCK_ROWS,
+        duck_rows_per_chunk: int = DUCK_ROWS_PER_CHUNK,
         connections: int = CONNECTIONS,
         test_mode: bool | None = None,
     ) -> None:
         """Open (or create) the site at `path`, and create each model's table if missing.
 
-        `workers` is the largest pool partial aggregates may use, and `parallel_after` the
-        number of chunks a plan must exceed before they do. `connections` bounds the read
-        connections each thread keeps open. `test_mode` (default: `HYPERSQLITE_TEST_MODE`)
+        `workers` is the most threads a query may use: the pool for partial aggregates, which
+        runs when a plan keeps two or more chunks averaging `parallel_rows` rows, and DuckDB's
+        own threads. A distributive aggregate runs in DuckDB when every chunk it keeps is sealed
+        with a fresh replica and their rows exceed `duck_rows + duck_rows_per_chunk × chunks`
+        (`duck_rows=None`: never). `connections` bounds the read connections each thread keeps
+        open. `test_mode` (default: `HYPERSQLITE_TEST_MODE`)
         turns pruning off, so every chunk is read: a check that pruning never drops a row.
         """
         self.engine = tables.Store(path, clock=clock, test_mode=test_mode)
-        self.executor = Executor(workers, parallel_after=parallel_after, connections=connections)
+        self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
+        self.duck_rows, self.duck_rows_per_chunk = duck_rows, duck_rows_per_chunk
         self.models = []
         self.scope = ()
         try:

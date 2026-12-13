@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The typed surface: reads and writes against an oracle, the thread rule, connections, the
-integer-overflow rerun, bulk sets that stop and resume, and startswith."""
+"""The typed surface: reads and writes against an oracle, the thread rule, routing by rows,
+DuckDB's thread cap, connections, the integer-overflow rerun, bulk sets that stop and resume,
+and startswith."""
 
 import gc
 import random
 import threading
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -17,8 +19,11 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from world import Clock, Host, StatusStats, Task, World, build
 
-from hypersqlite import Col, Hyper, Stat, Store, avg, count, id_floor, max, min, sum
+from hypersqlite import Col, Hyper, Stat, Store, avg, count, id_floor, max, min, planner, sum
+from hypersqlite.duck import DuckSession
+from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import after_prefix
+from hypersqlite.replica import duckdb_connect
 
 
 @pytest.fixture
@@ -99,27 +104,121 @@ def test_only_partial_aggregates_use_the_pool(world: World) -> None:
         return fetch(fragment)
 
     db.executor.fetch = recording  # type: ignore[method-assign]
+    db.executor.parallel_rows = 10  # the world's chunks hold 40 rows each
     db.all(Task.where(Task.status == 'failed').order(Task.id))
     db.all(Task.where(Task.status == 'failed').newest(5))
     db.get(Task, db.all(Task.where().oldest(1))[0].id)
     assert seen == {threading.current_thread().name}
     assert db.executor._pool is None
     planned = db.plan(Task.where().agg(n=count()))
-    assert len(planned.fragments) > db.executor.parallel_after
+    assert len(planned.fragments) >= 2
     assert planned.schedule == f'pool of {db.executor.workers}'
     db.all(Task.where().agg(n=count()))
     assert any(name.startswith('hsq-partial') for name in seen)
 
 
-def test_a_plan_at_the_threshold_stays_in_the_calling_thread(tmp_path: Path) -> None:
+def test_small_chunks_stay_in_the_calling_thread(tmp_path: Path) -> None:
     made = build(tmp_path, hours=2, per_hour=10)
     try:
-        made.db.executor.parallel_after = 99
+        assert made.db.executor.parallel_rows == 10_000
         assert made.db.plan(Task.where().agg(n=count())).schedule == 'in order'
         made.db.all(Task.where().agg(n=count()))
         assert made.db.executor._pool is None
     finally:
         made.close()
+
+
+def test_the_pool_triggers_on_rows_per_chunk() -> None:
+    ex = Executor(4, parallel_rows=10_000)
+
+    def frags(*rows: int | None) -> list[Fragment]:
+        return [Fragment(None, Path('x'), '', rows=n) for n in rows]
+
+    assert not ex.parallel(frags(50_000))  # one chunk
+    assert ex.parallel(frags(10_000, 10_000))
+    assert not ex.parallel(frags(10_000, 9_998))  # averaging under the trigger
+    assert ex.parallel(frags(15_000, 5_000, None))  # a live chunk does not count in the average
+    assert not ex.parallel(frags(None, None))  # live chunks alone: unknown, in order
+    assert not Executor(1, parallel_rows=1).parallel(frags(10, 10))
+
+
+# ---------------------------------------------------------------- routing and DuckDB's threads
+
+
+def _sealed_only(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plans keep sealed chunks only (a window that ends before the live chunk), with fresh
+    replicas: the case the routing rule names."""
+    site = world.db.engine.site
+    for ref in site.plan('task').chunks:
+        if ref.state == 'sealed':
+            site.refresh('task', ref.id)
+    plan = site.plan
+
+    def sealed(*args, **kwargs):  # type: ignore[no-untyped-def]
+        found = plan(*args, **kwargs)
+        return replace(found, chunks=[c for c in found.chunks if c.state == 'sealed'])
+
+    monkeypatch.setattr(site, 'plan', sealed)
+
+
+def test_a_large_aggregate_over_fresh_replicas_routes_to_duckdb(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = world.db
+    query = Task.where().group(Task.status).agg(n=count(), mean=avg(Task.duration))
+    _sealed_only(world, monkeypatch)
+    want = db.all(query, engine='sqlite')
+    assert db.plan(query).route == 'sqlite'  # 160 rows: under the defaults
+    db.duck_rows, db.duck_rows_per_chunk = 100, 10  # 160 rows in 4 chunks: over 140
+    planned = db.plan(query)
+    assert planned.route == 'duckdb'
+    assert planned.routed == '160 rows in 4 fresh replicas, over 140'
+    assert 'routed: 160 rows' in planned.explain()
+    got = planned.run()
+    assert [(r['status'], r['n']) for r in got] == [(r['status'], r['n']) for r in want]
+    db.duck_rows_per_chunk = 15  # over 160: SQLite
+    assert db.plan(query).route == 'sqlite'
+    db.duck_rows_per_chunk = 10
+    assert db.plan(query, engine='sqlite').route == 'sqlite'  # forced
+    db.duck_rows = None  # off
+    assert db.plan(query).route == 'sqlite'
+
+
+def test_live_dirty_or_stale_chunks_keep_an_aggregate_on_sqlite(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = world.db
+    db.duck_rows, db.duck_rows_per_chunk = 0, 0
+    query = Task.where().agg(n=count())
+    assert db.plan(query).route == 'sqlite'  # the active chunk is kept
+    _sealed_only(world, monkeypatch)
+    assert db.plan(query).route == 'duckdb'
+    oldest = db.all(Task.where().oldest(1))[0]
+    db.set(Task, oldest.id, status='stale')  # a write cycle: its replica is stale
+    assert db.plan(query).route == 'sqlite'
+    assert db.plan(Task.where().join(Host).agg(n=count())).route == 'sqlite'  # a join stays
+
+
+def test_duckdb_runs_under_the_store_thread_maximum(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with duckdb_connect(threads=2) as conn:
+        assert conn.execute("SELECT current_setting('threads')").fetchone() == (2,)
+    with pytest.raises(ValueError):
+        duckdb_connect(threads=0)
+    seen: list[int] = []
+
+    class Recording(DuckSession):
+        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            super().__init__(*args, **kwargs)
+            seen.append(self.connection.execute("SELECT current_setting('threads')").fetchone()[0])
+
+    monkeypatch.setattr(planner, 'DuckSession', Recording)
+    world.db.executor.workers = 3
+    planned = world.db.plan(Task.where().agg(n=count()), engine='duckdb')
+    assert planned.schedule == 'one statement, 3 threads'
+    planned.run()
+    assert seen == [3]
 
 
 def test_read_connections_are_bounded_and_close_with_their_thread(tmp_path: Path) -> None:

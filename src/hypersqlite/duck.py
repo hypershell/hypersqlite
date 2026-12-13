@@ -20,6 +20,8 @@ table, so `SELECT sum(x) FROM results` needs no `read_parquet()`:
   index.db in a process that holds it through sqlite3, E2).
 - Each replica is a consistent read of its chunk; a session is not one point in time across
   chunks, as with plans.
+- `threads` caps DuckDB's threads and the pool that builds the session's sources (None:
+  DuckDB's default, and `WORKERS` builders).
 """
 
 from __future__ import annotations
@@ -102,13 +104,16 @@ class DuckSession:
         live: bool = True,
         tables: Iterable[str] = (),
         workers: int = WORKERS,
+        threads: int | None = None,
     ) -> None:
         self.site, self.live = site, live
+        if threads is not None:
+            workers = min(workers, threads)
         self.tmp = site.path / f'.tmp-{uuid.uuid7()}'
         self.sources: list[Source] = []
         self.filters: dict[str, str] = {}
         self.copied: dict[str, int] = {}
-        self.connection = duckdb_connect(site.extension_directory)
+        self.connection = duckdb_connect(site.extension_directory, threads=threads)
         try:
             for plan in plans:  # refuse an inexact predicate before building anything
                 info = site.info(plan.table)

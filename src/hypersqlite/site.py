@@ -275,6 +275,7 @@ class ChunkRef:
     key_min: bytes | None
     key_max: bytes | None
     reach: bytes | None = None  # set by walk() on sealed chunks: see Site.walk
+    rows: int | None = None  # recorded when the chunk seals (None while live)
 
     @property
     def path(self) -> Path:
@@ -1142,7 +1143,7 @@ class Site:
         return sql, params, [rows[key] for key in sorted(rows)]
 
     def _ref(self, table: str, row: tuple[Any, ...]) -> ChunkRef:
-        chunk_id, state, dirty, version, replica, key_min, key_max = row
+        chunk_id, state, dirty, version, replica, key_min, key_max, rows = row
         known = state == 'sealed' and not dirty
         return ChunkRef(
             self,
@@ -1154,11 +1155,12 @@ class Site:
             replica,
             key_min if known else None,
             key_max if known else None,
+            rows=rows if state == 'sealed' else None,
         )
 
     def _ref_columns(self, info: HyperInfo) -> str:
         low, high = (quote(column) for column in bound_columns(info.key)[:2])
-        return f'id, state, dirty, version, replica, {low}, {high}'
+        return f'id, state, dirty, version, replica, {low}, {high}, rows'
 
     def plan(self, table: str, predicate: Pred | None = None, *, prune: bool = True) -> Plan:
         """The chunks that may hold rows matching a predicate, ordered by chunk id."""
@@ -1292,7 +1294,7 @@ class Site:
                 'registration': registration(info),
             }
             with closing(self._duckdb()) as duck:
-                _rows, route = convert(
+                replica_rows, route = convert(
                     duck, copy, info, target, metadata, extension=self.use_extension
                 )
         finally:
@@ -1305,9 +1307,10 @@ class Site:
             ).fetchone() or (None,)
             sets, params = _bounds_update(info, exact or {})
             recorded = self.index.execute(
-                f'UPDATE {name} SET replica = ?, replicated = ?{", " + sets if sets else ""} '
+                f'UPDATE {name} SET replica = ?, replicated = ?, rows = ?'
+                f'{", " + sets if sets else ""} '
                 "WHERE id = ? AND version = ? AND state = 'sealed' AND dirty = 0",
-                (version, format_time(now), *params, chunk_id.bytes, version),
+                (version, format_time(now), replica_rows, *params, chunk_id.bytes, version),
             )
             if recorded.rowcount == 1 and previous is not None and previous != version:
                 old = replica_path(self.path, table, chunk_id, previous)

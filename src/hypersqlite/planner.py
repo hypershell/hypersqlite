@@ -16,18 +16,22 @@
    | rows, ordered, limit | top N | k-way merge, first N | in order, calling thread |
    | newest(n) | top N by key | first N by key | newest chunk first, stop early |
    | get(key) | point lookup | first hit | newest chunk first, stop |
-   | count, sum, min, max, avg | partials (avg as sum and count) | reduce | pool past threshold |
-   | group | partial groups | merge by group key | pool past threshold |
+   | count, sum, min, max, avg | partials (avg as sum and count) | reduce | pool on rows |
+   | group | partial groups | merge by group key | pool on rows |
    | join to an ordinary table | join, index.db attached | concatenate | in order, calling thread |
    | median, count_distinct, quantile | none | none | whole query in DuckDB |
 
 4. Route: SQLite fragments on the chunk files, or the whole query in DuckDB over the chunks'
-   Parquet replicas (`engine='duckdb'` forces it, for the oracle). The only automatic DuckDB
-   route is an aggregate with no per-chunk part; an integer sum that overflows in a SQLite
-   partial is run again in DuckDB, whose sum is exact (HUGEINT).
+   Parquet replicas (`engine='duckdb'` forces it, for the oracle). Median, count_distinct and
+   quantile always run in DuckDB. A distributive aggregate runs there when every chunk it keeps
+   is sealed with a fresh replica and their recorded rows exceed `duck_rows +
+   duck_rows_per_chunk × chunks` (E20, E21); a plan with a live, dirty or stale chunk stays on
+   SQLite. An integer sum that overflows in a SQLite partial is run again in DuckDB, whose sum
+   is exact (HUGEINT).
 
-The pool (the thread rule): only partial aggregates use it, and only when the plan keeps more
-chunks than the store's `parallel_after`; everything else runs in the calling thread.
+Threads (the thread rule): the store's `workers` is the most a query uses. Only partial
+aggregates use the pool, and only when the plan keeps two or more chunks averaging the store's
+`parallel_rows`; everything else runs in the calling thread. DuckDB runs with `workers` threads.
 
 NULLs sort first ascending and last descending, as SQLite does, and both dialects are told so
 (DuckDB's default puts them last both ways, E16).
@@ -54,6 +58,7 @@ from hypersqlite.predicate import And, Pred, row_sql
 from hypersqlite.query import Query
 
 if TYPE_CHECKING:
+    from hypersqlite.site import Plan as SitePlan
     from hypersqlite.store import Store
 
 __all__ = ['Planned', 'plan', 'decoder']
@@ -108,6 +113,7 @@ class Planned:
     duck_sql: str = ''
     duck_params: list[Any] = field(default_factory=list)
     predicate: Pred | None = None
+    routed: str = ''  # why a distributive aggregate went to DuckDB
     run: Callable[[], list[Any]] = field(default=lambda: [], repr=False)
 
     def explain(self) -> str:
@@ -117,6 +123,8 @@ class Planned:
             f'predicate: {self.predicate}',
         ]
         if self.route == 'duckdb':
+            if self.routed:
+                lines.append(f'routed: {self.routed}')
             lines.append(f'duckdb: {self.duck_sql}')
         else:
             total = self.considered() if callable(self.considered) else self.considered
@@ -303,25 +311,48 @@ def plan(store: Store, query: Query[Any], *, engine: str | None = None) -> Plann
         raise ValueError('median, count_distinct and quantile run in DuckDB only')
     if route == 'duckdb':
         return _plan_duck(store, query, minfo, pred)
-    return _plan_sqlite(store, query, minfo, pred)
+    return _plan_sqlite(store, query, minfo, pred, route=engine is None)
+
+
+def _engine_plan(store: Store, minfo: ModelInfo, pred: Pred | None) -> SitePlan:
+    return store.engine.site.plan(minfo.table, pred, prune=not store.engine.test_mode)
 
 
 def _chunks(
     store: Store, minfo: ModelInfo, pred: Pred | None
-) -> tuple[list[Any], Callable[[], int]]:
+) -> tuple[list[Any], Callable[[], int], SitePlan | None]:
     if not minfo.hyper:
-        return [None], lambda: 1
-    engine_plan = store.engine.site.plan(minfo.table, pred, prune=not store.engine.test_mode)
-    return list(engine_plan.chunks), lambda: engine_plan.considered
+        return [None], lambda: 1, None
+    engine_plan = _engine_plan(store, minfo, pred)
+    return list(engine_plan.chunks), lambda: engine_plan.considered, engine_plan
 
 
-def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None) -> Planned:
+def _routed(store: Store, query: Query[Any], refs: Sequence[Any]) -> str:
+    """Why a distributive aggregate over these chunks runs in DuckDB, or '' to stay on SQLite.
+
+    Every chunk sealed and clean with a fresh replica, and their recorded rows over
+    `duck_rows + duck_rows_per_chunk × chunks`. A join stays on SQLite.
+    """
+    if store.duck_rows is None or query.joined is not None or not refs or refs[0] is None:
+        return ''
+    if not all(ref.fresh and ref.rows is not None for ref in refs):
+        return ''
+    rows = sum(ref.rows for ref in refs)
+    bar = store.duck_rows + store.duck_rows_per_chunk * len(refs)
+    if rows <= bar:
+        return ''
+    return f'{rows} rows in {len(refs)} fresh replicas, over {bar}'
+
+
+def _plan_sqlite(
+    store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, *, route: bool = True
+) -> Planned:
     index = store.engine.path / 'index.db'
     planned: dict[str, Any] = {}
 
     def chunk_refs() -> list[Any]:  # planned when a schedule needs every chunk kept
         if 'refs' not in planned:
-            planned['refs'], planned['considered'] = _chunks(store, minfo, pred)
+            planned['refs'], planned['considered'], planned['engine'] = _chunks(store, minfo, pred)
         return planned['refs']
 
     def considered() -> int:
@@ -352,6 +383,7 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
             ref.key_max,
             index if joined else None,
             reach=ref.reach,
+            rows=ref.rows,
         )
 
     def fragments(sql: str, params: list[Any]) -> list[Fragment]:
@@ -359,6 +391,9 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
 
     ex: Executor = store.executor
     if query.is_aggregate:
+        routed = _routed(store, query, chunk_refs()) if route else ''
+        if routed:
+            return _plan_duck(store, query, minfo, pred, planned['engine'], routed=routed)
         groups = [b.col(g) for g in query.groups]
         partial_cols: list[str] = []
         spans: list[tuple[str, Agg[Any], int, int]] = []
@@ -471,8 +506,21 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
     )  # fmt: skip
 
 
-def _plan_duck(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None) -> Planned:
-    """The whole query in DuckDB, over the kept chunks' replicas (the engine's DuckSession)."""
+def _plan_duck(
+    store: Store,
+    query: Query[Any],
+    minfo: ModelInfo,
+    pred: Pred | None,
+    engine_plan: SitePlan | None = None,
+    *,
+    routed: str = '',
+) -> Planned:
+    """The whole query in DuckDB, over the kept chunks' replicas (the engine's DuckSession).
+
+    DuckDB's threads are capped at the store's `workers`. `engine_plan` is the chunks the router
+    already planned; without it they are planned when the query runs.
+    """
+    threads = store.executor.workers
     joined = quote(info_of(query.joined).table) if query.joined is not None else None
     b = _Sql(query, 'duckdb', quote(minfo.table), joined)
     from_clause = b.from_clause(pred, filtered=False)  # the session's view holds the predicate
@@ -494,16 +542,15 @@ def _plan_duck(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | N
         names = [s.name for s in sources]
 
     def run_duck() -> list[Any]:
-        engine_plan = (
-            store.engine.site.plan(minfo.table, pred, prune=not store.engine.test_mode)
-            if minfo.hyper
-            else None
-        )
+        chunks = engine_plan
+        if chunks is None and minfo.hyper:
+            chunks = _engine_plan(store, minfo, pred)
         tables = [info_of(query.joined).table] if query.joined is not None else []
-        if engine_plan is None:
-            session = DuckSession(store.engine.site, [], tables=[minfo.table, *tables])
+        site = store.engine.site
+        if chunks is None:
+            session = DuckSession(site, [], tables=[minfo.table, *tables], threads=threads)
         else:
-            session = DuckSession(store.engine.site, [engine_plan], tables=tables)
+            session = DuckSession(site, [chunks], tables=tables, threads=threads)
         with session:
             rows = session.execute(sql, b.params or None).fetchall()
         if query.is_aggregate:
@@ -515,6 +562,7 @@ def _plan_duck(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | N
         return decoder(query.row or query.model, sources)(rows)
 
     return Planned(
-        query, 'whole query' if query.is_aggregate else 'rows', 'duckdb', 'one statement',
-        duck_sql=sql, duck_params=b.params, predicate=pred, run=run_duck,
+        query, 'whole query' if query.is_aggregate else 'rows', 'duckdb',
+        f'one statement, {threads} threads', duck_sql=sql, duck_params=b.params, predicate=pred,
+        routed=routed, run=run_duck,
     )  # fmt: skip

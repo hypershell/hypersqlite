@@ -132,13 +132,19 @@ checked when `into` is called. Without it, aggregate rows are dicts.
 3. **Schedule.** Rows, newest N, `get` and every write run in the calling thread, chunk after
    chunk, stopping as soon as they can: `first` and a limit stop at the rows they need, and
    newest N stops once no chunk left can hold a newer key. Only the per-chunk partials of an
-   aggregate use the pool, and only when the plan keeps more than `parallel_after` chunks (by
-   default 1; the pool holds at most `workers` threads, by default 4). Threads fetching rows hand
-   the GIL back and forth on every row and run slower together (E15, E20).
+   aggregate use the pool, and only when the plan keeps two or more chunks averaging
+   `parallel_rows` rows (by default 10,000; the pool holds at most `workers` threads, by default
+   4). Threads fetching rows hand the GIL back and forth on every row and run slower together,
+   and small chunks gain nothing from the pool (E15, E20).
 4. **Route.** `median`, `count_distinct` and `quantile` have no per-chunk part: the whole query
-   runs in DuckDB over the chunks' Parquet replicas. An integer sum that overflows in one
-   chunk's partial runs again in DuckDB, whose sum is exact. `db.all(query, engine='duckdb')`
-   forces that route.
+   runs in DuckDB over the chunks' Parquet replicas. A distributive aggregate runs there too
+   when every chunk it keeps is sealed with a fresh replica and they hold more than `duck_rows +
+   duck_rows_per_chunk × chunks` rows (by default 250,000 + 4,000 a chunk): DuckDB costs about
+   13 ms to start and a few nanoseconds a row, SQLite a fraction of a microsecond a row (E20,
+   E21). A plan that keeps a live chunk stays on SQLite. An integer sum that overflows in one
+   chunk's partial runs again in DuckDB, whose sum is exact. DuckDB runs with at most `workers`
+   threads. `db.all(query, engine='duckdb')` forces that route, `engine='sqlite'` keeps a
+   distributive aggregate off it.
 
 `db.explain(query)` shows the route, the schedule, the predicate and the chunks kept.
 

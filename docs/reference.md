@@ -129,7 +129,9 @@ uses: the pool for partial aggregates, which runs when a plan keeps two or more 
 `parallel_rows` rows, and DuckDB's own threads. A distributive aggregate reads the sealed
 chunks it keeps that have fresh replicas in DuckDB when their rows exceed `duck_rows +
 duck_rows_per_chunk × those chunks`, as one statement of partials, and every other chunk as
-SQLite partials (a split plan); with no other chunk, the whole query runs in DuckDB.
+SQLite partials (a split plan); with no other chunk, the whole query runs in DuckDB. For a role
+whose scope reads a column other than the key, the rule is applied to the chunks of the query's
+time window instead ([server.md](server.md)); each part still reads only the chunks the plan keeps.
 A condition with no exact DuckDB form keeps every chunk on SQLite. `duck_rows=None` turns that
 off. `connections` bounds the read connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
 most that many rows (None: a scoped store refuses the hatch). `roles` are the application's
@@ -249,10 +251,14 @@ with`). `sync` is the store beneath.
 
 `Roles(default=None, **roles)` names the application's roles. `Role(models, budget=Budget())`
 maps each model to a `See(columns=None, where=None, update=(), insert=())`. `Budget(chunks=None,
-rows=None, bytes=None)` bounds a query's kept chunks. `Who(iss, sub, claims={})` is a verified
+rows=None, bytes=None)` bounds a query's kept chunks, rows and bytes; for a role whose scope reads
+a column other than the key they are counted on the query's time window, the bounds on the key
+widened to whole milliseconds. `Who(iss, sub, claims={})` is a verified
 identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `insert_many`,
 `set`, `set_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
-projection Struct). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
+projection Struct). For a role with a row scope, `plan()` returns a `RolePlan` (in `hypersqlite.roles`):
+`query`, `operator`, `predicate`, `windowed`, `run()` and `explain()`, with no chunk ids, files,
+bounds or route. What a role can and cannot learn is in [server.md](server.md). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
 the handler markers. All of it is in [server.md](server.md).
 
 ## Errors

@@ -88,7 +88,7 @@ to it.
 | `columns=` | the columns the role reads; the key is always read | every column |
 | `where=` | a condition, or a function from the identity (`who`) to one. It is ANDed into every read, and every write is checked against it (a scope) | every row |
 | `update=` | the columns the role may `set` (only columns it reads, never the key) | none |
-| `insert=` | the columns the role may give on insert. Any other column takes the scope's equality (`Task.owner == who.sub` stamps the owner) or the model's default | none: no inserts |
+| `insert=` | the columns the role may give on insert. Any other column takes the scope's equality (`Task.owner == who.sub` stamps the owner) or the model's default. With a scope that reads a column other than the key, the key is not among them and must be one the library mints (`Key[UUID] = MINT`, as every `Hyper` model's is): a TypeError when the role is made, or when `as_role` applies a scope that is a function | none: no inserts |
 
 `See()` alone is every row and column, read only.
 
@@ -97,14 +97,60 @@ on a column it does not read, or name it in `into()`. Its rows come back as the 
 projection of the model: a Struct named `TaskView`, with only the columns the role reads. When
 the role reads every column, its rows are the model itself.
 
-**Budgets** bound what one query may keep: `Budget(chunks=, rows=, bytes=)`, each optional. The
-bound is counted on the chunks that the scope and the condition keep, whatever the route. A
-search that reads newest first counts every chunk it may walk, so narrow it with `since=`. A
-query over the budget is refused before it runs, with `BudgetError` (a `ScopeError`), or 403
-over HTTP. A `get` by key reads one chunk and is not counted.
+**Budgets** bound what one query may keep: `Budget(chunks=, rows=, bytes=)`, each optional. For
+a role with no scope, or a scope on the key alone, the bound is counted on the chunks that the
+scope and the condition keep, whatever the route. For a role whose scope reads any other column
+(`Task.owner == who.sub`), it is counted on the query's time window: the chunks that its
+conditions on the key keep, the scope's included, widened to whole milliseconds. No other
+condition enters that count, so a narrow query (`status=failed`) can be refused where its own
+chunks would pass. The plan that runs still prunes on every condition. A search that reads
+newest first counts every chunk it may walk, so narrow it with `since=`. A query over the budget
+is refused before it runs, with `BudgetError` (a `ScopeError`), or 403 over HTTP. A `get` by key
+reads one chunk and is not counted.
 
 **Identity.** `Who(iss=, sub=, claims=)` is a verified identity: its issuer, its subject, and the
 token's other claims.
+
+### What a role can learn
+
+A sealed chunk records the first and last key of its rows and the bounds of each `Stat` column,
+over every row in it, the rows a role's scope hides included. Whatever follows those records
+exactly could tell a role about rows it cannot see. So for a role whose scope reads a column other
+than the key:
+
+- **Its budget counts the time window** (above). Whether a query is refused, and the count a
+  refusal names, change only at a whole millisecond of the key, never at a hidden row's key or
+  at a value in it.
+- **The route follows the same window.** An aggregate goes to SQLite, to DuckDB whole or to a
+  split by the rule above applied to the window's chunks, so the route, and the last bits of a
+  float sum (the routes agree within 1e-9, not to the bit), do not move at a hidden key. Each part
+  still reads only the chunks every condition keeps. A query that names its engine gets it.
+- **It never gives a key.** Its inserts are keyed by the library, so an insert never meets a row
+  it cannot see: no 409.
+- A hidden row is missing to `get`, `set` and every query: 404 over HTTP, as for a row that is not
+  there.
+
+A role with any row scope gets a `RolePlan` from `plan()`: the query, its predicate and the
+chunks its budget counts, with no chunk ids, files, bounds or route, since a chunk at the edge
+of its scope holds rows it cannot see. `explain()` shows the same.
+
+What such a role can still learn:
+
+- the millisecond of a chunk's first and last row, where its time window's count changes;
+- roughly how many rows or bytes a time window holds in all, from the `rows=` and `bytes=`
+  budgets;
+- that a narrow query is refused where an exact count would pass it;
+- from an aggregate, the window's row count (it sets the route) and whether the window's
+  replicas are fresh; DuckDB may run where the plan keeps only a few chunks, costing a few
+  milliseconds;
+- that a chunk outside the window was written since it was sealed: a chunk with changes not yet
+  sealed again is always kept, so it is counted wherever it is;
+- how long a query takes, which depends on every row it reads;
+- for an ordinary table, its whole row count, which a budget on it counts.
+
+A role whose scope reads only the key keeps the exact count. Through it, it can learn the bounds
+of a `Stat` column over a chunk that straddles its scope's edge, hidden rows included, and
+roughly how many hidden rows that chunk holds.
 
 ## In-process: `db.as_role`
 
@@ -118,7 +164,8 @@ view.set(Task, key, owner='grace')  # ScopeError: owner is not a column the role
 
 `as_role` returns a `RoleStore` with the store's names: `all`, `first`, `get`, `plan`,
 `explain`, `insert`, `insert_many`, `set`, `set_where`, `transaction()` (a block with the
-role applied to every call in it), and `schema()` (what the role reads and changes). It has
+role applied to every call in it), and `schema()` (what the role reads and changes). For a role
+with a row scope, `plan()` returns a `RolePlan` (above). It has
 no hatch, because raw SQL could read a hidden column. The caller vouches for `who` and for its
 holding the role: `as_role` does not read the membership table, and the Server checks both.
 
@@ -160,10 +207,12 @@ JSON, or MessagePack on request.
 - **401:** no bearer token, or one that fails verification (signature, expiry, audience,
   issuer).
 - **403:** no membership, a role not held, a model the role does not see, a write the role
-  may not make, a value outside its scope, or a budget exceeded.
-- **409:** an insert whose key is taken. With a key the caller gives (an ordinary table's), this
-  tells them that the key exists even when their scope hides its row; a hyper model's keys are
-  minted, so its inserts never conflict.
+  may not make (a column it may not give, the key included), a value outside its scope, or a
+  budget exceeded. A budget's 403 names the count it refused. For a role whose scope reads a
+  column other than the key, that is the time window's count.
+- **409:** an insert whose key is taken (`conflict: a row with this key exists`). Only a role
+  that may give the key meets one: one with no scope, or a scope on the key alone, which hides
+  no row with a key it may give. A role whose scope reads any other column has its keys minted.
 - **400:** a filter, body or `X-Role` the grammar refuses, or a role that must be named.
 
 **The active role** is named by the `X-Role` header. Without it, the caller gets the roles'

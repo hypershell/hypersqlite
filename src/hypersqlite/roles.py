@@ -436,17 +436,22 @@ class RoleStore:
     # -- reads
 
     def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned | RolePlan:
-        """The plan for a query, refused past the role's budget. For a role whose scope reads a
-        column other than the key, a `RolePlan`: what the query does and the window its budget
-        counts, with no chunks, files, bounds or route, since those cover rows it cannot see."""
+        """The plan for a query, refused past the role's budget. For a role with a row scope, a
+        `RolePlan`: what the query does and the chunks its budget counts, with no chunk ids,
+        files, bounds or route, since a chunk at the scope's edge holds rows it cannot see."""
         self.see(query.model)
         checked = self._check(query)
         self._budget(checked)
         planned = self._store.plan(checked, engine=engine)
-        if not self._windowed(checked.model):
+        if self._store._scope_of(checked.model) is None:
             return planned
         return RolePlan(
-            checked, planned.operator, planned.predicate, self._counted(checked), planned.run
+            checked,
+            planned.operator,
+            planned.predicate,
+            self._counted(checked),
+            planned.run,
+            windowed=self._windowed(checked.model),
         )
 
     def all(self, query: Query[Any], *, engine: str | None = None) -> list[Any]:
@@ -578,24 +583,32 @@ class Counted:
 
 @dataclass
 class RolePlan:
-    """A plan as a role whose scope hides rows sees it: the query, its condition with the
-    scope's, and the chunks its budget counts (the time window). No chunk, file, bound or route,
-    which follow rows the role cannot see. `run()` runs it; `explain()` shows it."""
+    """A plan as a role with a row scope sees it: the query, its condition with the scope's,
+    and the chunks its budget counts (the time window, when the scope reads a column other than
+    the key). No chunk id, file, bound or route, which cover rows the role cannot see. `run()`
+    runs it; `explain()` shows it."""
 
     query: Query[Any]
     operator: str
     predicate: Pred | None
     counted: Counted = field(repr=False)
     run: Callable[[], list[Any]] = field(repr=False)
+    windowed: bool = False
 
     def explain(self) -> str:
         total = self.counted.value('considered')
+        if self.windowed:
+            counted = (
+                f'window: {self.counted.chunks} of {total} chunks, by the bounds on the key '
+                'to the millisecond'
+            )
+        else:
+            counted = f'chunks: {self.counted.chunks} kept of {total}'
         return '\n'.join(
             [
                 f'query: {self.operator} on {self.query.model.__name__}',
                 f'predicate: {self.predicate}',
-                f'window: {self.counted.chunks} of {total} chunks, by the bounds on the key '
-                'to the millisecond',
+                counted,
             ]
         )
 

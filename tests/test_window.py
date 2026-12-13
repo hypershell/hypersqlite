@@ -290,3 +290,26 @@ def test_the_route_comes_from_the_window(tmp_path: Path) -> None:
         assert any(moved)  # without the window the answer moves at the hidden key
     finally:
         made.close()
+
+
+def test_a_key_only_scope_plan_shows_no_key(world: World) -> None:
+    """A scope that ends inside a chunk: the chunk's last key is a row the role cannot see, and
+    its plan carries no chunk id, file or bound."""
+    refs = [r for r in world.db.engine.site.plan('task').chunks if r.key_min is not None]
+    low, high = uuid.UUID(bytes=refs[2].key_min), uuid.UUID(bytes=refs[2].key_max)
+    keys = sorted(t.id for t in world.db.all(Task.where((Task.id >= low) & (Task.id <= high))))
+    upper = keys[len(keys) // 2]
+    world.db.roles = Roles(upto=Role({Task: See(where=Task.id <= upper)}))
+    role = world.db.as_role('upto', Who(iss=ISSUER, sub=ME))
+    for query in (Task.where(Task.status == 'failed'), Task.where().agg(n=count())):
+        planned = role.plan(query)
+        assert isinstance(planned, RolePlan) and not planned.windowed
+        assert not any(hasattr(planned, n) for n in ('fragments', 'route', 'duck_chunks'))
+        shown = role.explain(query) + repr(planned)
+        assert 'chunks:' in shown and 'route' not in shown
+        for ref in refs:
+            assert str(ref.id) not in shown
+            assert str(uuid.UUID(bytes=ref.key_max)) not in shown
+    assert role.all(Task.where().agg(n=count()))[0]['n'] == keys.index(upper) + 1 + sum(
+        r.rows or 0 for r in refs[:2]
+    )

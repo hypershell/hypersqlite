@@ -293,7 +293,7 @@ def test_a_split_plan_carries_the_scope_and_the_role(split_world: World) -> None
         tight=Role({Task: See()}, budget=Budget(chunks=4)),
     )
     view = db.as_role('owner', Who(iss='tasks', sub=me))
-    assert view.plan(SPLIT).route == 'split'
+    assert not hasattr(view.plan(SPLIT), 'route')  # its scope hides rows: no route shown
     assert _rows(view.all(SPLIT)) == _oracle(split_world, 'owner = ?', (me,))
     with pytest.raises(BudgetError, match='keeps 5 chunks'):  # both parts are counted
         db.as_role('tight', Who(iss='tasks', sub=me)).all(SPLIT)

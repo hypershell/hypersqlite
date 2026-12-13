@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import copy
 import sqlite3
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -46,7 +47,9 @@ import msgspec
 
 from hypersqlite.errors import ScopeError
 from hypersqlite.expr import Agg, Assign, Column, Where
+from hypersqlite.ids import as_uuid
 from hypersqlite.model import ColumnInfo, info_of
+from hypersqlite.predicate import And, Atom, Pred, key_range
 from hypersqlite.query import Query
 from hypersqlite.scope import columns as pred_columns
 from hypersqlite.scope import equalities
@@ -372,55 +375,78 @@ class RoleStore:
                 query = query.into(row)
         return query
 
-    def _budget(self, query: Query[Any]) -> None:
-        """Refuse, before it runs, a query whose kept chunks exceed the role's budget.
+    def _counted(self, query: Query[Any]) -> Counted:
+        """The chunks, rows and bytes a query keeps, as its budget counts them.
 
-        Counted from the chunks the scope and condition keep, whatever the route: a newest-first
-        search counts every chunk it may walk. Rows are the recorded rows of sealed chunks and a
-        count of live ones; bytes are the chunk files' sizes. An ordinary table is one chunk.
+        For a role whose scope reads a column other than the key, the count is of the time
+        window: the query's and the scope's bounds on the key, widened to whole milliseconds,
+        and nothing else (a chunk's recorded bounds cover the rows the scope hides). Every other
+        role counts the chunks the scope and condition keep. Either way whatever the route: a
+        newest-first search counts every chunk it may walk. Rows are the recorded rows of sealed
+        chunks and a count of live ones; bytes are the chunk files' sizes. An ordinary table is
+        one chunk, its rows the table's.
         """
-        budget = self.role.budget
-        if budget == Budget():
-            return
         from hypersqlite import planner
 
         info = info_of(query.model)
         store = self._store
-        if info.hyper:
-            refs = planner._engine_plan(store, info, planner._scoped(store, query)).chunks
-            chunks = len(refs)
-            paths = [ref.path for ref in refs]
-        else:
-            refs, chunks = [], 1
-            paths = [store.engine.site.path / 'index.db']
-        if budget.chunks is not None and chunks > budget.chunks:
-            raise BudgetError(
-                f'the query keeps {chunks:,} chunks; role {self.name!r} allows {budget.chunks:,}'
-            )
-        if budget.rows is not None:
-            if info.hyper:
-                rows = sum(r.rows if r.rows is not None else _live_rows(r.path) for r in refs)
-            else:
-                found = store.engine.site.index.execute(f'SELECT count(*) FROM "{info.table}"')
-                rows = found.fetchone()[0]
-            if rows > budget.rows:
+        if not info.hyper:
+            found = store.engine.site.index.execute(f'SELECT count(*) FROM "{info.table}"')
+            path = store.engine.site.path / 'index.db'
+            size = path.stat().st_size if path.exists() else 0
+            return Counted(1, found.fetchone()[0], size, 1)
+        pred = planner._scoped(store, query)
+        if self._windowed(query.model):
+            pred = window(pred, info.key)
+        found_plan = planner._engine_plan(store, info, pred)
+        refs = found_plan.chunks
+        return Counted(
+            len(refs),
+            rows=lambda: sum(r.rows if r.rows is not None else _live_rows(r.path) for r in refs),
+            bytes=lambda: sum(r.path.stat().st_size for r in refs if r.path.exists()),
+            considered=lambda: found_plan.considered,
+        )
+
+    def _budget(self, query: Query[Any]) -> None:
+        """Refuse, before it runs, a query that keeps more than the role's budget (`_counted`)."""
+        budget = self.role.budget
+        if budget == Budget():
+            return
+        counted = self._counted(query)
+        for name, bound in (
+            ('chunks', budget.chunks),
+            ('rows', budget.rows),
+            ('bytes', budget.bytes),
+        ):
+            if bound is None:
+                continue
+            kept = counted.value(name)
+            if kept > bound:
                 raise BudgetError(
-                    f'the query keeps {rows:,} rows; role {self.name!r} allows {budget.rows:,}'
+                    f'the query keeps {kept:,} {name}; role {self.name!r} allows {bound:,}'
                 )
-        if budget.bytes is not None:
-            size = sum(p.stat().st_size for p in paths if p.exists())
-            if size > budget.bytes:
-                raise BudgetError(
-                    f'the query keeps {size:,} bytes; role {self.name!r} allows {budget.bytes:,}'
-                )
+
+    def _windowed(self, model: type) -> bool:
+        """Whether the scope on a model reads a column other than the key: a scope that hides
+        rows a query's own bounds cannot tell apart, so the budget counts the time window."""
+        scope = self._store._scope_of(model)
+        return scope is not None and bool(pred_columns(scope) - {info_of(model).key})
 
     # -- reads
 
-    def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned:
+    def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned | RolePlan:
+        """The plan for a query, refused past the role's budget. For a role whose scope reads a
+        column other than the key, a `RolePlan`: what the query does and the window its budget
+        counts, with no chunks, files, bounds or route, since those cover rows it cannot see."""
         self.see(query.model)
         checked = self._check(query)
         self._budget(checked)
-        return self._store.plan(checked, engine=engine)
+        planned = self._store.plan(checked, engine=engine)
+        if not self._windowed(checked.model):
+            return planned
+        return RolePlan(
+            checked, planned.operator, planned.predicate, self._counted(checked), planned.run
+        )
 
     def all(self, query: Query[Any], *, engine: str | None = None) -> list[Any]:
         return self.plan(query, engine=engine).run()
@@ -533,6 +559,64 @@ class RoleStore:
             view = copy.copy(self)
             view._store = inner
             yield view
+
+
+@dataclass
+class Counted:
+    """What a budget counts: chunks, and rows and bytes when asked (they read the files)."""
+
+    chunks: int
+    rows: int | Callable[[], int]
+    bytes: int | Callable[[], int]
+    considered: int | Callable[[], int]
+
+    def value(self, name: str) -> int:
+        found = getattr(self, name)
+        return found() if callable(found) else found
+
+
+@dataclass
+class RolePlan:
+    """A plan as a role whose scope hides rows sees it: the query, its condition with the
+    scope's, and the chunks its budget counts (the time window). No chunk, file, bound or route,
+    which follow rows the role cannot see. `run()` runs it; `explain()` shows it."""
+
+    query: Query[Any]
+    operator: str
+    predicate: Pred | None
+    counted: Counted = field(repr=False)
+    run: Callable[[], list[Any]] = field(repr=False)
+
+    def explain(self) -> str:
+        total = self.counted.value('considered')
+        return '\n'.join(
+            [
+                f'query: {self.operator} on {self.query.model.__name__}',
+                f'predicate: {self.predicate}',
+                f'window: {self.counted.chunks} of {total} chunks, by the bounds on the key '
+                'to the millisecond',
+            ]
+        )
+
+
+_MILLIS = (1 << 80) - 1  # a UUIDv7's bits below its milliseconds
+
+
+def window(pred: Pred | None, key: str) -> Pred | None:
+    """The time window a condition keeps: its bounds on the key (top-level ANDs only), widened
+    to whole milliseconds, and nothing else. None: no bound on the key, so every chunk."""
+    found = key_range(pred, key)
+    if found is None:
+        return None
+    low, high = found
+    parts: list[Pred] = []
+    if low is not None:
+        parts.append(Atom(key, '>=', (uuid.UUID(int=as_uuid(low).int & ~_MILLIS),)))
+    if high is not None:
+        parts.append(Atom(key, '<=', (uuid.UUID(int=as_uuid(high).int | _MILLIS),)))
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else And(tuple(parts))
 
 
 def _live_rows(path: Path) -> int:

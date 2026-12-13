@@ -44,7 +44,7 @@ from hypersqlite.site import Plan as EnginePlan
 __all__ = ['Store', 'Table', 'Column', 'Columns', 'Plan', 'Chunk', 'Policy', 'describe', 'render']
 
 INDEX = 'index.db'
-LIBRARY_TABLES = frozenset({'_hyper', '_deferred', '_lease', '_claim'})
+LIBRARY_TABLES = frozenset({'_hyper', '_deferred', '_lease', '_claim', '_member'})
 _WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _DDL_ON_TABLE = {  # action -> position of the table name among the authorizer's arguments
     sqlite3.SQLITE_DROP_TABLE: 1,

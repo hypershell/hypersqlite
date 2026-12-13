@@ -216,6 +216,15 @@ its configuration locked: the SQL cannot reach a row around the scope by name or
 `hypersqlite.aio.Store(path, Task)` or take `db.aio` from a store. Each call makes one hop off the
 event loop to a thread and runs there as the sync call does.
 
+## Roles and the Server
+
+A role says what one kind of caller may read and change: per model, the columns it reads, a
+scope on its rows (a condition, or a function of the caller's identity), and the columns it may
+update and insert. `db.as_role('owner', who)` is the store as that role sees it for one
+identity: the scope applied, hidden columns out of the grammar, rows projected to what it
+reads, its budget kept. The optional Server serves the same over HTTP, with tokens verified and
+membership kept in index.db. Both are in [server.md](server.md).
+
 ## The rules that keep answers the same everywhere
 
 Every query must give the same rows on SQLite chunks, on DuckDB replicas and on one plain SQLite

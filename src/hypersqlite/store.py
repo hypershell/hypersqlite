@@ -48,6 +48,7 @@ from hypersqlite.scope import columns, equalities, holds
 
 if TYPE_CHECKING:
     from hypersqlite.aio import Store as AsyncStore
+    from hypersqlite.roles import Members, Roles, RoleStore, Who
 
 __all__ = ['Store', 'SetReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
 
@@ -94,6 +95,7 @@ class Store:
     duck_rows: int | None
     duck_rows_per_chunk: int
     scoped_duck_rows: int | None
+    roles: Roles | None
 
     def __init__(
         self,
@@ -106,6 +108,8 @@ class Store:
         duck_rows_per_chunk: int = DUCK_ROWS_PER_CHUNK,
         connections: int = CONNECTIONS,
         scoped_duck_rows: int | None = None,
+        roles: Roles | None = None,
+        busy_timeout: float = 30.0,
         test_mode: bool | None = None,
     ) -> None:
         """Open (or create) the site at `path`, and create each model's table if missing.
@@ -117,15 +121,20 @@ class Store:
         (`duck_rows=None`: never). `connections` bounds the read connections each thread keeps
         open. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at most that many
         scoped rows (more refuse; None, the default: a scoped store refuses the hatch).
+        `roles` are the application's roles, for `as_role`. `busy_timeout` is how long, in
+        seconds, to wait for a lock another process holds.
         `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off, so every chunk is read:
         a check that pruning never drops a row.
         """
-        self.engine = tables.Store(path, clock=clock, test_mode=test_mode)
+        self.engine = tables.Store(
+            path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode
+        )
         self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
         self.duck_rows, self.duck_rows_per_chunk = duck_rows, duck_rows_per_chunk
         if scoped_duck_rows is not None and scoped_duck_rows < 0:
             raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')
         self.scoped_duck_rows = scoped_duck_rows
+        self.roles = roles
         self.models = []
         self.scope = ()
         self._owner = True
@@ -173,6 +182,26 @@ class Store:
         narrowed.scope = (*self.scope, *conditions)
         narrowed._owner = False
         return narrowed
+
+    def as_role(self, name: str, who: Who) -> RoleStore:
+        """The store as a role sees it for one verified identity (hypersqlite.roles): its
+        scope applied, its hidden columns out of reach, its rows projected, its budget kept.
+
+        The caller vouches for `who` and for its holding the role; the server checks both.
+        """
+        from hypersqlite.roles import RoleStore
+
+        if self.roles is None or name not in self.roles:
+            known = [] if self.roles is None else self.roles.names()
+            raise ScopeError(f'no role {name!r} (roles: {", ".join(known) or "none"})')
+        return RoleStore(self, name, self.roles[name], who)
+
+    @property
+    def members(self) -> Members:
+        """Who holds which roles: a table in index.db keyed by issuer and subject."""
+        from hypersqlite.roles import Members
+
+        return Members(self)
 
     def _scope_of(self, model: type) -> Pred | None:
         """The model's scope on this store, resolved against the clock (None: unscoped)."""

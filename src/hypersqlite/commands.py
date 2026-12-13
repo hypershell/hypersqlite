@@ -1,53 +1,92 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
-# Provisional: the `db` command names, the Database and MaintainedDatabase mixins, and the
-#   maintenance default may change with the interface rulings: naming and maintenance default
-#   (axes 6, 10). See interfaces/scenarios.md.
+"""The command groups and the mixins an application uses, on CmdKit v3.
 
-"""The `db` command group and the mixins an application uses, on CmdKit v3.
+An application lists `DatabaseCommand` among its own commands, as it would CmdKit's
+`ConfigCommand`, and `ServeCommand`, `RoleCommand` and `TokenCommand` when it serves
+(`hypersqlite[server]`). They need nothing else: the site is found from the application above
+them (its configuration, environment and lib directory), and its models and roles from the
+application's class::
 
-An application lists `DbCommand` among its own commands, as it would CmdKit's
-`ConfigCommand`. Like that group it needs nothing else: the site is found from the
-application above it (its configuration, environment and lib directory)::
+    class Tasks(ApplicationGroup):
+        \"\"\"Run the task service.\"\"\"
 
-    class Pipeline(ApplicationGroup):
-        \"\"\"Run the pipeline.\"\"\"
-
-        name = 'pipeline'
-        commands = (Serve, Submit, DbCommand, ConfigCommand)
+        name = 'tasks'
+        models = (Task,)
+        roles = Roles(owner=Role({Task: See(...)}))
+        commands = (ConfigCommand, DatabaseCommand, ServeCommand, RoleCommand, TokenCommand)
 
 .. code-block:: console
 
-    $ pipeline db info
-    $ pipeline db check --repair
-    $ pipeline db maintain --loop --interval 60s
-    $ pipeline db drop alert --before 2026-01-01 --yes
+    $ tasks db info
+    $ tasks db chunks task
+    $ tasks db maintain --loop --interval 60s
+    $ tasks db drop task --before 2026-01-01 --yes
+    $ tasks role add ada owner
+    $ tasks token ada
+    $ tasks serve
 
-The application's own commands mix in `Database` for ``self.store``, or `MaintainedDatabase`
-for a long-running command that maintains the site as it goes (``self.maintain()``).
+The application's own commands mix in `Database` for ``self.db`` (the typed store over the
+application's models) and ``self.store`` (its tables layer), or `MaintainedDatabase` for a
+long-running command that maintains the site as it goes (``self.maintain()``). An application
+with no `models` gets the tables layer alone.
 """
 
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from cmdkit.app import Application, ApplicationGroup
 from cmdkit.exit import ExitStatus, Failure
 from cmdkit.options import Options, argument, option, setting
 from cmdkit.types import DateTime, TimeDelta
 
-from hypersqlite.ids import id_floor
+from hypersqlite.ids import id_floor, id_time
+from hypersqlite.model import info_of
 from hypersqlite.tables import Store, describe
 
-__all__ = ['Database', 'MaintainedDatabase', 'DbCommand']
+if TYPE_CHECKING:
+    from hypersqlite.roles import Roles
+    from hypersqlite.server import Auth
+    from hypersqlite.store import Store as TypedStore
+
+__all__ = [
+    'Database',
+    'MaintainedDatabase',
+    'DatabaseCommand',
+    'DbCommand',
+    'ServerSettings',
+    'ServeCommand',
+    'RoleCommand',
+    'TokenCommand',
+]
 
 WAIT = TimeDelta('30s')
 EVERY = TimeDelta('60s')
+TTL = TimeDelta('1h')
+
+
+def root_of(app: Any) -> Any:
+    """The application at the top of the chain of commands (the one with models and roles)."""
+    while app.parent is not None:
+        app = app.parent
+    return app
+
+
+def models_of(app: Any) -> tuple[type, ...]:
+    """The models the top application's class declares (`models = (Task, ...)`)."""
+    return tuple(getattr(type(root_of(app)), 'models', ()) or ())
+
+
+def roles_of(app: Any) -> Roles | None:
+    """The roles the top application's class declares (`roles = Roles(...)`), or None."""
+    return getattr(type(root_of(app)), 'roles', None)
 
 
 class Database(Options):
@@ -60,7 +99,8 @@ class Database(Options):
     use and closes it when the command is done.
     """
 
-    database_clock: ClassVar[Callable[[], datetime] | None] = None  # tests inject a clock
+    # tests inject a clock; read from the class, so a plain function stays unbound
+    database_clock: ClassVar[Callable[[], datetime] | None] = None
 
     @setting
     def database_path(self, path: str = '') -> Path:
@@ -73,13 +113,35 @@ class Database(Options):
         return wait.total_seconds()
 
     @cached_property
+    def db(self) -> TypedStore:
+        """The typed store over the application's models, with its roles (opened on first use)."""
+        from hypersqlite.store import Store as TypedStore
+
+        db = TypedStore(
+            self.database_path,
+            *models_of(self),
+            clock=type(self).database_clock,  # pyright: ignore[reportAttributeAccessIssue]
+            busy_timeout=self.database_timeout,
+            roles=roles_of(self),
+        )
+        return self.exit_stack.enter_context(db)
+
+    @cached_property
     def store(self) -> Store:
+        """The tables layer: the typed store's, when the application declares models."""
+        if models_of(self):
+            return self.db.engine
         store = Store(
             self.database_path,
-            clock=type(self).database_clock,  # from the class: a plain function stays unbound
+            clock=type(self).database_clock,  # pyright: ignore[reportAttributeAccessIssue]
             busy_timeout=self.database_timeout,
         )
         return self.exit_stack.enter_context(store)
+
+    def hyper_tables(self, names: tuple[str, ...]) -> list[str]:
+        """The named hyper tables, by table or model name (default: every hyper table)."""
+        models = {m.__name__.lower(): info_of(m).table for m in models_of(self)}
+        return hyper_tables(self.store, tuple(models.get(n.lower(), n) for n in names))
 
 
 class MaintainedDatabase(Database):
@@ -163,7 +225,7 @@ class DbCheck(Application, Database):
 
     def run(self) -> int:
         bad = 0
-        for name in hyper_tables(self.store, self.tables):
+        for name in self.hyper_tables(self.tables):
             report = self.store.table(name).check(repair=self.repair)
             problems = [
                 *(f'chunk {c} {col}: {why}' for c, col, why in report.bad_bounds),
@@ -236,7 +298,7 @@ class DbRotate(Application, Database):
         ...
 
     def run(self) -> None:
-        (name,) = hyper_tables(self.store, (self.table,))
+        (name,) = self.hyper_tables((self.table,))
         print(f'{name}: new active chunk {self.store.table(name).rotate()}')
 
 
@@ -254,7 +316,7 @@ class DbSeal(Application, Database):
         with self.store.lease() as held:
             if not held:
                 raise Failure('another process holds the maintenance lease', ExitStatus.TEMPORARY)
-            for name in hyper_tables(self.store, self.tables):
+            for name in self.hyper_tables(self.tables):
                 print(f'{name}: sealed {len(self.store.table(name).seal_due())}')
 
 
@@ -279,7 +341,7 @@ class DbWarm(Application, Database):
         ...
 
     def run(self) -> None:
-        names = hyper_tables(self.store, self.tables)
+        names = self.hyper_tables(self.tables)
         if self.chunk is not None and len(names) != 1:
             raise Failure('--chunk needs exactly one table', ExitStatus.USAGE)
         with self.store.lease() as held:
@@ -330,7 +392,7 @@ class DbDrop(Application, Database):
         ...
 
     def run(self) -> None:
-        (name,) = hyper_tables(self.store, (self.table,))
+        (name,) = self.hyper_tables((self.table,))
         table = self.store.table(name)
         if not self.yes:
             plan = table.plan(table.c[table.key] < id_floor(self.before))  # type: ignore[index]
@@ -357,18 +419,333 @@ class DbRebuild(Application, Database):
         ...
 
     def run(self) -> None:
-        (name,) = hyper_tables(self.store, (self.table,))
+        (name,) = self.hyper_tables((self.table,))
         print(f'{name}: registered {len(self.store.table(name).rebuild_index())} chunks')
 
 
-class DbCommand(ApplicationGroup):
+class DbChunks(Application, Database):
+    """
+    List a hyper table's chunks: state, rows, the time its keys span, and its replica.
+
+    One line a chunk, oldest first. A live chunk has no rows or span recorded yet.
+    """
+
+    name = 'chunks'
+
+    @argument
+    def table(self, name: str) -> str:
+        """Hyper table, or its model's name."""
+        ...
+
+    def run(self) -> None:
+        (name,) = self.hyper_tables((self.table,))
+        refs = self.store.site.plan(name, None, prune=False).chunks
+        for ref in refs:
+            rows = f'{ref.rows:>10,}' if ref.rows is not None else f'{"live":>10}'
+            if ref.key_min is not None and ref.key_max is not None:
+                span = (
+                    f'{id_time(ref.key_min):%Y-%m-%d %H:%M:%S} to {id_time(ref.key_max):%H:%M:%S}'
+                )
+            else:
+                span = '-'
+            replica = 'fresh' if ref.fresh else ('stale' if ref.replica is not None else 'none')
+            dirty = ', dirty' if ref.dirty else ''
+            print(f'{ref.id}  {ref.state:<7}{dirty}  {rows} rows  {span}  replica {replica}')
+        print(f'{name}: {len(refs)} chunks')
+
+
+class DatabaseCommand(ApplicationGroup):
     """
     Look after the application's database.
 
-    The site is the application's ``database.path``. ``maintain``, ``seal`` and ``warm``
-    take the site's maintenance lease, so no two of them run at once; ``rotate``, ``gc``,
-    ``drop``, ``rebuild`` and ``check --repair`` do not take it.
+    The site is the application's ``database.path``; its tables are made from the
+    application's models, which name tables here as well as their table names do.
+    ``maintain``, ``seal`` and ``warm`` take the site's maintenance lease, so no two of them
+    run at once; ``rotate``, ``gc``, ``drop``, ``rebuild`` and ``check --repair`` do not.
     """
 
     name = 'db'
-    commands = (DbInfo, DbCheck, DbMaintain, DbRotate, DbSeal, DbWarm, DbGc, DbDrop, DbRebuild)
+    commands = (
+        DbInfo,
+        DbChunks,
+        DbCheck,
+        DbMaintain,
+        DbRotate,
+        DbSeal,
+        DbWarm,
+        DbGc,
+        DbDrop,
+        DbRebuild,
+    )
+
+
+DbCommand = DatabaseCommand  # the earlier name
+
+
+# ---------------------------------------------------------------- serving (hypersqlite[server])
+
+
+class ServerSettings(Options, section='server'):
+    """
+    Server.
+
+    Where ``serve`` listens, and how tokens are verified. By default the application signs
+    its own tokens (``token``) with an Ed25519 key at ``server.key`` (default: server-key.pem
+    in the program's lib directory, made on first use, mode 600). Set ``server.public_key``
+    (PEM, or a path to one) or ``server.jwks`` (an address) to accept an outside issuer's
+    tokens instead. The issuer and audience default to the program's name.
+    """
+
+    @setting
+    def server_host(self, host: str = '127.0.0.1') -> str:
+        """Address to listen on."""
+        return host
+
+    @setting
+    def server_port(self, port: int = 8000) -> int:
+        """Port to listen on."""
+        return port
+
+    @setting
+    def server_key(self, path: str = '') -> Path:
+        """The application's own signing key (default: server-key.pem in the lib directory)."""
+        return Path(path).expanduser() if path else self.context.default.lib / 'server-key.pem'
+
+    @setting
+    def server_issuer(self, issuer: str = '') -> str:
+        """The `iss` every token must carry (default: the program's name)."""
+        return issuer or root_of(self).name
+
+    @setting
+    def server_audience(self, audience: str = '') -> str:
+        """The `aud` every token must hold (default: the program's name)."""
+        return audience or root_of(self).name
+
+    @setting
+    def server_public_key(self, key: str = '') -> str:
+        """An outside issuer's public key: PEM text or a path to it."""
+        return key
+
+    @setting
+    def server_jwks(self, address: str = '') -> str:
+        """An outside issuer's JWKS address."""
+        return address
+
+    @property
+    def server_own_key(self) -> bool:
+        """Whether tokens are the application's own (no outside issuer is configured)."""
+        return not (self.server_public_key or self.server_jwks)
+
+    def server_auth(self) -> Auth:
+        """How tokens are verified, from these settings."""
+        from hypersqlite.server import Auth, make_key
+
+        audience, issuer = self.server_audience, self.server_issuer
+        if self.server_public_key and self.server_jwks:
+            raise Failure('set one of server.public_key and server.jwks', ExitStatus.CONFIG)
+        if self.server_public_key:
+            return Auth(public_key=self.server_public_key, audience=audience, issuer=issuer)
+        if self.server_jwks:
+            return Auth(jwks=self.server_jwks, audience=audience, issuer=issuer)
+        make_key(self.server_key)
+        return Auth.own(self.server_key, audience=audience, issuer=issuer)
+
+
+def _roles(app: Any) -> Roles:
+    found = roles_of(app)
+    if found is None:
+        raise Failure(f'{root_of(app).name} declares no roles', ExitStatus.CONFIG)
+    return found
+
+
+class ServeCommand(Application, Database, ServerSettings):
+    """
+    Serve the application's models over HTTP, as its roles allow.
+
+    One process on one host (``server.host``, ``server.port``): the generated routes for each
+    model the roles name, and the routes the application's class lists in ``routes``, whose
+    handlers can ask for the narrowed store (hypersqlite.server).
+    """
+
+    name = 'serve'
+
+    def app(self) -> Any:
+        """The Litestar application to serve; override to build your own."""
+        from litestar import Litestar
+
+        from hypersqlite.server import Server
+
+        routes = list(getattr(type(root_of(self)), 'routes', ()) or ())
+        plugin = Server(self.db, _roles(self), auth=self.server_auth())
+        return Litestar(route_handlers=routes, plugins=[plugin])
+
+    def run(self) -> None:
+        import uvicorn
+
+        uvicorn.run(self.app(), host=self.server_host, port=self.server_port, workers=1)
+
+
+class RoleAdd(Application, Database, ServerSettings):
+    """Grant an identity one of the application's roles."""
+
+    name = 'add'
+
+    @argument
+    def subject(self, sub: str) -> str:
+        """The identity's subject (a token's `sub`)."""
+        ...
+
+    @argument
+    def role(self, name: str) -> str:
+        """The role to grant."""
+        ...
+
+    @option
+    def issuer(self, iss: str | None = None) -> str | None:
+        """The identity's issuer (default: server.issuer)."""
+        ...
+
+    def run(self) -> None:
+        roles = _roles(self)
+        if self.role not in roles:
+            raise Failure(
+                f'no role {self.role!r} (roles: {", ".join(roles.names())})', ExitStatus.USAGE
+            )
+        iss = self.issuer or self.server_issuer
+        added = self.db.members.add(iss, self.subject, self.role)
+        held = 'granted' if added else 'held already'
+        print(f'{self.subject} ({iss}): {self.role} {held}')
+
+
+class RoleDrop(Application, Database, ServerSettings):
+    """Take a role away from an identity (with no role named: every role it holds)."""
+
+    name = 'drop'
+
+    @argument
+    def subject(self, sub: str) -> str:
+        """The identity's subject."""
+        ...
+
+    @argument
+    def role(self, name: str | None = None) -> str | None:
+        """The role to take away (default: all)."""
+        ...
+
+    @option
+    def issuer(self, iss: str | None = None) -> str | None:
+        """The identity's issuer (default: server.issuer)."""
+        ...
+
+    def run(self) -> int:
+        iss = self.issuer or self.server_issuer
+        gone = self.db.members.drop(iss, self.subject, self.role)
+        print(f'{self.subject} ({iss}): {gone} dropped')
+        return ExitStatus.SUCCESS if gone else ExitStatus.DATA
+
+
+class RoleShow(Application, Database):
+    """Show a role: what it reads and changes in each model, its budget, and who holds it."""
+
+    name = 'show'
+
+    @argument
+    def role(self, name: str) -> str:
+        """The role."""
+        ...
+
+    def run(self) -> None:
+        roles = _roles(self)
+        if self.role not in roles:
+            raise Failure(
+                f'no role {self.role!r} (roles: {", ".join(roles.names())})', ExitStatus.USAGE
+            )
+        role = roles[self.role]
+        default = ' (the default)' if roles.default == self.role else ''
+        print(f'{self.role}{default}')
+        for model, see in role.models.items():
+            info = info_of(model)
+            chosen = None if see.columns is None else {c.info.name for c in see.columns}
+            reads = [n for n, c in info.columns.items() if chosen is None or n in chosen or c.key]
+            scope = see.where
+            shown = (
+                'every row'
+                if scope is None
+                else ('a function of the identity' if callable(scope) else str(scope.pred))
+            )
+            print(f'  {model.__name__}: reads {", ".join(reads)}')
+            print(f'    rows: {shown}')
+            print(f'    update: {", ".join(sorted(c.info.name for c in see.update)) or "none"}')
+            print(f'    insert: {", ".join(sorted(c.info.name for c in see.insert)) or "none"}')
+        bounds = [f'{k} {v:,}' for k, v in vars(role.budget).items() if v is not None]
+        print(f'  budget: {", ".join(bounds) or "none"}')
+        held = [(i, s) for i, s, r in self.db.members.all() if r == self.role]
+        print(f'  held by: {", ".join(f"{s} ({i})" for i, s in held) or "no one"}')
+
+
+class RoleList(Application, Database):
+    """List every role, and who holds which."""
+
+    name = 'list'
+
+    def run(self) -> None:
+        roles = _roles(self)
+        members = self.db.members.all()
+        for name in roles.names():
+            default = ' (the default)' if roles.default == name else ''
+            count = sum(1 for _, _, r in members if r == name)
+            print(f'{name}{default}: {count} held')
+        for iss, sub, role in members:
+            unknown = '' if role in roles else '  (no such role in the application)'
+            print(f'  {sub} ({iss}): {role}{unknown}')
+
+
+class RoleCommand(ApplicationGroup):
+    """
+    Manage who holds the application's roles.
+
+    The roles are code (the application's ``roles``); who holds them is data, kept in the
+    site's index.db by issuer and subject.
+    """
+
+    name = 'role'
+    commands = (RoleAdd, RoleDrop, RoleShow, RoleList)
+
+
+class TokenCommand(Application, ServerSettings):
+    """
+    Sign an identity token with the application's own key.
+
+    The token names the subject, issuer and audience, and expires after --ttl; the roles it
+    may act as are those the subject holds (``role add``). There is no login endpoint: give
+    the token to its holder. Refused when the application accepts an outside issuer's tokens.
+    """
+
+    name = 'token'
+
+    @argument
+    def subject(self, sub: str) -> str:
+        """The identity's subject."""
+        ...
+
+    @option
+    def ttl(self, ttl: TimeDelta = TTL) -> TimeDelta:
+        """How long the token is good for."""
+        return ttl
+
+    def run(self) -> None:
+        from hypersqlite.server import make_key, sign
+
+        if not self.server_own_key:
+            raise Failure('tokens come from the outside issuer configured', ExitStatus.CONFIG)
+        if make_key(self.server_key):
+            print(f'made a signing key at {self.server_key}', file=sys.stderr)
+        print(
+            sign(
+                self.server_key,
+                sub=self.subject,
+                issuer=self.server_issuer,
+                audience=self.server_audience,
+                ttl=self.ttl,
+            )
+        )

@@ -226,7 +226,8 @@ SQL. Nothing is built in that case.
 
 ## The `db` commands (`hypersqlite.commands`)
 
-An application lists `DbCommand` among its commands. The site is the application's
+An application lists `DatabaseCommand` among its commands (`DbCommand` is the same group, by
+its earlier name). The site is the application's
 `database.path` setting (`<PREFIX>_DATABASE_PATH` in the environment), by default `db` in the
 program's lib directory. `maintain`, `seal` and `warm` take the maintenance lease, and exit with
 status 75 if another process holds it.
@@ -234,6 +235,7 @@ status 75 if another process holds it.
 | Command | Behaviour | Exit status |
 |---|---|---|
 | `db info` | Each table: hyper or ordinary, its policies, chunk counts and fresh replicas. | 0 |
+| `db chunks TABLE` | Each chunk, oldest first: id, state, rows (or `live`), the time its keys span, its replica (fresh, stale or none). | 0 |
 | `db check [TABLE ...] [--repair]` | `Table.check`, one line per problem, or `ok`. | 65 if anything is left wrong |
 | `db maintain [--loop] [--interval 60s]` | One pass, or a pass every interval until interrupted. | 75 if the lease is held elsewhere |
 | `db rotate TABLE` | Rotate now. | 0 |
@@ -243,13 +245,16 @@ status 75 if another process holds it.
 | `db drop TABLE --before TIME [--yes]` | Without `--yes`, say how many chunks may hold older rows. With it, run `drop_before`. | 0 |
 | `db rebuild TABLE` | `rebuild_index`. | 0 |
 
-Unknown or non-hyper table names exit with status 2.
+Unknown or non-hyper table names exit with status 2. When the application's class declares
+`models`, a model's name may stand for its table, and the site opens with the typed store, which
+creates the models' tables. `ServeCommand`, `RoleCommand` and `TokenCommand` are in
+[server.md](server.md).
 
 ### Mixins for the application's own commands
 
 | Mixin | Gives |
 |---|---|
-| `Database` | The settings `database.path` and `database.timeout`, and `self.store`, opened on first use and closed when the command ends. `Database.database_clock` is a class attribute that tests set to inject a clock. |
+| `Database` | The settings `database.path` and `database.timeout`, and `self.store`, opened on first use and closed when the command ends. With `models` on the application's class, `self.db` is the typed store over them (with its `roles`), and `self.store` is its engine. `Database.database_clock` is a class attribute that tests set to inject a clock. |
 | `MaintainedDatabase` | Everything in `Database`, plus `--no-maintain` and `database.maintain_every` (default 60 s). `self.maintain()` runs a maintenance pass under the lease at most once per interval and returns what it did, or `None`. Call it from the command's own loop. A kept lease is given back when the command ends. |
 
 ```python

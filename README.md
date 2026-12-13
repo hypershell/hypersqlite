@@ -55,7 +55,9 @@ with Store('data/site', Task) as db:  # creates what is missing
 pyright and mypy type all of it: `Task.status` is a `Column[str]`, `db.get` returns `Task |
 None`, and a query `into(Summary)` returns `list[Summary]`. `db.scoped(condition)` narrows a
 store for one caller (reads filtered, writes checked, inserts stamped), and
-`hypersqlite.aio.Store` has the same names, awaited.
+`hypersqlite.aio.Store` has the same names, awaited. Roles (`Role`, `See`) say what each caller
+may read and change, in-process with `db.as_role`, or over authenticated HTTP with the optional
+Server (`hypersqlite[server]`).
 
 ## Documentation
 
@@ -64,12 +66,14 @@ store for one caller (reads filtered, writes checked, inserts stamped), and
   the awaitable store.
 - [docs/reference.md](docs/reference.md) covers every public name, its arguments and what it
   raises.
+- [docs/server.md](docs/server.md) covers roles and the Server: a service in one file
+  ([examples/tasks.py](examples/tasks.py)), the generated routes, tokens and the commands.
 - [docs/layout.md](docs/layout.md) describes the files on disk and the guarantees the library
   keeps between them.
 - [docs/engine-guide.md](docs/engine-guide.md) and [docs/engine-reference.md](docs/engine-reference.md)
   describe the engine beneath the typed surface, `hypersqlite.tables`, and the `db` commands.
-- [examples/](examples/) holds worked examples: nine scenarios on the typed surface, and a task
-  queue, an event stream and operations on the engine. Each checks its answers against a plain
+- [examples/](examples/) holds worked examples: nine scenarios on the typed surface, a task
+  service in one file, and a task queue, an event stream and operations on the engine. Each checks its answers against a plain
   SQLite database.
 - [experiments/](experiments/) holds the measurements behind the design (E1 to E21), each with
   its script.
@@ -80,7 +84,8 @@ store for one caller (reads filtered, writes checked, inserts stamped), and
 
 - Python 3.14 or newer.
 - msgspec 0.23 and DuckDB 2.0 (installed with the package).
-- CmdKit 3.0 (installed with the package): rotation and duration types, and the `db` commands.
+- CmdKit 3.0 (installed with the package): rotation and duration types, and the commands.
+- For the Server, the `server` extra: Litestar 2.25 (with JWT), PyJWT 2.15 and Uvicorn 0.56.
 - One host. Many processes may share a store, with many readers and one writer at a time per
   chunk, on a local filesystem. SQLite's WAL mode needs shared memory, so a store must not be
   shared across hosts over a network filesystem.

@@ -68,6 +68,14 @@ LIBRARY_TABLES = (
         host TEXT NOT NULL,
         pid INTEGER NOT NULL,
         started TEXT NOT NULL)""",
+    # Who holds which of the application's roles: (issuer, subject, role). The roles themselves
+    # are code; this is the membership the Server checks and the role command manages.
+    """CREATE TABLE IF NOT EXISTS "_member" (
+        iss TEXT NOT NULL,
+        sub TEXT NOT NULL,
+        role TEXT NOT NULL,
+        added TEXT NOT NULL,
+        PRIMARY KEY (iss, sub, role)) STRICT""",
 )
 
 # Declared type of a bound column, by the declared type of the STRICT source column.

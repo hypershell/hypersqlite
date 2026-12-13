@@ -23,8 +23,17 @@ dependencies = [
     "msgspec==0.23.0",
 ]
 
+[project.optional-dependencies]
+# The optional Server: generated routes, roles and the serve, role and token commands.
+server = [
+    "litestar[jwt]==2.25.0",
+    "pyjwt[crypto]==2.15.1",
+    "uvicorn==0.56.0",
+]
+
 [dependency-groups]
 dev = [
+    "hypersqlite[server]",
     "hypothesis>=6.173",
     "pytest>=9.2",
     "ruff>=0.17.7",

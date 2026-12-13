@@ -16,7 +16,9 @@ sealed chunks for analytics.
         mine = db.scoped(Task.owner == 'ada')     # reads narrowed, writes checked
         db.duck(t'SELECT median(x) FROM {Task}')  # the hatch: DuckDB SQL as a t-string
 
-`hypersqlite.aio.Store` is the same store with the same names, awaitable.
+`hypersqlite.aio.Store` is the same store with the same names, awaitable. Roles (`Role`,
+`Roles`, `See`) say what an identity may read and change: `db.as_role(name, who)` in-process,
+and the optional Server (`hypersqlite[server]`, `hypersqlite.server`) over HTTP.
 
 The typed surface is the interface. The engine beneath it, chunk files
 tracked in index.db, is `hypersqlite.tables`; whether it is public is not ruled.
@@ -45,6 +47,7 @@ from hypersqlite.ids import id_floor, id_time
 from hypersqlite.model import MINT, NULL, Col, Hyper, Indexed, Key, Ref, Stat, Table, default
 from hypersqlite.planner import Planned
 from hypersqlite.query import Page, Query
+from hypersqlite.roles import Budget, BudgetError, Role, Roles, See, Who
 from hypersqlite.store import SetReport, Store
 
 __version__ = '0.0.0a0'
@@ -54,5 +57,6 @@ __all__ = [
     'Query', 'Page', 'Column', 'Where', 'Planned', 'SetReport',
     'count', 'sum', 'avg', 'min', 'max', 'median', 'count_distinct', 'quantile',
     'id_floor', 'id_time',
-    'HyperError', 'IdRangeError', 'NotExactError', 'PlanMismatchError', 'ScopeError',
+    'Role', 'Roles', 'See', 'Budget', 'Who',
+    'HyperError', 'IdRangeError', 'NotExactError', 'PlanMismatchError', 'ScopeError', 'BudgetError',
 ]  # fmt: skip

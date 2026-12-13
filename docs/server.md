@@ -1,0 +1,238 @@
+# The Server
+
+The Server answers typed queries over authenticated HTTP, as each caller's role allows. It is
+not remote SQLite: the wire carries the grammar of the typed surface (conditions on columns, a
+page, a key), never SQL, and never DuckDB. It is optional: `pip install 'hypersqlite[server]'`
+adds Litestar, PyJWT and Uvicorn, pinned.
+
+- **Roles are code.** The application declares what each role may read and change in each
+  model.
+- **Membership is data.** Who holds a role is a table in the site's index.db, keyed by the
+  identity's issuer and subject, and managed with the `role` command.
+- **A token carries an identity, not permissions.** It is verified with a public key or a JWKS
+  address, and its `sub` and `iss` are looked up in the membership table.
+
+## A service in one file
+
+[examples/tasks.py](../examples/tasks.py) is a whole service: a model, two roles, the commands,
+a route of its own, and the generated API. It is a PEP 723 script, so `uv` runs it with its
+dependencies:
+
+```console
+$ uv run examples/tasks.py seed 500
+inserted 500 tasks
+$ uv run examples/tasks.py role add ada owner
+ada (tasks): owner granted
+$ uv run examples/tasks.py role add grace analyst
+grace (tasks): analyst granted
+$ TOKEN=$(uv run examples/tasks.py token ada)
+made a signing key at .../server-key.pem
+$ uv run examples/tasks.py serve
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+```
+
+From another terminal:
+
+```console
+$ curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8000/task?status=failed&size=2'
+{"id":"01a26db6-dc32-7fdf-b004-737b6bac8889","owner":"ada","status":"failed","duration":587.2,"command":"run --seed 697"}
+{"id":"01a26db6-dc32-7fb2-b462-e172cf3856f6","owner":"ada","status":"failed","duration":458.3,"command":"run --seed 920"}
+$ curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8000/summary?since=1d'
+[{"status":"completed","n":79},{"status":"failed","n":13},{"status":"queued","n":3},{"status":"running","n":4}]
+```
+
+ada's token sees ada's tasks only. A token for grace, an analyst, sees everyone's tasks from
+the last 90 days, but only `id`, `status` and `duration`.
+
+The application is a CmdKit group whose class names its models, roles and own routes:
+
+```python
+class Tasks(ApplicationGroup):
+    """A task service."""
+
+    name = 'tasks'
+    models = (Task,)
+    roles = ROLES
+    routes = (summary,)  # served beside the generated routes
+    commands = (ConfigCommand, DatabaseCommand, ServeCommand, RoleCommand, TokenCommand, Seed)
+```
+
+## Roles
+
+```python
+from hypersqlite import Budget, Role, Roles, See
+
+ROLES = Roles(
+    owner=Role(
+        {
+            Task: See(
+                where=lambda who: Task.owner == who.sub,
+                update={Task.status, Task.duration},
+                insert={Task.command},
+            )
+        }
+    ),
+    analyst=Role(
+        {Task: See(columns={Task.id, Task.status, Task.duration}, where=Task.id.since('90d'))},
+        budget=Budget(chunks=24 * 90),
+    ),
+    default='owner',
+)
+```
+
+A role maps each model it may touch to one `See`. A model the role does not name is invisible
+to it.
+
+| `See(...)` | Means | Default |
+|---|---|---|
+| `columns=` | the columns the role reads; the key is always read | every column |
+| `where=` | a condition, or a function from the identity (`who`) to one. It is ANDed into every read, and every write is checked against it (a scope) | every row |
+| `update=` | the columns the role may `set` (only columns it reads, never the key) | none |
+| `insert=` | the columns the role may give on insert. Any other column takes the scope's equality (`Task.owner == who.sub` stamps the owner) or the model's default | none: no inserts |
+
+`See()` alone is every row and column, read only.
+
+**Hidden columns** leave the caller's grammar. A role cannot filter, sort, group or aggregate
+on a column it does not read, or name it in `into()`. Its rows come back as the role's
+projection of the model: a Struct named `TaskView`, with only the columns the role reads. When
+the role reads every column, its rows are the model itself.
+
+**Budgets** bound what one query may keep: `Budget(chunks=, rows=, bytes=)`, each optional. The
+bound is counted on the chunks that the scope and the condition keep, whatever the route. A
+search that reads newest first counts every chunk it may walk, so narrow it with `since=`. A
+query over the budget is refused before it runs, with `BudgetError` (a `ScopeError`), or 403
+over HTTP. A `get` by key reads one chunk and is not counted.
+
+**Identity.** `Who(iss=, sub=, claims=)` is a verified identity: its issuer, its subject, and the
+token's other claims.
+
+## In-process: `db.as_role`
+
+```python
+db = Store('data/site', Task, roles=ROLES)
+view = db.as_role('owner', Who(iss='tasks', sub='ada'))
+view.all(Task.where(Task.status == 'failed').newest(10))  # ada's rows
+view.insert(Task, {'command': 'run'})  # owner stamped 'ada'
+view.set(Task, key, owner='grace')  # ScopeError: owner is not a column the role may set
+```
+
+`as_role` returns a `RoleStore` with the store's names: `all`, `first`, `get`, `plan`,
+`explain`, `insert`, `set`, `set_where`, and `schema()` (what the role reads and changes). It has
+no hatch, because raw SQL could read a hidden column. The caller vouches for `who` and for its
+holding the role: `as_role` does not read the membership table, and the Server checks both.
+
+`db.members` is the membership table: `add(iss, sub, role)`, `drop(iss, sub, role=None)`,
+`of(iss, sub)` (the role names held) and `all()`. The table is part of the library: the engine
+refuses writes to it from SQL.
+
+## Over HTTP
+
+For each model the roles name, the router serves these routes for the caller's active role:
+
+| Route | Does | Answers |
+|---|---|---|
+| `GET /{table}` | search: rows newest first, streamed, a page at a time | 200 |
+| `GET /{table}/{key}` | the row with this key | 200, or 404 when it is missing or the role's scope hides it |
+| `POST /{table}` | insert a JSON object, or a list of them | 201, with the rows as stored |
+| `PATCH /{table}/{key}` | set columns from a JSON object | 200 with the row, or 404 |
+| `GET /_schema` | the active role, and for each model it sees: its table, key, columns (name, type, nullable), what it may update and insert, and its budget | 200 |
+
+**Search.** The query string is the filter:
+
+- `col=value` matches a column the role reads that has stats or an index (`Stat[...]` or
+  `Indexed`). Repeat it (`status=failed&status=queued`) for any of several values.
+- `since=` takes a length of time (`90s`, `15m`, `2h`, `3d`) or an ISO datetime, on a hyper
+  model's key.
+- `size=` is the most rows returned (default 50, at most 10,000).
+- `after=` is the last key of the previous page.
+
+Anything else is a 400 that lists the filters the role has, so a hidden column cannot be named.
+
+**Formats.** Search rows stream as NDJSON (`application/x-ndjson`), one object a line. A request
+that accepts `application/msgpack` gets MessagePack instead: one value a row, back to back. A
+search reads its rows a page at a time, so it stops when the client goes away. Single rows are
+JSON, or MessagePack on request.
+
+**Status codes:**
+
+- **401:** no bearer token, or one that fails verification (signature, expiry, audience,
+  issuer).
+- **403:** no membership, a role not held, a write the role may not make, a value outside its
+  scope, or a budget exceeded.
+- **400:** a filter, body or `X-Role` the grammar refuses, or a role that must be named.
+
+**The active role** is named by the `X-Role` header. Without it, the caller gets the roles'
+default if they hold it, else the one role they hold; holding several and no default, they
+must name one (400).
+
+## Tokens
+
+By default the application signs its own tokens. `token <subject>` signs one with an Ed25519
+key kept at the `server.key` setting: `server-key.pem` in the program's lib directory, made on
+first use with mode 600. The token holds `sub`, `iss`, `aud` and `exp` (`--ttl`, default 1h),
+and nothing about roles. There is no login endpoint: give the token to its holder.
+
+To accept another issuer's tokens instead, set `server.public_key` (PEM text, or a path to it)
+or `server.jwks` (the issuer's JWKS address); `token` is then refused. `server.issuer` and
+`server.audience` are the `iss` and `aud` every token must carry. Both default to the program's
+name. Keep the key and the settings out of the repository: CmdKit reads them from
+configuration files and the environment (`TASKS_SERVER_JWKS=...`).
+
+## The commands
+
+`hypersqlite.commands` holds the groups an application lists:
+
+| Command | Does |
+|---|---|
+| `DatabaseCommand` (`db`) | `info`, `chunks`, `check`, `maintain`, `rotate`, `seal`, `warm`, `gc`, `drop` and `rebuild`, naming tables by table or model. `db chunks task` lists each chunk: state, rows, the time its keys span, and its replica |
+| `ServeCommand` (`serve`) | serves the generated routes and the class's `routes`, in one process on one host, at `server.host` (127.0.0.1) and `server.port` (8000). Override `app()` to build your own Litestar application |
+| `RoleCommand` (`role`) | `add <subject> <role>`, `drop <subject> [<role>]` (each takes `--issuer`, default `server.issuer`), `show <role>`, `list` |
+| `TokenCommand` (`token`) | `token <subject> [--ttl 1h]`: an identity token signed with the application's own key |
+
+A command of the application's own mixes in `Database` for `self.db`, the typed store over the
+application's models with its roles.
+
+## Your own routes
+
+A handler can ask for the caller's narrowed store and the rest of the request's typed parts:
+
+```python
+@get('/summary')
+async def summary(db: Scoped[RoleStore], where: Filter[Task]) -> list[StatusCount]:
+    query = Task.where(where).group(Task.status).agg(n=count()).into(StatusCount)
+    return await asyncio.to_thread(db.all, query)
+```
+
+| Parameter | Is |
+|---|---|
+| `Scoped[RoleStore]` | the request's `RoleStore`: its role, its identity, its budget |
+| `Filter[Model]` | the query string's condition, in the search grammar (None when there is none) |
+| `Page` | a key cursor from `after` and `size` |
+| `Claims` | the verified identity (`Who`) |
+
+`ServeCommand` wires them for the routes the class lists. In an application of your own, the
+`Server` plugin does the same and adds the generated routes:
+
+```python
+from hypersqlite.server import Auth, Server, router
+
+auth = Auth(
+    audience='tasks', issuer='https://idp.example.org/', jwks='https://idp.example.org/jwks'
+)
+app = Litestar(route_handlers=[summary], plugins=[Server(db, ROLES, auth=auth)])
+# or only the generated routes, beside handlers that need none of the markers:
+app = Litestar(route_handlers=[my_routes, router(db, ROLES, auth=auth)])
+```
+
+Without `auth=`, `router` and `Server` read `HYPERSQLITE_SERVER_AUDIENCE`,
+`HYPERSQLITE_SERVER_ISSUER`, and `HYPERSQLITE_SERVER_PUBLIC_KEY` or `HYPERSQLITE_SERVER_JWKS`.
+`Auth(secret=...)` (HS256) exists for tests only.
+
+## Not here, yet
+
+- A typed query endpoint (aggregates and groups over HTTP) and a remote client.
+- Arrow responses.
+- An audit log or a live tail.
+
+One process serves a site on one host. Aggregates and anything beyond the generated routes
+belong in the application's own handlers.

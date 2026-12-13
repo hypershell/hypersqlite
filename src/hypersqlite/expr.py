@@ -64,6 +64,13 @@ class Since(Pred):
     start: timedelta | datetime
     end: timedelta | datetime | None = None
 
+    def __str__(self) -> str:
+        def shown(value: timedelta | datetime) -> str:
+            return f'now - {value}' if isinstance(value, timedelta) else value.isoformat()
+
+        upper = '' if self.end is None else f' AND {self.column} < id({shown(self.end)})'
+        return f'{self.column} >= id({shown(self.start)}){upper}'
+
 
 def resolve(pred: Pred | None, now: datetime) -> Pred | None:
     """The engine predicate: every Since becomes id_floor(start) <= key (< id_floor(end))."""

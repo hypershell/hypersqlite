@@ -115,6 +115,8 @@ Store(
     duck_rows_per_chunk=0,
     connections=64,
     scoped_duck_rows=None,
+    roles=None,
+    busy_timeout=30.0,
     test_mode=None,
 )
 ```
@@ -127,8 +129,9 @@ uses: the pool for partial aggregates, which runs when a plan keeps two or more 
 every chunk it keeps is sealed with a fresh replica and their rows exceed `duck_rows +
 duck_rows_per_chunk × chunks`; `duck_rows=None` turns that off. `connections` bounds the read
 connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
-most that many rows (None: a scoped store refuses the hatch). `test_mode` (default:
-`HYPERSQLITE_TEST_MODE`) turns pruning off.
+most that many rows (None: a scoped store refuses the hatch). `roles` are the application's
+roles, for `as_role`. `busy_timeout` is how long, in seconds, to wait for a lock another process
+holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 
 | Call | Returns |
 |---|---|
@@ -144,6 +147,8 @@ most that many rows (None: a scoped store refuses the hatch). `test_mode` (defau
 | `db.scoped(*conditions)` | the same store, narrowed: each condition (one model's columns) ANDed into reads of its model and checked on writes |
 | `db.duck(t'...', into=None)` | DuckDB SQL as a t-string (below): tuples, or `into` Structs |
 | `db.aio` | the same store, awaitable (`hypersqlite.aio.Store`) |
+| `db.as_role(name, who)` | a `RoleStore`: the store as role `name` sees it for identity `who` ([server.md](server.md)); ScopeError for an unknown role |
+| `db.members` | the membership table: `add(iss, sub, role)`, `drop(iss, sub, role=None)`, `of(iss, sub)`, `all()` |
 | `db.maintain(keep_lease=False)` | one maintenance pass (None: another process holds the lease) |
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |
@@ -200,11 +205,22 @@ access and configuration are locked.
 methods, awaited (`scoped` returns an awaitable store at once). `sync` is the store beneath.
 `async with` closes it.
 
+### Roles
+
+`Roles(default=None, **roles)` names the application's roles. `Role(models, budget=Budget())`
+maps each model to a `See(columns=None, where=None, update=(), insert=())`. `Budget(chunks=None,
+rows=None, bytes=None)` bounds a query's kept chunks. `Who(iss, sub, claims={})` is a verified
+identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `set`,
+`set_where`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
+projection Struct). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
+the handler markers. All of it is in [server.md](server.md).
+
 ## Errors
 
 | Error | When |
 |---|---|
 | `TypeError` | a value of the wrong type, an `into` that does not fit, `and` between conditions, a write to a key, a column the model lacks |
 | `ValueError` | a negative limit, a quantile outside 0..1, a whole-query aggregate forced onto SQLite |
-| `ScopeError` | a write that would leave a row outside a scoped store's scope; a scoped hatch without `scoped_duck_rows`, or past it; a join to a scoped model (a `HyperError` and a `PermissionError`) |
+| `ScopeError` | a write that would leave a row outside a scoped store's scope; a scoped hatch without `scoped_duck_rows`, or past it; a join to a scoped model; a hidden column, a model or write a role does not have (a `HyperError` and a `PermissionError`) |
+| `BudgetError` | a query that keeps more chunks, rows or bytes than its role's budget, refused before it runs (a `ScopeError`) |
 | `HyperError`, `IdRangeError`, `NotExactError`, `PlanMismatchError` | from the engine: see its [reference](engine-reference.md) |

@@ -229,7 +229,7 @@ where it suits your program: from its main loop, from a CmdKit command using the
 
 ### The `db` commands
 
-Mount `hypersqlite.commands.DbCommand` in your CmdKit application, as you would CmdKit's
+Mount `hypersqlite.commands.DatabaseCommand` in your CmdKit application, as you would CmdKit's
 `ConfigCommand`:
 
 ```console

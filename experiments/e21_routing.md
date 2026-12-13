@@ -1,6 +1,6 @@
 # E21: routing under the thread maximum, and the split plan
 
-Recorded by `experiments/e21_routing.py` on 2026-12-12.
+Recorded by `experiments/e21_routing.py` on 2026-12-13.
 
 ## Question
 
@@ -117,6 +117,37 @@ The first run of this experiment, on the executor of phase 1, and the run above,
 | 100,000 | 16 | 1,700,000 | 102.6 | 69.0 | 36.0 | 17.0 | 19.7 | 2.85 |
 | 100,000 | 32 | 3,300,000 | 186.3 | 81.4 | 42.3 | 22.8 | 18.5 | 4.41 |
 
+## Results: the split as built (ms)
+
+The same stores and windows, after the split went into the planner: the store as it plans now, at the default rule (250,000 rows, 0 a chunk), against SQLite forced, in the same run, beside the split by hand above:
+
+| rows a chunk | sealed chunks | rows | route | SQLite | store | split by hand | SQLite / store |
+|---|---|---|---|---|---|---|---|
+| 1,000 | 1 | 2,000 | sqlite | 0.4 | 0.4 | 9.8 | 1.02 |
+| 1,000 | 2 | 3,000 | sqlite | 0.5 | 0.5 | 9.8 | 1.02 |
+| 1,000 | 4 | 5,000 | sqlite | 0.8 | 0.8 | 11.0 | 1.00 |
+| 1,000 | 8 | 9,000 | sqlite | 1.4 | 1.4 | 13.0 | 0.99 |
+| 1,000 | 16 | 17,000 | sqlite | 2.6 | 2.6 | 15.1 | 1.00 |
+| 1,000 | 32 | 33,000 | sqlite | 5.0 | 5.1 | 18.3 | 0.99 |
+| 1,000 | 64 | 65,000 | sqlite | 10.1 | 10.2 | 25.4 | 0.99 |
+| 1,000 | 128 | 129,000 | sqlite | 38.7 | 38.0 | 40.2 | 1.02 |
+| 1,000 | 256 | 257,000 | split | 110.6 | 68.5 | 68.3 | 1.61 |
+| 1,000 | 512 | 513,000 | split | 256.7 | 125.2 | 126.6 | 2.05 |
+| 10,000 | 1 | 20,000 | sqlite | 1.5 | 1.5 | 11.7 | 1.01 |
+| 10,000 | 2 | 30,000 | sqlite | 1.6 | 1.6 | 11.5 | 1.01 |
+| 10,000 | 4 | 50,000 | sqlite | 3.1 | 3.0 | 13.2 | 1.03 |
+| 10,000 | 8 | 90,000 | sqlite | 4.5 | 4.3 | 15.2 | 1.04 |
+| 10,000 | 16 | 170,000 | sqlite | 7.7 | 7.6 | 16.8 | 1.01 |
+| 10,000 | 32 | 330,000 | split | 13.8 | 20.7 | 20.6 | 0.67 |
+| 10,000 | 64 | 650,000 | split | 25.9 | 28.8 | 29.2 | 0.90 |
+| 10,000 | 128 | 1,290,000 | split | 62.9 | 46.2 | 47.4 | 1.36 |
+| 100,000 | 1 | 200,000 | sqlite | 18.4 | 18.1 | 27.5 | 1.02 |
+| 100,000 | 2 | 300,000 | sqlite | 20.1 | 19.6 | 28.1 | 1.03 |
+| 100,000 | 4 | 500,000 | split | 38.9 | 31.2 | 30.5 | 1.25 |
+| 100,000 | 8 | 900,000 | split | 59.8 | 33.6 | 32.9 | 1.78 |
+| 100,000 | 16 | 1,700,000 | split | 102.6 | 38.9 | 36.0 | 2.64 |
+| 100,000 | 32 | 3,300,000 | split | 187.2 | 47.2 | 42.3 | 3.97 |
+
 ## Reading
 
 **The cap costs DuckDB little.** At four threads DuckDB costs about 13 ms to start, 5.2 ns a row
@@ -144,15 +175,15 @@ connections opened for one read: 10.1 ms at 64 chunks, and nothing held is close
 bound each further chunk still costs about 0.5 ms, which is why the rule needs no part a chunk.
 A larger bound would move that point; each held connection costs two file descriptors.
 
-**As ruled, the route does not fire on a table that is being written.** A plan with a live
-chunk stays on SQLite, and every plan keeps the table's active chunk: its rows have no recorded
-bounds until it seals, so no condition can rule it out. A hyper table always has an active
-chunk, so a distributive aggregate goes to DuckDB on its own only when a plan keeps no live
-chunk. The rule is built and tested with plans of sealed chunks; in use it waits on the split.
+**As first ruled, the route did not fire on a table that is being written.** A plan with a
+live chunk stayed on SQLite, and every plan keeps the table's active chunk: its rows have no
+recorded bounds until it seals, so no condition can rule it out. A hyper table always has an
+active chunk, so a distributive aggregate went to DuckDB on its own only when a plan kept no live
+chunk.
 
 **The split plan does what the rule is for.** With a live chunk as large as a sealed one and a
-window that reaches it, the split (fresh replicas as one DuckDB statement of partials, the live
-chunk as SQLite partials, combined) against the store today:
+window that reaches it, the split by hand (fresh replicas as one DuckDB statement of partials,
+the live chunk as SQLite partials, combined) against the store as it then planned:
 
 - Chunks of 100,000 rows: faster from 4 sealed chunks (1.30 times) to 32 (4.4 times: 42 against
   186 ms).
@@ -161,9 +192,15 @@ chunk as SQLite partials, combined) against the store today:
 
 It beats the whole query in DuckDB at every size: that route snapshots the live chunk on every
 run (57 against 28 ms at one sealed chunk of 100,000 rows). The SQLite part costs what the live
-chunk costs, and the DuckDB part follows the cost model. The split pays roughly where the rule
-says DuckDB pays, applied to the sealed fresh rows alone: 400,000 rows at 4 chunks of 100,000,
-256,000 at 256 chunks of 1,000. It misses at 32 chunks of 10,000 rows (320,000 rows: 0.66
-times). So the rule, applied to the sealed part of a plan with its live, dirty and stale chunks
-left as SQLite partials, would route as intended. The split is measured here, not built into the
-planner.
+chunk costs, and the DuckDB part follows the cost model.
+
+**The split is built.** The planner now applies the routing rule to the sealed chunks of a plan
+that have fresh replicas, runs them as one DuckDB statement of partials, and runs every other
+chunk (live, dirty, a stale replica) as SQLite partials, one part after the other. On the same
+stores at the default rule (250,000 rows, nothing a chunk) it stays on SQLite below the rule
+(the split by hand above split every window) and, where it splits, matches the split by hand:
+1.25 times faster at 4 chunks of 100,000 rows and 3.97 times at 32
+(47 against 187 ms), 1.61 and 2.05 times at 256 and 512 chunks of 1,000, 1.36 times at 128 of
+10,000. It costs where E21 said the rule would miss: 32 chunks of 10,000 rows (330,000 rows,
+0.67 times) and 64 (0.90 times). The defaults stand as ruled; a per-chunk term would move those
+two points back to SQLite at the price of the small-chunk wins.

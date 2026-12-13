@@ -137,18 +137,23 @@ checked when `into` is called. Without it, aggregate rows are dicts.
    4). Threads fetching rows hand the GIL back and forth on every row and run slower together,
    and small chunks gain nothing from the pool (E15, E20).
 4. **Route.** `median`, `count_distinct` and `quantile` have no per-chunk part: the whole query
-   runs in DuckDB over the chunks' Parquet replicas. A distributive aggregate runs there too
-   when every chunk it keeps is sealed with a fresh replica and they hold more than `duck_rows +
-   duck_rows_per_chunk × chunks` rows (by default 250,000, and nothing a chunk): DuckDB costs
-   about 13 ms to start and a few nanoseconds a row, SQLite a fraction of a microsecond a row
-   (E20, E21). A plan that keeps a live chunk stays on SQLite, and every plan keeps a table's
-   active chunk (its rows have no recorded bounds yet), so for now a distributive aggregate
-   takes this route only on a table with no live chunk. An integer sum that overflows in one
-   chunk's partial runs again in DuckDB, whose sum is exact. DuckDB runs with at most `workers`
-   threads. `db.all(query, engine='duckdb')` forces that route, `engine='sqlite'` keeps a
+   runs in DuckDB over the chunks' Parquet replicas. A distributive aggregate splits: the
+   sealed chunks it keeps that have fresh replicas run as one DuckDB statement of partials when
+   they hold more than `duck_rows + duck_rows_per_chunk × chunks` rows (by default 250,000, and
+   nothing a chunk), and every other chunk it keeps (the live chunk, a dirty one, one whose
+   replica is stale) runs as SQLite partials; the partials combine as above. DuckDB costs about
+   13 ms to start and a few nanoseconds a row, SQLite a fraction of a microsecond a row (E20,
+   E21). Every plan keeps a table's active chunk (its rows have no recorded bounds yet), so on a
+   table being written the split is the route; with no chunk left over, the whole query goes to
+   DuckDB. The two parts run one after the other, each within `workers` threads. The DuckDB part
+   reads the same predicate as the SQLite part, the store's scope included. An integer sum that
+   overflows in one chunk's partial runs again in DuckDB, whose sum is exact.
+   `db.all(query, engine='duckdb')` forces the whole query into DuckDB, `engine='sqlite'` keeps a
    distributive aggregate off it.
 
-`db.explain(query)` shows the route, the schedule, the predicate and the chunks kept.
+`db.explain(query)` shows the route (`sqlite`, `duckdb`, or `split`), the schedule, the predicate
+and the chunks kept; for a split, why, how many chunks each part reads, and the DuckDB
+partials.
 
 Each thread keeps at most `connections` read connections to chunk files (64 by default), the
 least recently used closed first, and they close when the thread ends. A query holds them for

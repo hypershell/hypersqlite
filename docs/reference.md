@@ -126,9 +126,11 @@ Opens (or creates) the site at `path` and creates what is missing for each model
 the hyper policy, the stats and the indexes. `clock` (a callable returning an aware datetime)
 replaces the wall clock for rotation, ids and windows. `workers` is the most threads a query
 uses: the pool for partial aggregates, which runs when a plan keeps two or more chunks averaging
-`parallel_rows` rows, and DuckDB's own threads. A distributive aggregate runs in DuckDB when
-every chunk it keeps is sealed with a fresh replica and their rows exceed `duck_rows +
-duck_rows_per_chunk × chunks`; `duck_rows=None` turns that off. `connections` bounds the read
+`parallel_rows` rows, and DuckDB's own threads. A distributive aggregate reads the sealed
+chunks it keeps that have fresh replicas in DuckDB when their rows exceed `duck_rows +
+duck_rows_per_chunk × those chunks`, as one statement of partials, and every other chunk as
+SQLite partials (a split plan); with no other chunk, the whole query runs in DuckDB.
+`duck_rows=None` turns that off. `connections` bounds the read
 connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
 most that many rows (None: a scoped store refuses the hatch). `roles` are the application's
 roles, for `as_role`. `busy_timeout` is how long, in seconds, to wait for a lock another process
@@ -139,7 +141,7 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.get(Model, key)` | the row, or None |
 | `db.all(query, engine=None)` | `list[R]`; `engine='duckdb'` forces the DuckDB route, `'sqlite'` refuses a whole-query aggregate |
 | `db.first(query)` | `R \| None`; reading stops at the first row |
-| `db.plan(query)` | a `Planned`: `route`, `schedule`, `fragments`, `predicate`, `routed` (why it went to DuckDB), `explain()` |
+| `db.plan(query)` | a `Planned`: `route` (`sqlite`, `duckdb` or `split`), `schedule`, `fragments` (the SQLite chunks), `duck_chunks` (a split's fresh replicas), `predicate`, `routed` (why it went to DuckDB), `explain()` |
 | `db.explain(query)` | the route, the schedule, the predicate and the chunks kept |
 | `db.insert(row)`, `db.insert(rows)` | the row or rows back, MINT keys minted; one transaction |
 | `db.insert(Model, data)`, `db.insert(Model, [data, ...])` | the same, each row built from a mapping or a Struct: a column left out takes the scope's equality, else the model's default |
@@ -165,7 +167,7 @@ and `complete` (nothing failed).
 | rows, ordered | same SQL, ORDER BY | k-way merge | calling thread |
 | newest(n) | top n by key | first n by key | calling thread, newest first, stops early |
 | get(key) | point lookup | first hit | calling thread, newest chunk first |
-| count, sum, min, max, avg | partials | reduce | the pool for 2+ chunks averaging `parallel_rows`, else the calling thread; DuckDB past the routing rule |
+| count, sum, min, max, avg | partials | reduce | the pool for 2+ chunks averaging `parallel_rows`, else the calling thread; past the routing rule, the fresh replicas as one DuckDB statement of partials first (a split), or the whole query in DuckDB when every chunk is fresh |
 | group | partial groups | merge by group | as above |
 | join to an ordinary table | join, `index.db` attached | concatenate | calling thread |
 | median, count_distinct, quantile | none | none | the whole query in DuckDB |

@@ -16,8 +16,11 @@ on the library itself (`hypersqlite.Store`):
    such a plan stays on SQLite. Measured against it: the whole query in DuckDB (the live chunk
    snapshotted), and a split plan: the sealed chunks with fresh replicas as one DuckDB
    statement of partials, the live chunk as SQLite partials, combined.
+3. Built: the split as the planner now builds it, on the same stores, at the default rule: the
+   store's own plan against SQLite, beside part 2's split by hand.
 
-Usage: `e21_routing.py crossover`, `e21_routing.py split`, `e21_routing.py report`.
+Usage: `e21_routing.py crossover`, `e21_routing.py split`, `e21_routing.py built`,
+`e21_routing.py report`.
 Each part keeps its numbers in `$HYPERSQLITE_SCRATCH/e21/<part>.json`; `report` writes the md.
 """
 
@@ -282,6 +285,39 @@ def split() -> None:
     save('split', found)
 
 
+# ---------------------------------------------------------------- part 3: the split as built
+
+
+def built() -> None:
+    found = []
+    for rows_per_chunk, total in SIZES:
+        folder = Path(tempfile.mkdtemp(prefix=f'built-{rows_per_chunk}-', dir=data()))
+        live = rows_per_chunk
+        db, _ = build(folder, rows_per_chunk, total, live)
+        using(db, CAP, 10_000)
+        db.duck_rows, db.duck_rows_per_chunk = DUCK_ROWS, DUCK_ROWS_PER_CHUNK
+        try:
+            for c in doubling(total):
+                q = query(total, c)
+                want = counts(db.all(q, engine='sqlite'))
+                planned = db.plan(q)
+                assert counts(planned.run()) == want
+                row: dict[str, Any] = {
+                    'rows_per_chunk': rows_per_chunk,
+                    'chunks': c,
+                    'rows': c * rows_per_chunk + live,
+                    'route': planned.route,
+                    'sqlite': timed_median(lambda q=q, d=db: d.all(q, engine='sqlite')),
+                    'store': timed_median(lambda q=q, d=db: d.all(q)),
+                }
+                found.append(row)
+                print(json.dumps(row), flush=True)
+                save('built', found)
+        finally:
+            db.close()
+    save('built', found)
+
+
 # ---------------------------------------------------------------- report
 
 
@@ -355,7 +391,7 @@ def bound_rows(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> lis
 
 
 def report() -> None:
-    cross, splits = load('crossover'), load('split')
+    cross, splits, made = load('crossover'), load('split'), load('built') or []
     duck = {name: fit_duck(cross, name) for name in ('duck_1', 'duck_4', 'duck_default')}
     pooled = [
         r['sqlite_store'] / r['rows']
@@ -412,6 +448,20 @@ def report() -> None:
             f'{r["sqlite"] / r["split"]:.2f}',
         )
         for r in splits
+    ]
+    by_hand = {(r['rows_per_chunk'], r['chunks']): r for r in splits}
+    built_rows = [
+        (
+            f'{r["rows_per_chunk"]:,}',
+            r['chunks'],
+            f'{r["rows"]:,}',
+            r['route'],
+            ms(r['sqlite']),
+            ms(r['store']),
+            ms(by_hand[k]['split']) if (k := (r['rows_per_chunk'], r['chunks'])) in by_hand else '',
+            f'{r["sqlite"] / r["store"]:.2f}',
+        )
+        for r in made
     ]
     sections = [
         (
@@ -509,6 +559,25 @@ def report() -> None:
                 split_rows,
             ),
         ),  # fmt: skip
+        (
+            'Results: the split as built (ms)',
+            'The same stores and windows, after the split went into the planner: the store as it '
+            f'plans now, at the default rule ({DUCK_ROWS:,} rows, {DUCK_ROWS_PER_CHUNK} a chunk), '
+            'against SQLite forced, in the same run, beside the split by hand above:\n\n'
+            + md_table(
+                (
+                    'rows a chunk',
+                    'sealed chunks',
+                    'rows',
+                    'route',
+                    'SQLite',
+                    'store',
+                    'split by hand',
+                    'SQLite / store',
+                ),
+                built_rows,
+            ),
+        ),  # fmt: skip
         ('Reading', READING),
     ]
     path = write_result(
@@ -544,15 +613,15 @@ connections opened for one read: 10.1 ms at 64 chunks, and nothing held is close
 bound each further chunk still costs about 0.5 ms, which is why the rule needs no part a chunk.
 A larger bound would move that point; each held connection costs two file descriptors.
 
-**As ruled, the route does not fire on a table that is being written.** A plan with a live
-chunk stays on SQLite, and every plan keeps the table's active chunk: its rows have no recorded
-bounds until it seals, so no condition can rule it out. A hyper table always has an active
-chunk, so a distributive aggregate goes to DuckDB on its own only when a plan keeps no live
-chunk. The rule is built and tested with plans of sealed chunks; in use it waits on the split.
+**As first ruled, the route did not fire on a table that is being written.** A plan with a
+live chunk stayed on SQLite, and every plan keeps the table's active chunk: its rows have no
+recorded bounds until it seals, so no condition can rule it out. A hyper table always has an
+active chunk, so a distributive aggregate went to DuckDB on its own only when a plan kept no live
+chunk.
 
 **The split plan does what the rule is for.** With a live chunk as large as a sealed one and a
-window that reaches it, the split (fresh replicas as one DuckDB statement of partials, the live
-chunk as SQLite partials, combined) against the store today:
+window that reaches it, the split by hand (fresh replicas as one DuckDB statement of partials,
+the live chunk as SQLite partials, combined) against the store as it then planned:
 
 - Chunks of 100,000 rows: faster from 4 sealed chunks (1.30 times) to 32 (4.4 times: 42 against
   186 ms).
@@ -561,12 +630,18 @@ chunk as SQLite partials, combined) against the store today:
 
 It beats the whole query in DuckDB at every size: that route snapshots the live chunk on every
 run (57 against 28 ms at one sealed chunk of 100,000 rows). The SQLite part costs what the live
-chunk costs, and the DuckDB part follows the cost model. The split pays roughly where the rule
-says DuckDB pays, applied to the sealed fresh rows alone: 400,000 rows at 4 chunks of 100,000,
-256,000 at 256 chunks of 1,000. It misses at 32 chunks of 10,000 rows (320,000 rows: 0.66
-times). So the rule, applied to the sealed part of a plan with its live, dirty and stale chunks
-left as SQLite partials, would route as intended. The split is measured here, not built into the
-planner.
+chunk costs, and the DuckDB part follows the cost model.
+
+**The split is built.** The planner now applies the routing rule to the sealed chunks of a plan
+that have fresh replicas, runs them as one DuckDB statement of partials, and runs every other
+chunk (live, dirty, a stale replica) as SQLite partials, one part after the other. On the same
+stores at the default rule (250,000 rows, nothing a chunk) it stays on SQLite below the rule
+(the split by hand above split every window) and, where it splits, matches the split by hand:
+1.25 times faster at 4 chunks of 100,000 rows and 3.97 times at 32
+(47 against 187 ms), 1.61 and 2.05 times at 256 and 512 chunks of 1,000, 1.36 times at 128 of
+10,000. It costs where E21 said the rule would miss: 32 chunks of 10,000 rows (330,000 rows,
+0.67 times) and 64 (0.90 times). The defaults stand as ruled; a per-chunk term would move those
+two points back to SQLite at the price of the small-chunk wins.
 """
 
 
@@ -576,6 +651,8 @@ def main() -> None:
             crossover()
         case ['split']:
             split()
+        case ['built']:
+            built()
         case ['report']:
             report()
         case _:

@@ -13,7 +13,8 @@ import msgspec
 import pytest
 from world import OWNERS, Host, Task, World, build
 
-from hypersqlite import ScopeError, avg, count
+from hypersqlite import ScopeError, avg, count, count_distinct, median
+from hypersqlite.expr import Since, Where
 from hypersqlite.ids import id_floor
 from hypersqlite.roles import Budget, BudgetError, Role, Roles, RoleStore, See, Who, projection
 
@@ -269,3 +270,34 @@ def test_membership_is_data_in_the_index(world: World) -> None:
     assert members.of(ISSUER, ME) == []
     with pytest.raises(Exception, match='not authorized|prohibited'):
         world.db.engine.index.execute('DELETE FROM "_member"')  # a library table
+
+
+def test_the_duckdb_route_keeps_the_scope_on_an_ordinary_table(world: World) -> None:
+    world.db.roles = Roles(rack=Role({Host: See(where=Host.rack == 'r1')}))
+    view = world.db.as_role('rack', Who(iss=ISSUER, sub=ME))
+    want = sorted(r[0] for r in world.oracle.execute("SELECT name FROM host WHERE rack = 'r1'"))
+    assert sorted(h.name for h in view.all(Host.where(), engine='duckdb')) == want
+    assert view.all(Host.where().agg(n=count_distinct(Host.name))) == [{'n': len(want)}]
+    cores = sorted(r[0] for r in world.oracle.execute("SELECT cores FROM host WHERE rack = 'r1'"))
+    assert view.all(Host.where().agg(m=median(Host.cores))) == [
+        {'m': float(cores[len(cores) // 2])}
+    ]
+    two = world.oracle.execute('SELECT count(*) FROM host WHERE cores = 32').fetchone()[0]
+    found = world.db.all(Host.where(Host.cores == 32).agg(n=count_distinct(Host.name)))
+    assert found == [{'n': two}]  # the condition too, not only a scope
+
+
+def test_a_window_on_a_hidden_column_is_refused(world: World) -> None:
+    view = analyst(world)
+    window = Where(Since('owner', world.clock() - timedelta(hours=1)), frozenset({Task}))
+    with pytest.raises(ScopeError, match='no column'):
+        view.all(Task.where(window))
+    assert not hasattr(view, 'store')  # the unprojected store is not part of a RoleStore
+
+
+def test_set_where_keeps_the_budget(world: World) -> None:
+    world.db.roles = Roles(tight=Role({Task: See(update={Task.args})}, budget=Budget(chunks=1)))
+    view = world.db.as_role('tight', Who(iss=ISSUER, sub=ME))
+    with pytest.raises(BudgetError):
+        view.set_where(Task.where(Task.status == 'failed'), args='x')
+    assert not world.db.all(Task.where(Task.args == 'x'))

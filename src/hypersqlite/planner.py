@@ -530,7 +530,8 @@ def _plan_duck(
     threads = store.executor.workers
     joined = quote(info_of(query.joined).table) if query.joined is not None else None
     b = _Sql(query, 'duckdb', quote(minfo.table), joined)
-    from_clause = b.from_clause(pred, filtered=False)  # the session's view holds the predicate
+    # a hyper table's session view holds the predicate; an ordinary table is copied whole
+    from_clause = b.from_clause(pred, filtered=not minfo.hyper)
     if query.is_aggregate:
         groups = [b.col(g) for g in query.groups]
         aggs = [_duck_agg(agg, b.col) for _, agg in query.aggs]

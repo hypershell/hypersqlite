@@ -185,7 +185,7 @@ def run(store: Store, template: Template, into: type | None) -> list[Any]:
 
 
 def _ordinary_ddl(store: Store, table: str) -> str:
-    row = store.engine.index.execute(
+    row = store.engine.site.index.execute(
         "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,)
     ).fetchone()
     return row[0]

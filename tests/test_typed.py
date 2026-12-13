@@ -11,7 +11,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -19,7 +19,21 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from world import Clock, Host, StatusStats, Task, World, build
 
-from hypersqlite import Col, Hyper, Stat, Store, avg, count, id_floor, max, min, planner, sum
+from hypersqlite import (
+    Col,
+    Hyper,
+    Key,
+    Stat,
+    Store,
+    Table,
+    avg,
+    count,
+    id_floor,
+    max,
+    min,
+    planner,
+    sum,
+)
 from hypersqlite.duck import DuckSession
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import after_prefix
@@ -211,7 +225,9 @@ def test_duckdb_runs_under_the_store_thread_maximum(
     class Recording(DuckSession):
         def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             super().__init__(*args, **kwargs)
-            seen.append(self.connection.execute("SELECT current_setting('threads')").fetchone()[0])
+            row = self.connection.execute("SELECT current_setting('threads')").fetchone()
+            assert row is not None
+            seen.append(row[0])
 
     monkeypatch.setattr(planner, 'DuckSession', Recording)
     world.db.executor.workers = 3
@@ -356,3 +372,43 @@ def test_startswith_agrees_on_both_routes(notes: tuple[Store, list[str]], prefix
     assert sorted(n.text for n in db.all(negated)) == sorted(
         v for v in values if not v.startswith(prefix)
     )
+
+
+class Event(Table):
+    name: Key[str]
+    at: Stat[datetime]
+
+
+def test_datetime_conditions_match_the_stored_text(tmp_path: Path) -> None:
+    eight = datetime(2026, 3, 2, 8, 0, tzinfo=UTC)
+    with Store(tmp_path / 'site', Event) as db:
+        db.insert([Event(name='a', at=eight), Event(name='b', at=eight + timedelta(hours=1))])
+        same_instant = eight.astimezone(timezone(timedelta(hours=-5)))  # 03:00-05:00
+        for when in (eight, same_instant):
+            assert [e.name for e in db.all(Event.where(Event.at == when))] == ['a']
+            assert [e.name for e in db.all(Event.where(Event.at <= when))] == ['a']
+            assert [e.name for e in db.all(Event.where(Event.at > when))] == ['b']
+        mine = db.scoped(Event.at <= eight)
+        made = mine.insert(Event(name='c', at=same_instant))  # in scope, so readable
+        assert mine.get(Event, made.name) is not None
+
+
+def test_ordinary_table_writes_from_many_threads(world: World) -> None:
+    errors: list[BaseException] = []
+
+    def work(n: int) -> None:
+        try:
+            for i in range(40):
+                world.db.insert(Host(name=f't{n}-{i}', rack='r9', cores=1))
+                world.db.set(Host, f't{n}-{i}', cores=2)
+        except BaseException as error:  # noqa: BLE001 - collected for the assert
+            errors.append(error)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not errors
+    found = world.db.all(Host.where(Host.rack == 'r9'))
+    assert len(found) == 240 and {h.cores for h in found} == {2}

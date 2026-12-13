@@ -16,7 +16,7 @@ from typing import Any
 
 from hypersqlite.catalog import bound_columns, quote
 from hypersqlite.errors import NotExactError
-from hypersqlite.ids import as_blob, as_uuid, id_floor
+from hypersqlite.ids import as_blob, as_uuid, datetime_text, id_floor
 
 __all__ = [
     'Pred',
@@ -211,7 +211,11 @@ def _render(pred: Pred, atom: Callable[[Atom], Rendered]) -> Rendered:
 
 
 def _sqlite_value(value: Any) -> Any:
-    return value.bytes if isinstance(value, uuid.UUID) else value
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    if isinstance(value, datetime):
+        return datetime_text(value)  # as rows store it, never sqlite3's own adapter
+    return value
 
 
 def _bounds_atom(atom: Atom, stats: Collection[str]) -> Rendered:
@@ -375,7 +379,7 @@ def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: boo
         if isinstance(value, uuid.UUID):
             return value
         if isinstance(value, bytes | bytearray | memoryview) and len(value) == 16:
-            return as_uuid(value)
+            return as_uuid(bytes(value))
         return _UNSAFE
     match declared:
         case 'INT' | 'INTEGER' if isinstance(value, int):
@@ -386,6 +390,8 @@ def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: boo
             return float(value)
         case 'TEXT' if isinstance(value, str) and not collated:
             return value
+        case 'TEXT' if isinstance(value, datetime) and not collated:
+            return datetime_text(value)
         case 'BLOB' if isinstance(value, bytes | bytearray | memoryview):
             return bytes(value)
         case 'BLOB' if isinstance(value, uuid.UUID):

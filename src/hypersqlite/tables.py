@@ -500,7 +500,7 @@ class Table:
         the table's id tolerance raises IdRangeError, rolling the whole batch back.
         """
         if not self.is_hyper:
-            with immediate(self.store.index) as conn:
+            with immediate(self.store._write_index()) as conn:
                 yield conn
             return
         with self._writer_for().insert() as conn:
@@ -543,7 +543,7 @@ class Table:
         process), its bounds widen to cover the change, and its replica goes stale.
         """
         if not self.is_hyper:
-            with immediate(self.store.index) as conn:
+            with immediate(self.store._write_index()) as conn:
                 found = conn.execute(
                     f'SELECT 1 FROM {quote(self.name)} WHERE {quote(self.key)} = ?',  # type: ignore[arg-type]
                     (row_id,),
@@ -707,6 +707,24 @@ class Store:
         self.index.set_authorizer(self._authorizer)
         self._tables: dict[str, Table] = {}
         self._lock = threading.Lock()
+        self._busy_timeout = busy_timeout
+        self._local = threading.local()
+        self._writes: list[sqlite3.Connection] = []
+
+    def _write_index(self) -> sqlite3.Connection:
+        """This thread's connection for writes to ordinary tables, under the same authorizer.
+
+        A transaction belongs to a connection, so writes from several threads (an awaitable
+        store, a server) each need their own: `index` is the application's one connection.
+        """
+        conn = getattr(self._local, 'index', None)
+        if conn is None:
+            conn = connect(self.path / INDEX, busy_timeout=self._busy_timeout)
+            conn.set_authorizer(self._authorizer)
+            with self._lock:
+                self._writes.append(conn)
+            self._local.index = conn
+        return conn
 
     # ------------------------------------------------------------ basics
 
@@ -739,6 +757,10 @@ class Store:
         The names are refused in every schema but temp, so attaching index.db under another
         name, or a chunk file, does not open a way around the check.
         """
+        if action == sqlite3.SQLITE_PRAGMA:
+            # writable_schema would let SQL rename a library table out from under the guard
+            ok = (arg1 or '').lower() != 'writable_schema'
+            return sqlite3.SQLITE_OK if ok else sqlite3.SQLITE_DENY
         if action in _WRITES:
             table = arg1
         elif action in _DDL_ON_TABLE:
@@ -753,6 +775,10 @@ class Store:
         return sqlite3.SQLITE_DENY if found.fetchone() else sqlite3.SQLITE_OK
 
     def close(self) -> None:
+        with self._lock:
+            writes, self._writes = self._writes, []
+        for conn in writes:
+            conn.close()
         self.index.close()
         self.site.close()
 

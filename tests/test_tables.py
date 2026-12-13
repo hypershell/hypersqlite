@@ -149,6 +149,9 @@ def test_ordinary_tables_are_plain(store: Store) -> None:
         'DELETE FROM _hyper',
         'UPDATE _claim SET pid = 0',
         'DROP TABLE _deferred',
+        'DELETE FROM _member',
+        'PRAGMA writable_schema = ON',  # would let SQL rename a library table away
+        'PRAGMA writable_schema',
     ],
 )
 def test_writes_to_bookkeeping_are_refused(store: Store, sql: str) -> None:

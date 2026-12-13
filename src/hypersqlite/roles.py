@@ -271,7 +271,7 @@ class RoleStore:
             if condition.models != {model}:
                 raise TypeError(f'role {name!r}: a See on {model.__name__} holds its own columns')
             conditions.append(condition)
-        self.store = store.scoped(*conditions)
+        self._store = store.scoped(*conditions)  # private: its rows are not projected
 
     # -- what the role sees
 
@@ -353,7 +353,7 @@ class RoleStore:
         from hypersqlite import planner
 
         info = info_of(query.model)
-        store = self.store
+        store = self._store
         if info.hyper:
             refs = planner._engine_plan(store, info, planner._scoped(store, query)).chunks
             chunks = len(refs)
@@ -369,7 +369,7 @@ class RoleStore:
             if info.hyper:
                 rows = sum(r.rows if r.rows is not None else _live_rows(r.path) for r in refs)
             else:
-                found = store.engine.index.execute(f'SELECT count(*) FROM "{info.table}"')
+                found = store.engine.site.index.execute(f'SELECT count(*) FROM "{info.table}"')
                 rows = found.fetchone()[0]
             if rows > budget.rows:
                 raise BudgetError(
@@ -388,7 +388,7 @@ class RoleStore:
         self.see(query.model)
         checked = self._check(query)
         self._budget(checked)
-        return self.store.plan(checked, engine=engine)
+        return self._store.plan(checked, engine=engine)
 
     def all(self, query: Query[Any], *, engine: str | None = None) -> list[Any]:
         return self.plan(query, engine=engine).run()
@@ -402,7 +402,7 @@ class RoleStore:
 
     def get(self, model: type, key: Any) -> Any | None:
         self.see(model)
-        row = self.store.get(model, key)
+        row = self._store.get(model, key)
         return None if row is None else self._project(model, row)
 
     def _project(self, model: type, row: Any) -> Any:
@@ -426,7 +426,7 @@ class RoleStore:
             names = set(item.__struct_fields__) if isinstance(item, msgspec.Struct) else set(item)
             if extra := sorted(names - allowed):
                 raise ScopeError(f'role {self.name!r} may not give {model.__name__}.{extra[0]}')
-        made: list[Any] = self.store.insert(model, batch)
+        made: list[Any] = self._store.insert(model, batch)
         rows = [self._project(model, row) for row in made]
         return rows[0] if single else rows
 
@@ -438,13 +438,14 @@ class RoleStore:
 
     def set(self, model: type, key: Any, *assigns: Assign, **values: Any) -> Any | None:
         self._updates(model, assigns, values)
-        row = self.store.set(model, key, *assigns, **values)
+        row = self._store.set(model, key, *assigns, **values)
         return None if row is None else self._project(model, row)
 
     def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
         self._updates(query.model, assigns, values)
-        self._check(query)
-        return self.store.set_where(query, *assigns, **values)
+        checked = self._check(query)
+        self._budget(checked)
+        return self._store.set_where(query, *assigns, **values)
 
     def duck(self, *args: Any, **kwargs: Any) -> Any:
         raise ScopeError(f'role {self.name!r}: no hatch, since raw SQL could read hidden columns')

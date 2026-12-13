@@ -15,7 +15,7 @@ Generated routes, per model the roles name, for the active role:
 
 - `GET /{table}?col=v&since=2h&after=<key>&size=N`: search, newest first, streamed (200).
 - `GET /{table}/{key}`: the row (200), or 404 when it is missing or the scope hides it.
-- `POST /{table}`: insert a JSON object, or a list of them (201).
+- `POST /{table}`: insert a JSON object, or a list of them (201; 409 when a key is taken).
 - `PATCH /{table}/{key}`: set columns from a JSON object (200), or 404.
 - `GET /_schema`: what the active role reads and changes (200).
 
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import types
 import typing
 import uuid
@@ -49,6 +50,7 @@ from litestar import Request, Response, Router, get, patch, post
 from litestar.config.app import AppConfig
 from litestar.di import Dependency, Provide
 from litestar.exceptions import (
+    ClientException,
     NotAuthorizedException,
     NotFoundException,
     PermissionDeniedException,
@@ -177,7 +179,7 @@ class Auth:
                 leeway=self.leeway,
                 options={'require': ['exp', 'sub', 'iss', 'aud']},
             )
-        except jwt.PyJWTError as error:
+        except (jwt.PyJWTError, TypeError, ValueError) as error:  # a key of the wrong kind too
             raise NotAuthorizedException(f'token refused: {error}') from None
         return Who(iss=claims['iss'], sub=str(claims['sub']), claims=claims)
 
@@ -246,6 +248,10 @@ class Gate:
         if scheme.lower() != 'bearer' or not token:
             raise NotAuthorizedException('a bearer token is required')
         return self.auth.verify(token.strip())
+
+    async def aview(self, request: Request[Any, Any, Any]) -> RoleStore:
+        """The view, verified in a thread: a JWKS fetch or the membership lookup can block."""
+        return await asyncio.to_thread(self.view, request)
 
     def view(self, request: Request[Any, Any, Any]) -> RoleStore:
         found = request.scope.get('hypersqlite.view')
@@ -347,7 +353,7 @@ def parse_filter(
     skip = frozenset(reserved)
     grouped: dict[str, list[str]] = {}
     for key, value in items:
-        if key not in skip and value != '':
+        if key not in skip:
             grouped.setdefault(key, []).append(value)
     parts: list[Where] = []
     for key, values in grouped.items():
@@ -487,7 +493,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
         after: Annotated[str | None, QueryParameter()] = None,
         size: Annotated[int, QueryParameter(ge=1, le=MAX_SIZE)] = 50,
     ) -> Stream:
-        view = gate.view(request)
+        view = await gate.aview(request)
         view.see(model)
         where = parse_filter(
             view,
@@ -510,7 +516,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
     async def fetch(
         request: Request[Any, Any, Any], key: Annotated[str, PathParameter()]
     ) -> Response[bytes]:
-        view = gate.view(request)
+        view = await gate.aview(request)
         row = await asyncio.to_thread(view.get, model, _key(model, key))
         if row is None:
             raise NotFoundException(f'no {model.__name__} {key}')
@@ -518,7 +524,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
 
     @post(f'/{table}', operation_id=f'insert_{name}')
     async def create(request: Request[Any, Any, Any]) -> Response[bytes]:
-        view = gate.view(request)
+        view = await gate.aview(request)
         view.see(model)
         data = _decode(model, 'post', await request.body())
         made = await asyncio.to_thread(_refused, view.insert, model, data)
@@ -528,7 +534,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
     async def change(
         request: Request[Any, Any, Any], key: Annotated[str, PathParameter()]
     ) -> Response[bytes]:
-        view = gate.view(request)
+        view = await gate.aview(request)
         view.see(model)
         values = _decode(model, 'patch', await request.body())
         if not values:
@@ -547,6 +553,8 @@ def _refused(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return call(*args, **kwargs)
     except ScopeError:
         raise
+    except sqlite3.IntegrityError as error:  # a key that is taken, in scope or not
+        raise ClientException(f'conflict: {error}', status_code=409) from None
     except (TypeError, ValueError) as error:
         raise ValidationException(str(error)) from None
 
@@ -580,7 +588,7 @@ def router(store: Store, roles: Roles, *, auth: Auth | None = None, path: str = 
 
     @get('/_schema', operation_id='schema')
     async def schema(request: Request[Any, Any, Any]) -> Response[bytes]:
-        view = gate.view(request)
+        view = await gate.aview(request)
         return _one(request, {'role': view.name, 'models': view.schema()})
 
     handlers: list[Any] = [schema]
@@ -645,7 +653,7 @@ class Server(InitPluginProtocol):
 
     `Scoped[RoleStore]` is the request's RoleStore (its role and identity), `Filter[M]` a
     condition from the query string in the same grammar as the routes, `Page` a key cursor
-    (`after`, `size`), `Claims` the verified identity (Who).
+    (`after`, `size`), `Claims` the verified identity (Who) of a caller who holds a role.
     """
 
     def __init__(
@@ -660,13 +668,13 @@ class Server(InitPluginProtocol):
             case 'scoped':
 
                 async def scoped(request: Request[Any, Any, Any]) -> RoleStore:
-                    return gate.view(request)
+                    return await gate.aview(request)
 
                 return scoped
             case 'claims':
 
                 async def claims(request: Request[Any, Any, Any]) -> Who:
-                    return gate.identify(request)
+                    return (await gate.aview(request)).who  # a member, not only a token
 
                 return claims
             case 'page':
@@ -678,7 +686,7 @@ class Server(InitPluginProtocol):
                 reserved = {'after', 'size'} if paged else set()
 
                 async def where(request: Request[Any, Any, Any]) -> Where | None:
-                    view = gate.view(request)
+                    view = await gate.aview(request)
                     return parse_filter(
                         view,
                         model,

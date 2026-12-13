@@ -17,7 +17,7 @@ import pytest
 from litestar import Litestar, get
 from litestar.testing import TestClient
 from test_roles import ISSUER, ME, ROLES, must
-from world import Task, World, build
+from world import Host, Task, World, build
 
 from hypersqlite import count, server
 from hypersqlite.ids import id_floor
@@ -370,3 +370,52 @@ def test_auth_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert (
         Auth.from_environ().verify(sign(key, sub='x', issuer=ISSUER, audience=AUDIENCE)).sub == 'x'
     )
+
+
+def test_review_findings_over_http(world: World) -> None:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    roles = Roles(
+        owner=ROLES['owner'],
+        rack=Role({Host: See(where=Host.rack == 'r1', insert={Host.name, Host.cores})}),
+    )
+    world.db.members.add(ISSUER, 'rhea', 'rack')
+
+    @get('/whoami')
+    async def whoami(who: Claims) -> dict[str, str]:
+        return {'sub': who.sub}
+
+    own = Path(world.folder) / 'own.pem'
+    make_key(own)
+    app = Litestar(
+        [whoami],
+        plugins=[
+            server.Server(world.db, roles, auth=Auth.own(own, audience=AUDIENCE, issuer=ISSUER))
+        ],
+    )
+    with TestClient(app) as made:
+        rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        claims = {
+            'sub': ME,
+            'iss': ISSUER,
+            'aud': AUDIENCE,
+            'exp': datetime.now(UTC) + timedelta(minutes=5),
+        }
+        wrong = jwt.encode(claims, rsa_key, algorithm='RS256')  # an RSA token, an Ed25519 key
+        assert made.get('/whoami', headers={'Authorization': f'Bearer {wrong}'}).status_code == 401
+
+        def bearer(sub: str) -> dict[str, str]:
+            return {
+                'Authorization': f'Bearer {sign(own, sub=sub, issuer=ISSUER, audience=AUDIENCE)}'
+            }
+
+        assert made.get('/whoami', headers=bearer('mallory')).status_code == 403  # no role held
+        assert made.get('/whoami', headers=bearer(ME)).json() == {'sub': ME}
+        hidden = made.post('/host', json={'name': 'n01', 'cores': 8}, headers=bearer('rhea'))
+        fresh = made.post('/host', json={'name': 'n77', 'cores': 8}, headers=bearer('rhea'))
+        assert (hidden.status_code, fresh.status_code) == (409, 201)  # a taken key, not a 500
+        assert made.get('/task', params={'status': ''}, headers=bearer(ME)).status_code == 200
+        assert made.get('/host', params={'cores': ''}, headers=bearer('rhea')).status_code == 400
+        assert made.get('/task', params={'exit_code': ''}, headers=bearer(ME)).status_code == 400
+        assert made.get('/task', params={'bogus': ''}, headers=bearer(ME)).status_code == 400
+        assert made.get('/task', headers=bearer('rhea')).status_code == 403  # a model not seen

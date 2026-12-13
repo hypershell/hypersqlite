@@ -125,6 +125,12 @@ def as_blob(value: IdLike) -> bytes:
     return as_uuid(value).bytes
 
 
+def datetime_text(value: datetime) -> str:
+    """A datetime column's stored text: ISO 8601, in UTC when the value is aware, so the text
+    orders as the instants do. Rows and the values conditions bind both go through here."""
+    return (value.astimezone(UTC) if value.tzinfo is not None else value).isoformat()
+
+
 def format_time(when: datetime) -> str:
     """ISO-8601 UTC text with milliseconds and Z (sorts as text in time order)."""
     when = _aware(when)

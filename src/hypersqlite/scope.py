@@ -102,4 +102,5 @@ def columns(pred: Pred | None) -> set[str]:
             return set().union(*(columns(item) for item in items))
         case Not(item):
             return columns(item)
-    return set()
+    found = getattr(pred, 'column', None)  # a key window (Since), before it is resolved
+    return {found} if isinstance(found, str) else set()

@@ -39,7 +39,7 @@ from hypersqlite.catalog import quote
 from hypersqlite.errors import ScopeError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where, resolve
-from hypersqlite.ids import new_id
+from hypersqlite.ids import datetime_text, new_id
 from hypersqlite.model import MINT, ColumnInfo, info_of
 from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import And, Pred, row_sql
@@ -81,7 +81,7 @@ def encode(info: ColumnInfo, value: Any) -> Any:
     if info.python is uuid.UUID:
         return value.bytes
     if info.python is datetime:
-        return value.isoformat()
+        return datetime_text(value)
     return value
 
 

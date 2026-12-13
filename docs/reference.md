@@ -26,7 +26,8 @@ returns and the type a service encodes. Fields are keyword-only on every model.
 
 `Table` is an ordinary table and needs one `Key[...]` column. `Hyper` is a hyper table: its key is
 `id: Key[UUID] = MINT`, declared by the base. Column types are `str`, `int`, `float`, `bytes`,
-`UUID` and `datetime` (stored as ISO text), each optionally `| None`.
+`UUID` and `datetime` (stored as ISO text, in UTC when the value is aware, so the text orders
+as the instants do; conditions bind their values the same way), each optionally `| None`.
 
 | Class keyword | Meaning |
 |---|---|

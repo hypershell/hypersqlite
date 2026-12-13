@@ -133,14 +133,15 @@ For each model the roles name, the router serves these routes for the caller's a
 |---|---|---|
 | `GET /{table}` | search: rows newest first, streamed, a page at a time | 200 |
 | `GET /{table}/{key}` | the row with this key | 200, or 404 when it is missing or the role's scope hides it |
-| `POST /{table}` | insert a JSON object, or a list of them | 201, with the rows as stored |
+| `POST /{table}` | insert a JSON object, or a list of them | 201, with the rows as stored; 409 when a key is taken |
 | `PATCH /{table}/{key}` | set columns from a JSON object | 200 with the row, or 404 |
 | `GET /_schema` | the active role, and for each model it sees: its table, key, columns (name, type, nullable), what it may update and insert, and its budget | 200 |
 
 **Search.** The query string is the filter:
 
 - `col=value` matches a column the role reads that has stats or an index (`Stat[...]` or
-  `Indexed`). Repeat it (`status=failed&status=queued`) for any of several values.
+  `Indexed`). Repeat it (`status=failed&status=queued`) for any of several values. An empty
+  value is a value: `status=` matches the empty string.
 - `since=` takes a length of time (`90s`, `15m`, `2h`, `3d`) or an ISO datetime, on a hyper
   model's key.
 - `size=` is the most rows returned (default 50, at most 10,000).
@@ -157,8 +158,11 @@ JSON, or MessagePack on request.
 
 - **401:** no bearer token, or one that fails verification (signature, expiry, audience,
   issuer).
-- **403:** no membership, a role not held, a write the role may not make, a value outside its
-  scope, or a budget exceeded.
+- **403:** no membership, a role not held, a model the role does not see, a write the role
+  may not make, a value outside its scope, or a budget exceeded.
+- **409:** an insert whose key is taken. With a key the caller gives (an ordinary table's), this
+  tells them that the key exists even when their scope hides its row; a hyper model's keys are
+  minted, so its inserts never conflict.
 - **400:** a filter, body or `X-Role` the grammar refuses, or a role that must be named.
 
 **The active role** is named by the `X-Role` header. Without it, the caller gets the roles'
@@ -208,7 +212,7 @@ async def summary(db: Scoped[RoleStore], where: Filter[Task]) -> list[StatusCoun
 | `Scoped[RoleStore]` | the request's `RoleStore`: its role, its identity, its budget |
 | `Filter[Model]` | the query string's condition, in the search grammar (None when there is none) |
 | `Page` | a key cursor from `after` and `size` |
-| `Claims` | the verified identity (`Who`) |
+| `Claims` | the verified identity (`Who`) of a caller who holds a role here: a token alone is 403 |
 
 `ServeCommand` wires them for the routes the class lists. In an application of your own, the
 `Server` plugin does the same and adds the generated routes:

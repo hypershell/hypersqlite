@@ -595,6 +595,7 @@ class Site:
         self._chunks = ChunkCache(cache_size, busy_timeout=busy_timeout)
         self._duck: duckdb.DuckDBPyConnection | None = None
         self._duck_lock = threading.Lock()
+        self.duckdb_threads: int | None = None  # a typed store sets its `workers` here
         self._duck_temp = path / f'.duckdb-{os.getpid()}-{uuid.uuid4().hex[:8]}'
         # One index.db connection per thread: SQLite connections are not safe to share for
         # transactions, and refreshes and parallel reads run in threads.
@@ -701,7 +702,9 @@ class Site:
         """
         with self._duck_lock:
             if self._duck is None:
-                self._duck = duckdb_connect(self.extension_directory, self._duck_temp)
+                self._duck = duckdb_connect(
+                    self.extension_directory, self._duck_temp, threads=self.duckdb_threads
+                )
             return self._duck.cursor()
 
     def _chunk(

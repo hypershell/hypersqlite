@@ -93,6 +93,25 @@ def _as_text(value: Any) -> str:
     return value.hex() if isinstance(value, bytes) else str(value)
 
 
+def exact_filter(site: Site, table: str, predicate: Any) -> bool:
+    """Whether a predicate has an exact DuckDB form on a hyper table's replicas (duckdb_filter
+    would not raise NotExactError): what a plan checks before it routes chunks to DuckDB."""
+    from hypersqlite.errors import NotExactError
+
+    info = site.info(table)
+    columns = table_columns(info.ddl[0])
+    try:
+        duckdb_filter(
+            predicate,
+            key=info.key,
+            types={column.name: column.type for column in columns},
+            collated=bool(COLLATE.search(info.ddl[0])),
+        )
+    except NotExactError:
+        return False
+    return True
+
+
 class DuckSession:
     """One DuckDB connection with a view per plan's table. Close it (or use `with`) when done."""
 

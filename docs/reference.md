@@ -100,7 +100,7 @@ short for `Model.where().newest(n)`. Each method returns a new query.
 | `.page(Page(after=key, size=50))` | the rows older than `after`, newest first (a uuid7 cursor) |
 | `.join(Host)` | an inner join through the model's `Ref[Host]` (one join, to an ordinary table) |
 | `.group(*cols)` | group by |
-| `.agg(name=aggregate, ...)` | aggregates: a `Query[dict[str, Any]]` |
+| `.agg(name=aggregate, ...)` | aggregates: a `Query[dict[str, Any]]`; a group, `min` or `max` of a `UUID` or `datetime` column comes back as that type on every route |
 | `.into(Row)` | rows as `Row`, a Struct whose names and types match what the query yields: a `Query[Row]`; TypeError if they do not |
 
 ## Store
@@ -130,8 +130,8 @@ uses: the pool for partial aggregates, which runs when a plan keeps two or more 
 chunks it keeps that have fresh replicas in DuckDB when their rows exceed `duck_rows +
 duck_rows_per_chunk × those chunks`, as one statement of partials, and every other chunk as
 SQLite partials (a split plan); with no other chunk, the whole query runs in DuckDB.
-`duck_rows=None` turns that off. `connections` bounds the read
-connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
+A condition with no exact DuckDB form keeps every chunk on SQLite. `duck_rows=None` turns that
+off. `connections` bounds the read connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
 most that many rows (None: a scoped store refuses the hatch). `roles` are the application's
 roles, for `as_role`. `busy_timeout` is how long, in seconds, to wait for a lock another process
 holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.

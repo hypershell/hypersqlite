@@ -314,6 +314,86 @@ def test_a_split_plan_without_an_exact_duckdb_filter_reads_all_on_sqlite(
     assert planned.route == 'split' and _rows(planned.run()) == _rows(want)
 
 
+def test_an_infinite_condition_keeps_a_split_plan_on_sqlite(split_world: World) -> None:
+    db = split_world.db
+    for bound in (float('inf'), float('-inf')):
+        query = SPLIT.where(Task.duration < bound)
+        planned = db.plan(query)  # no exact DuckDB form for an infinite bound
+        assert planned.route == 'sqlite' and 'split' not in planned.explain()
+        assert _rows(planned.run()) == _oracle(split_world, 'duration < ?', (bound,))
+
+
+def test_a_chunk_dropped_after_the_plan_reads_the_rest_on_sqlite(split_world: World) -> None:
+    from hypersqlite.ids import id_floor, id_time
+
+    db, site, clock = split_world.db, split_world.db.engine.site, split_world.clock
+    planned = db.plan(SPLIT)
+    assert planned.route == 'split'
+    sealed = [ref for ref in site.plan('task').chunks if ref.state == 'sealed']
+    assert sealed[1].key_min is not None
+    when = id_time(sealed[1].key_min)
+    site.drop_before('task', when)  # the oldest chunk leaves the index; its files wait out grace
+    split_world.oracle.execute('DELETE FROM task WHERE id < ?', (id_floor(when).bytes,))
+    assert _rows(planned.run()) == _oracle(split_world)  # re-planned: the chunks kept now
+    clock.advance(hours=2)
+    site.maintain('task')  # grace has passed: the files are gone
+    assert _rows(planned.run()) == _oracle(split_world)
+
+
+def test_float_sums_with_infinities_agree_across_the_split(split_world: World) -> None:
+    db, site = split_world.db, split_world.db.engine.site
+    query = Task.where().group(Task.status).agg(total=sum(Task.duration), mean=avg(Task.duration))
+    sealed = [ref for ref in site.plan('task').chunks if ref.state == 'sealed']
+    rows = {
+        ref.id: db.all(Task.where(Task.id >= uuid.UUID(bytes=ref.key_min)).oldest(2))
+        for ref in sealed[:2]
+    }
+    live = db.all(Task.where().newest(1))[0]
+    marks = [  # inf and -inf in one replica, inf in another, -inf in the live chunk
+        (rows[sealed[0].id][0], float('inf')),
+        (rows[sealed[0].id][1], float('-inf')),
+        (rows[sealed[1].id][0], float('inf')),
+        (live, float('-inf')),
+    ]
+    for task, value in marks:
+        db.set(Task, task.id, duration=value)
+        split_world.oracle.execute(
+            'UPDATE task SET duration = ? WHERE id = ?', (value, task.id.bytes)
+        )
+    for ref in sealed[:2]:
+        site.refresh('task', ref.id)
+    planned = db.plan(query)
+    assert planned.route == 'split'
+    want = split_world.oracle.execute(
+        'SELECT status, sum(duration), avg(duration) FROM task GROUP BY status ORDER BY status'
+    ).fetchall()
+    for found in (planned.run(), db.all(query, engine='sqlite')):
+        got = [(r['status'], r['total'], r['mean']) for r in found]
+        assert len(got) == len(want)
+        for g, w in zip(got, want, strict=True):
+            assert g[0] == w[0] and (g[1] is None) == (w[1] is None)
+            assert (g[2] is None) == (w[2] is None)
+            if w[1] is not None:
+                assert g[1] == pytest.approx(w[1], rel=1e-12)
+
+
+def test_min_max_and_groups_of_a_uuid_key_come_back_as_uuids(split_world: World) -> None:
+    db = split_world.db
+    query = Task.where().agg(lo=min(Task.id), hi=max(Task.id))
+    first, last = db.all(Task.where().oldest(1))[0].id, db.all(Task.where().newest(1))[0].id
+    for engine in ('auto', 'sqlite', 'duckdb'):
+        found = db.all(query) if engine == 'auto' else db.all(query, engine=engine)
+        assert found == [{'lo': first, 'hi': last}], engine
+    assert db.plan(query).route == 'split'
+
+
+def test_replica_builds_run_under_the_store_thread_maximum(world: World) -> None:
+    site = world.db.engine.site
+    assert site.duckdb_threads == world.db.executor.workers
+    row = site._duckdb().execute("SELECT current_setting('threads')").fetchone()
+    assert row == (world.db.executor.workers,)
+
+
 def test_duckdb_runs_under_the_store_thread_maximum(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

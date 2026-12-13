@@ -146,8 +146,11 @@ checked when `into` is called. Without it, aggregate rows are dicts.
    E21). Every plan keeps a table's active chunk (its rows have no recorded bounds yet), so on a
    table being written the split is the route; with no chunk left over, the whole query goes to
    DuckDB. The two parts run one after the other, each within `workers` threads. The DuckDB part
-   reads the same predicate as the SQLite part, the store's scope included. An integer sum that
-   overflows in one chunk's partial runs again in DuckDB, whose sum is exact.
+   reads the same predicate as the SQLite part, the store's scope included; a condition with no
+   exact DuckDB form (an infinite bound, say) keeps every chunk on SQLite, as does a chunk dropped
+   between the plan and its run. An integer sum that overflows in one chunk's partial runs again
+   in DuckDB, whose sum is exact. A float sum or mean that meets both infinities is NULL on
+   every route, as SQLite gives it.
    `db.all(query, engine='duckdb')` forces the whole query into DuckDB, `engine='sqlite'` keeps a
    distributive aggregate off it.
 

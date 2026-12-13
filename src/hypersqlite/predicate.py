@@ -384,8 +384,8 @@ def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: boo
     match declared:
         case 'INT' | 'INTEGER' if isinstance(value, int):
             return value
-        case 'REAL' if isinstance(value, float) and not math.isnan(value):
-            return value
+        case 'REAL' if isinstance(value, float) and math.isfinite(value):
+            return value  # inf would print as a bare word DuckDB reads as a column
         case 'REAL' if isinstance(value, int) and abs(value) <= EXACT_FLOAT_INT:
             return float(value)
         case 'TEXT' if isinstance(value, str) and not collated:

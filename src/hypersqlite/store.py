@@ -17,8 +17,9 @@
 
 Reads, lookups and writes run in the calling thread. The pool (`workers`, at most) runs only the
 per-chunk partials of an aggregate whose plan keeps two or more chunks averaging `parallel_rows`
-rows. A distributive aggregate over sealed chunks with fresh replicas holding more than
-`duck_rows + duck_rows_per_chunk × chunks` rows runs in DuckDB, its threads capped at `workers`.
+rows. A distributive aggregate reads the sealed chunks it keeps with fresh replicas in DuckDB
+when they hold more than `duck_rows + duck_rows_per_chunk × those chunks` rows, and the rest as
+SQLite partials (a split); DuckDB's threads, replica builds included, are capped at `workers`.
 """
 
 from __future__ import annotations
@@ -116,11 +117,12 @@ class Store:
 
         `workers` is the most threads a query may use: the pool for partial aggregates, which
         runs when a plan keeps two or more chunks averaging `parallel_rows` rows, and DuckDB's
-        own threads. A distributive aggregate runs in DuckDB when every chunk it keeps is sealed
-        with a fresh replica and their rows exceed `duck_rows + duck_rows_per_chunk × chunks`
-        (`duck_rows=None`: never). `connections` bounds the read connections each thread keeps
-        open. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at most that many
-        scoped rows (more refuse; None, the default: a scoped store refuses the hatch).
+        own threads. A distributive aggregate reads the sealed chunks it keeps with fresh replicas
+        in DuckDB when their rows exceed `duck_rows + duck_rows_per_chunk × those chunks`, and
+        every other chunk as SQLite partials (`duck_rows=None`: never). `connections` bounds the
+        read connections each thread keeps open. `scoped_duck_rows` lets a scoped store's
+        `duck()` run, copying at most that many scoped rows (more refuse; None, the default: a
+        scoped store refuses the hatch).
         `roles` are the application's roles, for `as_role`. `busy_timeout` is how long, in
         seconds, to wait for a lock another process holds.
         `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off, so every chunk is read:
@@ -130,6 +132,7 @@ class Store:
             path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode
         )
         self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
+        self.engine.site.duckdb_threads = workers  # replica builds too: one thread maximum
         self.duck_rows, self.duck_rows_per_chunk = duck_rows, duck_rows_per_chunk
         if scoped_duck_rows is not None and scoped_duck_rows < 0:
             raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')

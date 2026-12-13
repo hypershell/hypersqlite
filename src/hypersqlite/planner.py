@@ -23,10 +23,11 @@
 
 4. Route: SQLite fragments on the chunk files, or the whole query in DuckDB over the chunks'
    Parquet replicas (`engine='duckdb'` forces it, for the oracle). Median, count_distinct and
-   quantile always run in DuckDB. A distributive aggregate runs there when every chunk it keeps
-   is sealed with a fresh replica and their recorded rows exceed `duck_rows +
-   duck_rows_per_chunk × chunks` (E20, E21); a plan with a live, dirty or stale chunk stays on
-   SQLite. An integer sum that overflows in a SQLite partial is run again in DuckDB, whose sum
+   quantile always run in DuckDB. A distributive aggregate splits: the sealed chunks it keeps
+   with fresh replicas run as one DuckDB statement of partials when their recorded rows exceed
+   `duck_rows + duck_rows_per_chunk × those chunks` (E20, E21), and every other chunk (live,
+   dirty, a stale replica) as SQLite partials; with no other chunk, the whole query runs in
+   DuckDB. An integer sum that overflows in a SQLite partial is run again in DuckDB, whose sum
    is exact (HUGEINT).
 
 Threads (the thread rule): the store's `workers` is the most a query uses. Only partial
@@ -50,7 +51,7 @@ from typing import TYPE_CHECKING, Any
 
 from hypersqlite.catalog import quote
 from hypersqlite.chunk import chunk_path
-from hypersqlite.duck import DuckSession
+from hypersqlite.duck import DuckSession, exact_filter
 from hypersqlite.errors import NotExactError, ScopeError
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import Agg, Order, resolve
@@ -237,12 +238,27 @@ def _partials(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> list[str]:
         case 'count':
             return ['count(*)' if c is None else f'count({c})']
         case 'sum':
-            return [f'sum({c})']
+            # a float sum carries its count: SQLite gives NULL for a NaN sum (inf + -inf), and
+            # a NULL sum over counted values poisons the total as it would in one statement
+            return [f'sum({c})', f'count({c})'] if _floats(agg) else [f'sum({c})']
         case 'min' | 'max':
             return [f'{agg.kind}({c})']
         case 'avg':
             return [f'sum({c})', f'count({c})']
     raise ValueError(f'{agg.kind} has no per-chunk part')
+
+
+def _floats(agg: Agg[Any]) -> bool:
+    return agg.info is not None and agg.info.python is float
+
+
+def _fsum(values: list[float]) -> float | None:
+    """A compensated sum as SQLite gives it: NULL where the sum is NaN (inf + -inf)."""
+    try:
+        total = math.fsum(values)
+    except ValueError:  # inf and -inf
+        return None
+    return None if math.isnan(total) else total
 
 
 def _combine(agg: Agg[Any], parts: list[list[Any]]) -> Any:
@@ -251,11 +267,13 @@ def _combine(agg: Agg[Any], parts: list[list[Any]]) -> Any:
         case 'count':
             return sum(p[0] for p in parts)
         case 'sum':
+            if any(len(p) > 1 and p[0] is None and p[1] for p in parts):
+                return None  # a NaN partial: the whole sum is NaN, NULL as SQLite gives it
             found = [p[0] for p in parts if p[0] is not None]
             if not found:
                 return None
             if any(isinstance(v, float) for v in found):
-                return math.fsum(found)
+                return _fsum(found)
             return sum(found)
         case 'min':
             found = [p[0] for p in parts if p[0] is not None]
@@ -264,9 +282,11 @@ def _combine(agg: Agg[Any], parts: list[list[Any]]) -> Any:
             found = [p[0] for p in parts if p[0] is not None]
             return max(found) if found else None
         case 'avg':
+            if any(p[0] is None and p[1] for p in parts):
+                return None  # a NaN partial, as for sum
             n = sum(p[1] for p in parts)
-            total = [p[0] for p in parts if p[0] is not None]
-            return math.fsum(total) / n if n else None
+            total = _fsum([p[0] for p in parts if p[0] is not None])
+            return total / n if n and total is not None else None
     raise ValueError(agg.kind)
 
 
@@ -387,8 +407,8 @@ def _duck_partials(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> list[str]
     match agg.kind:
         case 'count' | 'min' | 'max':
             return [_duck_agg(agg, col)]
-        case 'sum':
-            return [_duck_agg(agg, col)]  # fsum for floats, as SQLite compensates
+        case 'sum':  # fsum for floats, as SQLite compensates, with its count (_partials)
+            return [_duck_agg(agg, col), f'count({c})'] if _floats(agg) else [_duck_agg(agg, col)]
         case 'avg':
             assert agg.info is not None
             total = f'sum({c})' if agg.info.python is int else f'fsum({c})'
@@ -397,8 +417,28 @@ def _duck_partials(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> list[str]
 
 
 def _as_sqlite(value: Any) -> Any:
-    """A DuckDB value as SQLite returns it for the same column: UUIDs as their 16 bytes."""
-    return value.bytes if isinstance(value, uuid.UUID) else value
+    """A DuckDB value as SQLite returns it for the same column: UUIDs as their 16 bytes, NaN
+    as NULL."""
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return value
+
+
+def _nan_null(value: Any) -> Any:
+    """NaN as NULL, as SQLite stores and sums it."""
+    return None if isinstance(value, float) and math.isnan(value) else value
+
+
+def _agg_converters(query: Query[Any]) -> list[tuple[str, Callable[[Any], Any]]]:
+    """Output names whose values come back in storage form (a UUID's bytes, a datetime's text):
+    the groups, and min and max of such a column. Both routes convert them alike."""
+    found = [(g.name, c) for g in query.groups if (c := _converter(g))]
+    for name, agg in query.aggs:
+        if agg.kind in ('min', 'max') and agg.info is not None and (c := _converter(agg.info)):
+            found.append((name, c))
+    return found
 
 
 def _plan_sqlite(
@@ -463,6 +503,8 @@ def _plan_sqlite(
         group_by = f' GROUP BY {", ".join(groups)}' if groups else ''
         sql = f'SELECT {select} FROM {from_clause}{group_by}'
         fresh, rest, why = _split(store, query, chunk_refs()) if route else ([], [], '')
+        if fresh and pred is not None and not exact_filter(store.engine.site, minfo.table, pred):
+            fresh, rest, why = [], [], ''  # no exact DuckDB form: every chunk on SQLite
         frags = (
             [fragment(ref, sql, b.params) for ref in rest] if fresh else fragments(sql, b.params)
         )
@@ -494,12 +536,23 @@ def _plan_sqlite(
                 found = session.execute(duck_sql, d.params or None).fetchall()
             return [[_as_sqlite(v) for v in row] for row in found]
 
+        converters = _agg_converters(query)
+
+        def gather() -> list[list[list[Any]]]:
+            if not fresh:
+                return ex.partials(frags)
+            try:
+                parts = [duck_parts()]
+            except NotExactError, KeyError:
+                # no exact DuckDB form after all, or a chunk dropped since the plan (the
+                # replica is gone): every chunk the index now keeps runs on SQLite
+                planned.pop('refs', None)
+                return ex.partials(fragments(sql, b.params))
+            return parts + ex.partials(frags)
+
         def run_agg() -> list[Any]:
             try:
-                parts = [duck_parts()] if fresh else []
-                parts += ex.partials(frags)
-            except NotExactError:  # the predicate has no exact DuckDB form: SQLite for all
-                parts = ex.partials(fragments(sql, b.params))
+                parts = gather()
             except sqlite3.OperationalError as error:
                 if 'integer overflow' not in str(error):
                     raise
@@ -519,6 +572,8 @@ def _plan_sqlite(
                     values = {
                         name: (0 if agg.kind == 'count' else None) for name, agg, _, _ in spans
                     }
+                for name, convert in converters:
+                    values[name] = convert(values[name])
                 out_rows.append(values)
             out_rows.sort(key=lambda v: tuple(_null_first(v[g.name]) for g in query.groups))
             if query.row is None:
@@ -638,6 +693,8 @@ def _plan_duck(
         )
         names = [s.name for s in sources]
 
+    converters = _agg_converters(query) if query.is_aggregate else []
+
     def run_duck() -> list[Any]:
         chunks = engine_plan
         if chunks is None and minfo.hyper:
@@ -651,7 +708,11 @@ def _plan_duck(
         with session:
             rows = session.execute(sql, b.params or None).fetchall()
         if query.is_aggregate:
-            dicts = [dict(zip(names, row, strict=True)) for row in rows]
+            dicts = [dict(zip(names, map(_nan_null, row), strict=True)) for row in rows]
+            for d in dicts:
+                for name, convert in converters:
+                    if name in d:
+                        d[name] = convert(d[name])
             if query.row is None:
                 return dicts
             fields = query.row.__struct_fields__  # type: ignore[attr-defined]

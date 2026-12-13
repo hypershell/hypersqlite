@@ -117,7 +117,8 @@ view.set(Task, key, owner='grace')  # ScopeError: owner is not a column the role
 ```
 
 `as_role` returns a `RoleStore` with the store's names: `all`, `first`, `get`, `plan`,
-`explain`, `insert`, `insert_many`, `set`, `set_where`, and `schema()` (what the role reads and changes). It has
+`explain`, `insert`, `insert_many`, `set`, `set_where`, `transaction()` (a block with the
+role applied to every call in it), and `schema()` (what the role reads and changes). It has
 no hatch, because raw SQL could read a hidden column. The caller vouches for `who` and for its
 holding the role: `as_role` does not read the membership table, and the Server checks both.
 
@@ -213,6 +214,32 @@ async def summary(db: Scoped[RoleStore], where: Filter[Task]) -> list[StatusCoun
 | `Filter[Model]` | the query string's condition, in the search grammar (None when there is none) |
 | `Page` | a key cursor from `after` and `size` |
 | `Claims` | the verified identity (`Who`) of a caller who holds a role here: a token alone is 403 |
+
+A handler that writes reads first, without a block, and does everything slow there: other
+services, parsing, checks. Then it opens one block for the writes, in one hop to a thread, so
+nothing else is awaited while the block holds index.db's write lock. Whatever the writes
+depend on is read again inside the block, because the first reads may be stale by then. Here
+`Host` has a `holder` column naming the task that holds it, and `Release` is an ordinary table:
+
+```python
+def release(db: RoleStore, name: str, key: UUID) -> bool:
+    with db.transaction() as tx:  # the role applies to every call in it
+        host = tx.get(Host, name)
+        if host is None or host.holder != key:  # gone, or a retry that already landed
+            return False
+        tx.set(Host, name, holder=None)
+        tx.insert(Release(host=name, task=key))
+        return True
+
+
+@post('/release/{name:str}/{key:uuid}')
+async def release_host(db: Scoped[RoleStore], name: str, key: UUID) -> bool:
+    return await asyncio.to_thread(release, db, name, key)
+```
+
+A retried request runs the block again, finds the host released, and writes nothing. The
+generated routes never open a block. The [guide](guide.md#four-cases) has the other cases:
+a bundle of results, a hyper write that belongs with an ordinary one, and shedding history.
 
 `ServeCommand` wires them for the routes the class lists. In an application of your own, the
 `Server` plugin does the same and adds the generated routes:

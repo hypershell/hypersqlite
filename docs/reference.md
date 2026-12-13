@@ -48,7 +48,7 @@ msgspec's own class keywords (`frozen=`, `rename=`, ...) pass through.
 | `Indexed[T]` | an index in every chunk, no bounds | `Column[T]` / `T` |
 | `Stat[T, Indexed]` | both | `Column[T]` / `T` |
 | `Col[T]` | a column a query may name | `Column[T]` / `T` |
-| `Ref[M]`, `Ref[M \| None]` | holds a key of the ordinary table `M`; what `join(M)` follows | `Column[Any]` / `Any` |
+| `Ref[M]`, `Ref[M \| None]` | holds a key of the ordinary table `M`; what `join(M)` follows. No `REFERENCES` is emitted: a delete leaves the rows that point to it | `Column[Any]` / `Any` |
 | none (`note: str`) | stored and decoded; a column at run time only | `str` / `str` |
 
 ### Defaults
@@ -146,7 +146,12 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.insert(row)`, `db.insert(Model, data)` | one row: the row back, a MINT key minted; `data` is a mapping or a Struct, and a column left out takes the scope's equality, else the model's default. A sequence is a TypeError that names `insert_many` |
 | `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]` |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
+| `db.set_many(Model, {key: values, ...})` | a `WriteReport`; `values` is a mapping or a list of `.to()` assignments. Every row is checked and every key found before the first write; one transaction on an ordinary table, one per chunk on a hyper table, in order, stopping at the first failure |
 | `db.set_where(query, *assigns, **values)` | a `WriteReport`: one transaction per chunk, in order; stops at the first failure |
+| `db.delete(Model, key)` | True when a row went, False when no row has the key |
+| `db.delete_many(Model, keys)` | a `WriteReport`, as `set_many` |
+| `db.delete_where(query, *, all=False)` | a `WriteReport`: the rows a plain `where()` query matches, one transaction per chunk, in order; a chunk with no match is not touched. No condition needs `all=True` |
+| `db.transaction()` | a block over ordinary tables, `with db.transaction() as tx:` (below) |
 | `db.scoped(*conditions)` | the same store, narrowed: each condition (one model's columns) ANDed into reads of its model and checked on writes |
 | `db.duck(t'...', into=None)` | DuckDB SQL as a t-string (below): tuples, or `into` Structs |
 | `db.aio` | the same store, awaitable (`hypersqlite.aio.Store`) |
@@ -156,8 +161,31 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |
 
-`WriteReport` has `rows` (changed), `chunks` (committed, in order), `failed` (`{chunk: error}`)
-and `complete` (nothing failed).
+`WriteReport` has `rows` (changed or deleted), `chunks` (committed, in order), `failed`
+(`{chunk: error}`), `missing` (the keys given that had no row, or whose row the scope hides)
+and `complete` (nothing failed). A delete in a sealed chunk recounts its rows and leaves its
+replica stale until maintenance rebuilds it.
+
+### Transactions
+
+| In a block `tx` | Does |
+|---|---|
+| open | takes index.db's write lock (`BEGIN IMMEDIATE`); others wait up to `busy_timeout` |
+| a clean exit | commits |
+| any exception | rolls back and re-raises |
+| a call that fails | undoes only itself (a savepoint); the block goes on if the error is caught |
+| reads of ordinary tables | in the block, seeing its own writes |
+| reads of hyper tables | outside it, on committed data |
+| a write to a hyper table | `TransactionError`, nothing written |
+| a read that needs DuckDB, or joins a hyper table to an ordinary one | `TransactionError` |
+| `transaction()` inside a block | `TransactionError`: blocks do not nest |
+| a write through the store itself from the same thread or task | `TransactionError`, at once |
+| `duck`, `maintain`, `close`, `aio` | `TransactionError` |
+| any call after the block ends | `TransactionError` |
+
+The scoped store, the role store and the awaitable store open the same block. The awaitable
+one (`async with db.transaction() as tx`) holds one connection from open to close, and its
+calls take turns on it.
 
 ### Planner
 
@@ -184,6 +212,9 @@ DuckDB runs with `workers` threads, on the planner's route as everywhere else.
 | `insert(Model, data)` | a column left out takes the scope's equality on it; left out under any other scope, ScopeError |
 | `set` | None for a hidden row; ScopeError, nothing changed, when the row would leave the scope |
 | `set_where` | rows in scope only; ScopeError when it sets a column the scope reads |
+| `set_many` | a hidden key is in `missing`; ScopeError when it sets a column the scope reads |
+| `delete`, `delete_many`, `delete_where` | rows in scope only: a hidden key is False, or in `missing` |
+| `transaction()` | a block on the scoped store |
 | `duck()` | ScopeError unless the store has `scoped_duck_rows`, and when the scoped rows exceed it |
 
 ### The hatch
@@ -205,7 +236,8 @@ access and configuration are locked.
 ### Awaiting
 
 `hypersqlite.aio.Store(path, *models, **options)`, or `Store(sync_store)`, or `db.aio`: the same
-methods, awaited (`scoped` returns an awaitable store at once). `sync` is the store beneath.
+methods, awaited (`scoped` returns an awaitable store at once; `transaction()` is `async
+with`). `sync` is the store beneath.
 `async with` closes it.
 
 ### Roles
@@ -213,8 +245,8 @@ methods, awaited (`scoped` returns an awaitable store at once). `sync` is the st
 `Roles(default=None, **roles)` names the application's roles. `Role(models, budget=Budget())`
 maps each model to a `See(columns=None, where=None, update=(), insert=())`. `Budget(chunks=None,
 rows=None, bytes=None)` bounds a query's kept chunks. `Who(iss, sub, claims={})` is a verified
-identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `set`,
-`set_where`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
+identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `insert_many`,
+`set`, `set_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
 projection Struct). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
 the handler markers. All of it is in [server.md](server.md).
 
@@ -225,5 +257,6 @@ the handler markers. All of it is in [server.md](server.md).
 | `TypeError` | a value of the wrong type, an `into` that does not fit, `and` between conditions, a write to a key, a column the model lacks |
 | `ValueError` | a negative limit, a quantile outside 0..1, a whole-query aggregate forced onto SQLite |
 | `ScopeError` | a write that would leave a row outside a scoped store's scope; a scoped hatch without `scoped_duck_rows`, or past it; a join to a scoped model; a hidden column, a model or write a role does not have (a `HyperError` and a `PermissionError`) |
+| `TransactionError` | a hyper write, a DuckDB read or a nested block inside `transaction()`; a write through the store from the thread or task holding a block; a call on a block that has ended (a `HyperError`) |
 | `BudgetError` | a query that keeps more chunks, rows or bytes than its role's budget, refused before it runs (a `ScopeError`) |
 | `HyperError`, `IdRangeError`, `NotExactError`, `PlanMismatchError` | from the engine: see its [reference](engine-reference.md) |

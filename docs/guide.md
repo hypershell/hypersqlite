@@ -63,22 +63,118 @@ id may be). `table=` names the table (default: the class name, lower case).
 
 ## Writing
 
+| | One row | Many, handed over | Many, by condition |
+|---|---|---|---|
+| insert | `insert(row)` | `insert_many(rows)` | |
+| set | `set(Model, key, ...)` | `set_many(Model, {key: values})` | `set_where(query, ...)` |
+| delete | `delete(Model, key)` | `delete_many(Model, keys)` | `delete_where(query)` |
+
 ```python
 task = db.insert(Task(owner='ada', status='queued'))  # the row back, its id minted
 batch = db.insert_many([Task(owner='ada', status='queued') for _ in range(100)])  # one transaction
 db.set(Task, task.id, status='completed', exit_code=0)  # the updated row, or None
 db.set(Task, task.id, Task.status.to('completed'))  # the same, checked by the checker
-report = db.set_where(Task.where(Task.status == 'running'), status='lost')
+db.set_many(Task, {a: {'status': 'completed'}, b: [Task.status.to('failed')]})
+db.set_where(Task.where(Task.status == 'running'), status='lost')
+db.delete(Task, task.id)  # True when a row went
+db.delete_many(Task, keys)
+db.delete_where(Task.where(Task.status == 'lost'))
 ```
 
-Inserts go to the active chunk. `set` finds the row's chunk by key: a lookup that stays flat as
-chunks grow (E20). A write to a sealed chunk runs the engine's update cycle, so plans keep that
-chunk until the write is done and its bounds are copied back.
+Inserts go to the active chunk. `set` and `delete` find the row's chunk by key: a lookup that
+stays flat as chunks grow (E20). A write to a sealed chunk runs the engine's update cycle, so
+plans keep that chunk until the write is done and its bounds are copied back. A delete there
+also recounts the chunk's rows, and leaves its replica stale until maintenance rebuilds it: a
+deleted row never comes back through a replica. A chunk emptied by deletes stays until
+retention drops it.
 
-`set_where` writes one chunk at a time, in the calling thread, each in its own transaction. The
-first failure stops the call: the chunks before it stay committed, and the `WriteReport` says
-which (`rows`, `chunks`, `failed`, `complete`). Assignments are constants, so running the same
-call again changes only the rows still to change (E17).
+The bulk calls return a `WriteReport` (`rows`, `chunks`, `failed`, `missing`, `complete`). On an
+ordinary table each is one transaction. On a hyper table each chunk commits in turn, in the
+calling thread, and the first failure stops the call: the chunks before it stay committed, and
+the report says which. Assignments are constants, so running the same call again changes only
+what is still to change (E17). A key with no row is listed in `missing`, not raised. 64 keys
+through `set_many` cost a twelfth to an eighteenth of 64 `set` calls (E22).
+
+`Ref` holds a key but emits no `REFERENCES`: a delete leaves the rows that point to it, and a
+join simply stops finding them.
+
+### Transactions
+
+`db.transaction()` is a block of writes to ordinary tables that land together or not at all:
+
+```python
+with db.transaction() as tx:
+    tx.set(Host, 'n01', rack='r2')
+    tx.insert(Host(name='n09', rack='r2'))
+    tx.all(Host.where(Host.rack == 'r2'))  # both: a read in the block sees its writes
+```
+
+It takes index.db's write lock when it opens, commits on a clean exit, and rolls back and
+re-raises on any exception. Other writers wait for it, up to `busy_timeout`, so keep it to
+milliseconds. A call that fails inside it undoes only itself: catch the error and the block
+goes on, or let it rise and nothing lands.
+
+Hyper tables stand outside the block. A write to one through `tx` raises `TransactionError`
+before anything is written, and a read of one sees committed data. A read through `tx` that
+needs DuckDB, or that joins a hyper table to an ordinary one, raises too, because it could not
+see the block's writes. Blocks do not nest, and while one is open, a write through `db` itself
+from the same thread or task raises at once (it would wait on the block's own lock): write
+through `tx`. The block has no `duck`, `maintain` or `close`, and the Server's generated routes
+never open one. In ten writes, a block saves about a fifth of the time; it is for atomicity, not
+speed (E22).
+
+### Four cases
+
+**A bundle of results comes back.** Write it with one `set_many`, keyed by the rows it
+changes. A retry is the same call: rows already changed are changed to the same values, and the
+report's `failed` says whether anything is left. An insert is not repeatable this way, since a
+second `insert_many` mints new keys: insert first, and write the results with `set_many`.
+
+**A hyper write and an ordinary write belong together.** They cannot share a transaction, so
+write the hyper row first, in a form that can be repeated, and let the block be the commit
+point. Here a `Lease` table names the host each running task holds, and `Host` has a
+`state` column:
+
+```python
+db.set(Task, key, status='completed', exit_code=0)  # 1. repeatable: the same values again
+with db.transaction() as tx:  # 2. the commit point
+    lease = tx.get(Lease, key)
+    if lease is not None:  # None: a retry of a finish that already landed
+        tx.delete(Lease, key)
+        tx.set(Host, lease.host, state='idle')
+```
+
+A retry runs both steps again: the task gets the same values, and the block finds no lease and
+writes nothing. A failure between the steps leaves a finished task still holding its lease,
+which the retry releases. Anything that asks whether the task is done asks the lease.
+
+**A request handler.** Read without a block, and do everything slow first: other services,
+parsing, checks. Then open one block for the writes, and never await another service inside
+it, since every writer waits while it is open. Read again inside the block whatever the writes
+depend on, because the first reads may be stale by then:
+
+```python
+async def finish(db: hypersqlite.aio.Store, key: UUID, result: Result) -> None:
+    task = await db.get(Task, key)  # outside: committed data, no lock
+    if task is None:
+        raise NotFoundException()
+    await db.set(Task, key, status=result.status, exit_code=result.code)  # repeatable
+    async with db.transaction() as tx:  # one block, nothing else awaited in it
+        lease = await tx.get(Lease, key)
+        if lease is not None:
+            await tx.delete(Lease, key)
+            await tx.set(Host, lease.host, state='idle')
+```
+
+A retried request does the same as a retry above. An awaited block holds one connection from
+open to close, its calls take turns on it, and two handlers' blocks never share one.
+
+**Shedding history.** For retention, drop whole chunks: `db.engine.table('task').drop_before(when)`
+or the `db drop` command ([engine guide](engine-guide.md)) unregisters the sealed chunks older
+than `when` in one transaction and deletes their files after grace, far cheaper than deleting
+their rows; only the chunks that straddle `when` have rows deleted. For everything else (one owner's rows, rows written by mistake), use the deletes.
+Both can be run again: a second run finds only what the first left. `delete_where` with no
+condition deletes every row, so it asks for `all=True`.
 
 ## Reading
 
@@ -179,7 +275,8 @@ mine.set(Task, key, owner='grace')  # ScopeError: the row would leave the scope
 ```
 
 - **Reads.** The scope prunes like any condition. A row it hides is missing: `get` answers
-  None and `set` changes nothing. A join to a model the store scopes is refused.
+  None, `set` changes nothing, `delete` answers False, and the bulk calls list it in
+  `missing`. A join to a model the store scopes is refused.
 - **Inserts.** `insert(Task, data)` builds the row from a mapping or a Struct (a request body,
   say): a column left out takes the scope's equality on it (`Task.owner == 'ada'` stamps
   `'ada'`), else the model's default. Only an equality stamps: a column left out under any other
@@ -187,6 +284,8 @@ mine.set(Task, key, owner='grace')  # ScopeError: the row would leave the scope
   column left at its default is stamped. A row outside the scope refuses.
 - **Sets.** `set` refuses, inside its transaction, a change that takes the row out of the scope.
   `set_where` changes only rows in scope and refuses to set a column the scope reads.
+- **Blocks.** `mine.transaction()` is a block on the scoped store: every call in it keeps
+  the scope.
 
 ## The hatch: DuckDB SQL
 
@@ -222,7 +321,9 @@ its configuration locked: the SQL cannot reach a row around the scope by name or
 `hypersqlite.aio.Store` has the same names and arguments, awaited: `await db.all(query)`,
 `await db.insert(Task, data)`, `await db.duck(t'...')`. Open one with
 `hypersqlite.aio.Store(path, Task)` or take `db.aio` from a store. Each call makes one hop off the
-event loop to a thread and runs there as the sync call does.
+event loop to a thread and runs there as the sync call does. `async with db.transaction() as
+tx:` is the block, awaited: it holds one connection from open to close, and gathered calls in
+it take turns.
 
 ## Roles and the Server
 

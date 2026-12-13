@@ -25,6 +25,10 @@ __all__ = [
     'HyperInfo',
     'load_hyper',
     'tracking_ddl',
+    'REACH',
+    'ABOVE_EVERY_KEY',
+    'LIVE_WHERE',
+    'DIRTY_WHERE',
     'bound_columns',
     'Column',
     'table_columns',
@@ -214,8 +218,42 @@ def bound_columns(column: str) -> tuple[str, str, str]:
     return f'{column}_min', f'{column}_max', f'{column}_nulls'
 
 
-def tracking_ddl(name: str, stats: Sequence[str], types: dict[str, str]) -> list[str]:
-    """The CREATE statements for a tracking table and its one-active index."""
+REACH = 'reach'
+ABOVE_EVERY_KEY = b'\xff' * 17  # sorts after every 16-byte key
+
+
+def _reach_body(name: str, key: str) -> str:
+    """Trigger body keeping `reach` after NEW's key bounds are written.
+
+    `reach` is the largest key maximum of any chunk whose key minimum is at or before this
+    one's: a running maximum in key-minimum order, so it never decreases along that order.
+    Every chunk whose key range holds a key k then has reach >= k, and the first chunk with
+    reach >= k (in reach order) starts the only stretch of key minimums that can hold k
+    (Site._chunk_rows). Bounds that shrink leave reach too high, which keeps a chunk or two
+    more and is never wrong.
+    """
+    table = quote(name)
+    low, high = (quote(column) for column in bound_columns(key)[:2])
+    return (
+        f'UPDATE {table} SET {REACH} = max(NEW.{high}, coalesce(('
+        f'SELECT p.{REACH} FROM {table} AS p WHERE p.{low} <= NEW.{low} AND p.id != NEW.id '
+        f'AND p.{REACH} IS NOT NULL ORDER BY p.{low} DESC LIMIT 1), NEW.{high})) '
+        f'WHERE id = NEW.id;\n'
+        f'    UPDATE {table} SET {REACH} = NEW.{high} '
+        f'WHERE {low} >= NEW.{low} AND id != NEW.id AND {REACH} < NEW.{high} '
+        f'AND {low} < coalesce((SELECT s.{low} FROM {table} AS s WHERE s.{REACH} >= NEW.{high} '
+        f'AND s.id != NEW.id ORDER BY s.{REACH}, s.{low} LIMIT 1), '
+        f"X'{ABOVE_EVERY_KEY.hex()}');"
+    )
+
+
+def tracking_ddl(name: str, key: str, stats: Sequence[str], types: dict[str, str]) -> list[str]:
+    """The CREATE statements for a tracking table, its indexes and its triggers.
+
+    Besides the one-active index: the chunks every plan keeps (live or dirty) found by index,
+    and a key lookup that stays logarithmic as chunks grow (an index on the key minimum, and
+    `reach`, kept by triggers whenever key bounds are written).
+    """
     columns = [
         'id BLOB PRIMARY KEY',
         "state TEXT NOT NULL CHECK (state IN ('active','closing','sealed'))",
@@ -237,12 +275,31 @@ def tracking_ddl(name: str, stats: Sequence[str], types: dict[str, str]) -> list
             f'{quote(high)} {kind}'.rstrip(),
             f'{quote(nulls)} INTEGER',
         ]
+    columns.append(f'{REACH} {BOUND_TYPES.get(types[key], "")}'.rstrip())
     body = ',\n    '.join(columns)
+    table = quote(name)
+    low, high = (quote(column) for column in bound_columns(key)[:2])
+    when = f'WHEN NEW.{low} IS NOT NULL AND NEW.{high} IS NOT NULL'
+    reach = _reach_body(name, key)
     return [
-        f'CREATE TABLE {quote(name)} (\n    {body})',
-        f'CREATE UNIQUE INDEX {quote(name + "_one_active")} ON {quote(name)}(state) '
+        f'CREATE TABLE {table} (\n    {body})',
+        f'CREATE UNIQUE INDEX {quote(name + "_one_active")} ON {table}(state) '
         "WHERE state = 'active'",
+        f'CREATE INDEX {quote(name + "_live")} ON {table}(state) {LIVE_WHERE}',
+        f'CREATE INDEX {quote(name + "_dirty")} ON {table}(dirty) {DIRTY_WHERE}',
+        f'CREATE INDEX {quote(name + "_key")} ON {table}({low})',
+        f'CREATE INDEX {quote(name + "_reach")} ON {table}({REACH}, {low}, id)',
+        f'CREATE TRIGGER {quote(name + "_reach_insert")} AFTER INSERT ON {table} {when}\n'
+        f'BEGIN\n    {reach}\nEND',
+        f'CREATE TRIGGER {quote(name + "_reach_update")} AFTER UPDATE OF {low}, {high} '
+        f'ON {table} {when}\nBEGIN\n    {reach}\nEND',
     ]
+
+
+# The two kinds of chunk every plan keeps, each matched by its own partial index (the
+# query's WHERE must repeat the index's for SQLite to use it).
+LIVE_WHERE = "WHERE state IN ('active','closing')"
+DIRTY_WHERE = 'WHERE dirty > 0'
 
 
 def registration(info: HyperInfo) -> str:

@@ -23,7 +23,7 @@ The application's ordinary tables, plus:
 | Table | Holds |
 |---|---|
 | `_hyper` | One row per hyper table: key, rotation, stats columns, grace, `columnar_after`, `id_tolerance`, schema version, the recorded `CREATE TABLE` and `CREATE INDEX` statements, and when it was made hyper. |
-| `<table>` | The tracking table, named after the hyper table. One row per chunk (described below). A partial unique index allows exactly one `active` row. |
+| `<table>` | The tracking table, named after the hyper table. One row per chunk (described below). A partial unique index allows exactly one `active` row. Other indexes find the live chunks, the dirty ones, and the chunks that can hold a key (E20). |
 | `_deferred` | Files to delete once their grace has passed: superseded replicas and dropped chunks. |
 | `_claim` | One row per write context holding a closing or sealed chunk: table, chunk, host, process id, start time. |
 | `_lease` | Named leases (`maintain`): owner and expiry. |
@@ -39,6 +39,10 @@ A tracking row has these columns:
 - `created`, `closing`, `sealed`, `replicated`: times.
 - For each stats column `c`: `c_min`, `c_max` and `c_nulls`. Bound columns take the declared type
   of their source column, so `c_min < ?` converts its parameter exactly as `c < ?` does on the rows.
+- `reach`: the largest key maximum of any chunk whose key minimum is at or before this one's. Two
+  triggers keep it whenever key bounds are written. It never decreases in key-minimum order, so a
+  key lookup searches one short stretch of an index on the key minimum, and newest N reads sealed
+  chunks by `reach` descending and stops early. Both stay flat as chunks grow (E20).
 
 ## A chunk
 

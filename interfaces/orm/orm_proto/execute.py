@@ -54,6 +54,7 @@ class Fragment:
     upper: bytes | None = None  # the chunk's recorded newest key, when sealed and clean
     index: Path | None = None  # index.db, attached read-only as idx (joins to ordinary tables)
     decode: Decode | None = field(default=None, compare=False)  # rows to values; None: tuples
+    reach: bytes | None = None  # sealed chunks from Site.walk: no later fragment holds a newer key
 
 
 class _Connections(threading.local):
@@ -127,7 +128,7 @@ class Executor:
 
     def newest(
         self,
-        fragments: Sequence[Fragment],
+        fragments: Iterable[Fragment],
         n: int,
         *,
         key: Callable[[Any], bytes] = itemgetter(0),
@@ -135,16 +136,20 @@ class Executor:
     ) -> list[Any]:
         """The n rows with the newest keys; each fragment must return its rows key-descending.
 
-        `fragments` come newest chunk first. `key` gives a row's key as 16 bytes.
+        `fragments` come in Site.walk order (live and dirty chunks, then sealed ones by reach
+        descending), lazily: the walk stops at the first fragment whose reach is at or before
+        the n-th key held, so the rest are never planned. `key` gives a row's key as 16 bytes.
         """
         if n <= 0:
             return []
         if parallel:
-            runs = self.all(fragments)
+            runs = self.all(list(fragments))
             merged = heapq.merge(*runs, key=key, reverse=True)
             return [row for _, row in zip(range(n), merged, strict=False)]
         best: list[tuple[bytes, int, Any]] = []
         for fragment in fragments:
+            if len(best) >= n and fragment.reach is not None and fragment.reach <= best[0][0]:
+                break  # no chunk from here on holds a key newer than the n-th row found
             if len(best) >= n and fragment.upper is not None and fragment.upper < best[0][0]:
                 continue  # nothing in this chunk is newer than the n-th row found
             for row in self.fetch(fragment):

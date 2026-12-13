@@ -99,7 +99,7 @@ class Planned:
     route: str  # 'sqlite' or 'duckdb'
     schedule: str
     fragments: list[Fragment] = field(default_factory=list)
-    considered: int = 0
+    considered: int | Callable[[], int] = 0  # a callable counts when explain() asks
     duck_sql: str = ''
     duck_params: list[Any] = field(default_factory=list)
     predicate: Pred | None = None
@@ -114,7 +114,11 @@ class Planned:
         if self.route == 'duckdb':
             lines.append(f'duckdb: {self.duck_sql}')
         else:
-            lines.append(f'chunks: {len(self.fragments)} kept of {self.considered}')
+            total = self.considered() if callable(self.considered) else self.considered
+            if self.operator == 'newest':
+                lines.append(f'chunks: walked newest first until the rows are found, of {total}')
+            else:
+                lines.append(f'chunks: {len(self.fragments)} kept of {total}')
             if self.fragments:
                 lines.append(f'per chunk: {self.fragments[0].sql}')
         return '\n'.join(lines)
@@ -297,16 +301,29 @@ def plan(store: Store, query: Query[Any], *, engine: str | None = None) -> Plann
     return _plan_sqlite(store, query, minfo, pred)
 
 
-def _chunks(store: Store, minfo: ModelInfo, pred: Pred | None) -> tuple[list[Any], int]:
+def _chunks(
+    store: Store, minfo: ModelInfo, pred: Pred | None
+) -> tuple[list[Any], Callable[[], int]]:
     if not minfo.hyper:
-        return [None], 1
+        return [None], lambda: 1
     engine_plan = store.engine.site.plan(minfo.table, pred, prune=not store.engine.test_mode)
-    return list(engine_plan.chunks), engine_plan.considered
+    return list(engine_plan.chunks), lambda: engine_plan.considered
 
 
 def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None) -> Planned:
     index = store.engine.path / 'index.db'
-    refs, considered = _chunks(store, minfo, pred)
+    planned: dict[str, Any] = {}
+
+    def chunk_refs() -> list[Any]:  # planned when a schedule needs every chunk kept
+        if 'refs' not in planned:
+            planned['refs'], planned['considered'] = _chunks(store, minfo, pred)
+        return planned['refs']
+
+    def considered() -> int:
+        if 'considered' in planned:
+            return planned['considered']()
+        return _chunks(store, minfo, pred)[1]()
+
     hyper = minfo.hyper
     base = f'main.{quote(minfo.table)}'
     joined = None
@@ -317,20 +334,23 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
     from_clause = b.from_clause(pred)
     row_type = query.row or query.model
 
+    def fragment(ref: Any, sql: str, params: list[Any]) -> Fragment:
+        if ref is None:
+            return Fragment(None, index, sql, tuple(params))
+        path = chunk_path(store.engine.path, minfo.table, ref.id)
+        store.engine.site._ensure_file(minfo.table, ref.id)
+        return Fragment(
+            ref.id,
+            path,
+            sql,
+            tuple(params),
+            ref.key_max,
+            index if joined else None,
+            reach=ref.reach,
+        )
+
     def fragments(sql: str, params: list[Any]) -> list[Fragment]:
-        out = []
-        for ref in refs:
-            if ref is None:
-                out.append(Fragment(None, index, sql, tuple(params)))
-            else:
-                path = chunk_path(store.engine.path, minfo.table, ref.id)
-                store.engine.site._ensure_file(minfo.table, ref.id)
-                out.append(
-                    Fragment(
-                        ref.id, path, sql, tuple(params), ref.key_max, index if joined else None
-                    )
-                )
-        return out
+        return [fragment(ref, sql, params) for ref in chunk_refs()]
 
     ex: Executor = store.executor
     if query.is_aggregate:
@@ -381,7 +401,6 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
     limit = f' LIMIT {query.limit_}' if query.limit_ is not None else ''
     orders = total_order(query, sources)
     sql = f'SELECT {select} FROM {from_clause}{b.order_by(orders)}{limit}'
-    frags = fragments(sql, b.params)
     decode = decoder(row_type, sources)
     key_pos = next((i for i, s in enumerate(sources) if s.key and s.model is query.model), None)
     newest = (
@@ -394,17 +413,21 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
         and query.joined is None
     )
     if newest:
-        ordered = sorted(frags, key=lambda f: f.chunk or uuid.UUID(int=0), reverse=True)
+        site, prune = store.engine.site, not store.engine.test_mode
 
         def run_newest() -> list[Any]:
             from operator import itemgetter
 
-            return decode(ex.newest(ordered, query.limit_ or 0, key=itemgetter(key_pos)))  # type: ignore[arg-type]
+            walked = (
+                fragment(ref, sql, b.params) for ref in site.walk(minfo.table, pred, prune=prune)
+            )
+            return decode(ex.newest(walked, query.limit_ or 0, key=itemgetter(key_pos)))  # type: ignore[arg-type]
 
         return Planned(
-            query, 'newest', 'sqlite', 'newest chunk first, stop early', ordered, considered,
+            query, 'newest', 'sqlite', 'newest chunk first, stop early', [], considered,
             predicate=pred, run=run_newest,
         )  # fmt: skip
+    frags = fragments(sql, b.params)
     if orders:
         positions = []
         for o in orders:

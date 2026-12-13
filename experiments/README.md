@@ -42,5 +42,6 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e17_known_updates.py` | Updates that name their values: bounds widened before the write; a bulk set broken part-way | `E17_UPDATES`, `E17_PER_HOUR` |
 | `e18_scope_service.py` | The scope from a JWT through five Litestar routes: does it reach every path, can a caller get around it, what does it cost? | `E18_REQUESTS` |
 | `e19_hatch_tstrings.py` | Raw DuckDB SQL as a t-string: can a value reach the SQL text, or the SQL reach rows around a scope? What does it cost? | `E19_PER_HOUR`, `E19_HOURS`, `E19_RUNS`, `E19_EXAMPLES` |
+| `e20_scale.py` | At 10^3 to 10^5 chunks: do `get` and `set` by key stay constant? Where do SQLite partials and DuckDB replicas cross, and where does a pool pay? | `E20_CHECKPOINTS`, `E20_SMALL_ROWS`, `E20_KEYS`, `E20_SETS`, `E20_RUNS`, `E20_SIZES` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

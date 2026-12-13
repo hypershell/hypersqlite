@@ -55,4 +55,46 @@ The ORM fixture with 2,000 task rows an hour for four hours (four sealed chunks 
 
 ## Reading
 
-To be written from the results.
+**Known values save about a fifth of a sealed-chunk update, not the cycle.** Widening the
+tracking row from the values in the claim's own index transaction lets the release skip reading
+the chunk's `_bounds` back under the index lock: 718 µs to 576 µs median on this disk (finding
+the chunk, 62 µs, is common to both). Dropping the claim row saves another tenth, but a crash
+would then leave a dirty count with no owner, which `check()` cannot tell from a live writer
+(question 11 of the design): the claim stays.
+
+**What the replica version still needs.** A bump after the write commits, and the chunk marked
+in flux while it is written. Bumping before the write instead would let a refresh that runs
+during the write build a replica from the old rows and record it as current. So the dirty count
+and the release stay; what known values remove is the read of `_bounds`, and the window in
+which the tracking row's bounds are narrower than the rows (during a known write the row
+already covers the new value: `status_max = 'zzz-during'`).
+
+**A finding for the engine (not built).** A dirty chunk is always a candidate in every plan,
+because its bounds are unknown while it is written. A known-value write knows them, so it only
+needs the replica side of `dirty`. Splitting the count in two, "bounds unknown" (today's update
+contexts, raw SQL) and "replica in flux" (both), would keep pruning working on chunks under a
+known-value write. It touches the tracking table and the pruning SQL, so it is reported rather
+than built.
+
+**Bulk set.** One transaction per chunk is the natural unit: an error in one chunk leaves the
+others committed and the call returns `SetReport(rows, chunks, failed={chunk: error})`, with
+`complete` false. A process killed inside a write leaves the chunks it finished committed, the
+one in hand rolled back by SQLite, and its claim and dirty count behind; plans keep that chunk
+as a candidate, so reads stay correct, and `check(repair=True)` clears the claim once the
+process is gone. In both cases the same call again finishes the job and the result matches the
+oracle.
+
+**Why a retry is safe.** The grammar's assignments are constants (no arithmetic), so applying
+one twice gives the same row. A condition that names the assigned column (`status ==
+'completed'` set to `'archived'`) makes the retry touch only the rows not yet changed; one that
+does not rewrites rows already done, which is harmless but bumps their chunks' versions and so
+rebuilds replicas. The proposal: `set_where` returns the report, and takes
+`chunks=report.failed` to retry only what failed. An increment (`count + 1`) would break this,
+which is one more reason to keep arithmetic out of the grammar.
+
+**Parallel chunks.** Writes to separate chunk files run side by side, but each chunk's claim and
+release are index transactions, which serialize: 4 workers took 5.5 ms against 7.1 ms for one
+on five chunks. Worth it for many chunks, not for a few. The thread ruling of 2026-12-12 runs
+every write in the calling thread instead, so `set_where` commits its chunks one after another:
+a failure then stops the call at the failing chunk, the chunks before it stay committed and the
+report says so, and the retry above is unchanged.

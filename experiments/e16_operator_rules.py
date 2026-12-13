@@ -443,8 +443,9 @@ def check(db: Store, oracle: Oracle, q: Query[Any], tally: Tally) -> None:
     groups = [g.name for g in q.groups]
     if q.distributive or not q.is_aggregate:
         planned = db.plan(q)
-        if planned.considered:
-            tally.pruned.append(1 - len(planned.fragments) / planned.considered)
+        total = planned.considered() if callable(planned.considered) else planned.considered
+        if total and planned.operator != 'newest':  # newest walks lazily: nothing to count
+            tally.pruned.append(1 - len(planned.fragments) / total)
         got = planned.run()
         t2 = time.perf_counter()
         if not same(expected, got, ordered, tally, label, groups):

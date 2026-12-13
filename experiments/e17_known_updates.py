@@ -417,7 +417,10 @@ which is one more reason to keep arithmetic out of the grammar.
 
 **Parallel chunks.** Writes to separate chunk files run side by side, but each chunk's claim and
 release are index transactions, which serialize: 4 workers took 5.5 ms against 7.1 ms for one
-on five chunks. Worth it for many chunks, not for a few.
+on five chunks. Worth it for many chunks, not for a few. The thread ruling of 2026-12-12 runs
+every write in the calling thread instead, so `set_where` commits its chunks one after another:
+a failure then stops the call at the failing chunk, the chunks before it stay committed and the
+report says so, and the retry above is unchanged.
 """
 
 if __name__ == '__main__':

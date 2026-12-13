@@ -28,6 +28,7 @@ __all__ = [
     'Col',
     'normalize',
     'prune_sql',
+    'key_range',
     'bounds_sql',
     'row_sql',
     'duckdb_filter',
@@ -263,6 +264,52 @@ def prune_sql(pred: Pred | None, stats: Collection[str]) -> Rendered:
         return 'TRUE', []
     sql, params = bounds_sql(pred, stats)
     return f'({CANDIDATE} OR {sql})', params
+
+
+def _conjuncts(pred: Pred) -> Iterable[Pred]:
+    """The items of a normalized predicate's top-level AND (nested ANDs flattened)."""
+    if isinstance(pred, And):
+        for item in pred.items:
+            yield from _conjuncts(item)
+    else:
+        yield pred
+
+
+def key_range(pred: Pred | None, key: str) -> tuple[bytes | None, bytes | None] | None:
+    """The keys a predicate confines rows to, as (low, high) 16-byte blobs, both inclusive;
+    None at an open end. None when it confines them to no range: no condition on the key at
+    the top level, or only under OR or NOT. The range may be wider than the predicate (`>` is
+    taken as `>=`): it narrows a search, and the predicate still decides.
+    """
+    if pred is None:
+        return None
+    low: bytes | None = None
+    high: bytes | None = None
+    found = False
+    for item in _conjuncts(normalize(pred)):
+        if not isinstance(item, Atom) or item.column != key:
+            continue
+        try:
+            values = [as_blob(value) for value in item.values]
+        except TypeError, ValueError:
+            return None
+        match item.op:
+            case '=' | 'in' if values:
+                lo, hi = min(values), max(values)
+            case 'between':
+                lo, hi = values
+            case '>' | '>=':
+                lo, hi = values[0], None
+            case '<' | '<=':
+                lo, hi = None, values[0]
+            case _:
+                continue
+        found = True
+        if lo is not None and (low is None or lo > low):
+            low = lo
+        if hi is not None and (high is None or hi < high):
+            high = hi
+    return (low, high) if found else None
 
 
 def duckdb_key(value: Any) -> Any:

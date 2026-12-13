@@ -221,11 +221,14 @@ class Plan:
         self.engine: EnginePlan | None = None
         if not table.is_hyper:
             self.chunks = [Chunk(self, None)]
-            self.considered = 1
             return
         self.engine = table.store.site.plan(table.name, predicate, prune=prune)
         self.chunks = [Chunk(self, ref) for ref in self.engine.chunks]
-        self.considered = self.engine.considered
+
+    @property
+    def considered(self) -> int:
+        """Every chunk of the table (counted when first asked)."""
+        return 1 if self.engine is None else self.engine.considered
 
     def __iter__(self) -> Iterator[Chunk]:
         return iter(self.chunks)

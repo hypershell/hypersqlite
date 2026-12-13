@@ -31,7 +31,11 @@ from cmdkit.logging import Rotation
 from cmdkit.types import TimeDelta
 
 from hypersqlite.catalog import (
+    ABOVE_EVERY_KEY,
     COLLATE,
+    DIRTY_WHERE,
+    LIVE_WHERE,
+    REACH,
     SCHEMA_VERSION,
     HyperInfo,
     bound_columns,
@@ -73,7 +77,7 @@ from hypersqlite.ids import (
     parse_time,
     register_functions,
 )
-from hypersqlite.predicate import Col, Pred, prune_sql, row_sql
+from hypersqlite.predicate import CANDIDATE, Col, Pred, bounds_sql, key_range, prune_sql, row_sql
 from hypersqlite.replica import convert, duckdb_connect, remove_database, snapshot
 
 if TYPE_CHECKING:
@@ -270,6 +274,7 @@ class ChunkRef:
     replica: int | None
     key_min: bytes | None
     key_max: bytes | None
+    reach: bytes | None = None  # set by walk() on sealed chunks: see Site.walk
 
     @property
     def path(self) -> Path:
@@ -315,7 +320,17 @@ class Plan:
     sql: str
     params: list[Any]
     chunks: list[ChunkRef]
-    considered: int
+    _considered: int | None = field(default=None, repr=False)
+
+    @property
+    def considered(self) -> int:
+        """Every chunk of the table, counted when first asked: a count reads the whole
+        tracking table, which a plan that keeps one chunk of 10^5 must not do (E20)."""
+        if self._considered is None:
+            self._considered = self.site.index.execute(
+                f'SELECT count(*) FROM {quote(self.table)}'
+            ).fetchone()[0]
+        return self._considered
 
     @property
     def pruned(self) -> int:
@@ -837,7 +852,7 @@ class Site:
                     ),
                 )
                 idx.execute(f'DROP TABLE {name}')
-                for statement in tracking_ddl(table, chosen, types):
+                for statement in tracking_ddl(table, key, chosen, types):
                     idx.execute(statement)
                 idx.execute(
                     f"INSERT INTO {name} (id, state, created) VALUES (?, 'active', ?)",
@@ -923,10 +938,7 @@ class Site:
         """A write connection on the chunk holding a row, inside a transaction."""
         info = self.info(table)
         key = as_blob(row_id)
-        sql, params = prune_sql(Col(info.key) == key, info.stats)
-        candidates = self.index.execute(
-            f'SELECT id FROM {quote(table)} WHERE {sql} ORDER BY id DESC', params
-        ).fetchall()
+        candidates = self._chunk_rows(info, Col(info.key) == key, 'id')[2][::-1]  # newest first
         for (chunk_bytes,) in candidates:
             chunk_id = as_uuid(chunk_bytes)
             if not chunk_path(self.path, table, chunk_id).exists():
@@ -1078,40 +1090,139 @@ class Site:
 
     # ---------------------------------------------------------------- reading
 
+    def _chunk_query(
+        self, info: HyperInfo, predicate: Pred | None, columns: str, *, prune: bool = True
+    ) -> tuple[str, list[Any]]:
+        """SQL on index.db selecting the chunks a predicate may match (see _chunk_rows).
+
+        When the predicate confines the key to a range, the search stays logarithmic in the
+        number of chunks: the live and dirty chunks come from their partial indexes, and the
+        sealed ones from a stretch of the key-minimum index that starts at the first chunk
+        whose `reach` (catalog._reach_body) arrives at the range. Otherwise every tracking row
+        is read, as any condition on the stats needs.
+        """
+        name = quote(info.name)
+        if not prune or predicate is None:
+            return f'SELECT {columns} FROM {name} ORDER BY id', []
+        bounds, params = bounds_sql(predicate, info.stats)
+        span = key_range(predicate, info.key)
+        if span is None:
+            where = f'{CANDIDATE} OR {bounds}'
+            return f'SELECT {columns} FROM {name} WHERE ({where}) ORDER BY id', params
+        low_key, high_key = span
+        low = quote(bound_columns(info.key)[0])
+        terms: list[str] = []
+        values: list[Any] = []
+        if low_key is not None:
+            terms.append(
+                f'{low} >= coalesce((SELECT {low} FROM {name} WHERE {REACH} >= ? '
+                f'ORDER BY {REACH}, {low} LIMIT 1), ?)'
+            )
+            values += [low_key, ABOVE_EVERY_KEY]
+        if high_key is not None:
+            terms.append(f'{low} <= ?')
+            values.append(high_key)
+        # UNION ALL, unordered: asked to merge in id order, SQLite scans the primary key for
+        # the dirty branch instead of its index. _chunk_rows sorts and drops repeats.
+        sql = (
+            f'SELECT {columns} FROM {name} {LIVE_WHERE} '
+            f'UNION ALL SELECT {columns} FROM {name} {DIRTY_WHERE} '
+            f'UNION ALL SELECT {columns} FROM {name} WHERE {" AND ".join(terms)} AND ({bounds})'
+        )
+        return sql, [*values, *params]
+
+    def _chunk_rows(
+        self, info: HyperInfo, predicate: Pred | None, columns: str, *, prune: bool = True
+    ) -> tuple[str, list[Any], list[tuple[Any, ...]]]:
+        """The query of _chunk_query, its parameters, and its rows by chunk id (id first),
+        each chunk once."""
+        sql, params = self._chunk_query(info, predicate, columns, prune=prune)
+        rows = {row[0]: row for row in self.index.execute(sql, params)}
+        return sql, params, [rows[key] for key in sorted(rows)]
+
+    def _ref(self, table: str, row: tuple[Any, ...]) -> ChunkRef:
+        chunk_id, state, dirty, version, replica, key_min, key_max = row
+        known = state == 'sealed' and not dirty
+        return ChunkRef(
+            self,
+            table,
+            as_uuid(chunk_id),
+            state,
+            dirty,
+            version,
+            replica,
+            key_min if known else None,
+            key_max if known else None,
+        )
+
+    def _ref_columns(self, info: HyperInfo) -> str:
+        low, high = (quote(column) for column in bound_columns(info.key)[:2])
+        return f'id, state, dirty, version, replica, {low}, {high}'
+
     def plan(self, table: str, predicate: Pred | None = None, *, prune: bool = True) -> Plan:
         """The chunks that may hold rows matching a predicate, ordered by chunk id."""
         info = self.info(table)
-        sql, params = prune_sql(predicate, info.stats) if prune else ('TRUE', [])
-        name = quote(table)
-        low, high = (quote(column) for column in bound_columns(info.key)[:2])
         index = self.index
         index.execute('BEGIN')
         try:
-            rows = index.execute(
-                f'SELECT id, state, dirty, version, replica, {low}, {high} FROM {name} '
-                f'WHERE {sql} ORDER BY id',
-                params,
-            ).fetchall()
-            considered = index.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
+            sql, params, rows = self._chunk_rows(
+                info, predicate, self._ref_columns(info), prune=prune
+            )
         finally:
             index.execute('COMMIT')
-        chunks = []
-        for chunk_id, state, dirty, version, replica, key_min, key_max in rows:
-            known = state == 'sealed' and not dirty
-            chunks.append(
-                ChunkRef(
-                    self,
-                    table,
-                    as_uuid(chunk_id),
-                    state,
-                    dirty,
-                    version,
-                    replica,
-                    key_min if known else None,
-                    key_max if known else None,
-                )
-            )
-        return Plan(self, table, info.key, predicate, prune, sql, params, chunks, considered)
+        chunks = [self._ref(table, row) for row in rows]
+        return Plan(self, table, info.key, predicate, prune, sql, params, chunks)
+
+    def walk(
+        self, table: str, predicate: Pred | None = None, *, prune: bool = True
+    ) -> Iterator[ChunkRef]:
+        """The chunks plan() would keep, in the order newest N reads them, a page at a time.
+
+        First every live or dirty chunk (its rows may lie anywhere), then the sealed ones by
+        `reach` descending, each carrying its reach: once a reader holds N rows whose oldest key
+        is at or after a chunk's reach, no chunk still to come holds a newer key (reach is a
+        running maximum of key maximums), so it stops and the rest of the tracking table is
+        never read. Without pruning (test mode) every chunk comes by id descending, with no
+        reach, so nothing stops early. Pages are separate reads: a chunk rotated in after the
+        walk starts is not seen, and one dropped during it comes back with no file (no rows).
+        """
+        info = self.info(table)
+        name = quote(table)
+        columns = self._ref_columns(info)
+        if not prune:
+            for row in self.index.execute(f'SELECT {columns} FROM {name} ORDER BY id DESC'):
+                yield self._ref(table, row)
+            return
+        live = self.index.execute(
+            f'SELECT {columns} FROM {name} {LIVE_WHERE} '
+            f'UNION ALL SELECT {columns} FROM {name} {DIRTY_WHERE}'
+        ).fetchall()
+        seen = set()
+        for row in sorted(live, key=lambda r: r[0], reverse=True):
+            if row[0] not in seen:
+                seen.add(row[0])
+                yield self._ref(table, row)
+        bounds, params = (
+            bounds_sql(predicate, info.stats) if predicate is not None else ('TRUE', [])
+        )
+        low = quote(bound_columns(info.key)[0])
+        query = (
+            f'SELECT {columns}, {REACH} FROM {name} '
+            f"WHERE state = 'sealed' AND dirty = 0 AND ({REACH}, {low}, id) < (?, ?, ?) "
+            f'AND ({bounds}) ORDER BY {REACH} DESC, {low} DESC, id DESC LIMIT ?'
+        )
+        last: tuple[Any, ...] = (ABOVE_EVERY_KEY, ABOVE_EVERY_KEY, ABOVE_EVERY_KEY)
+        page = 8
+        while True:
+            rows = self.index.execute(query, [*last, *params, page]).fetchall()
+            for row in rows:
+                ref = self._ref(table, row[:-1])
+                ref.reach = row[-1]
+                yield ref
+            if len(rows) < page:
+                return
+            final = rows[-1]
+            last, page = (final[-1], final[5], final[0]), min(page * 2, 512)
 
     # ---------------------------------------------------------------- maintenance
 
@@ -1524,7 +1635,7 @@ class Site:
         stamp = format_time(now)
         with immediate(self.index):
             if not exists:
-                for statement in tracking_ddl(table, info.stats, info.types):
+                for statement in tracking_ddl(table, info.key, info.stats, info.types):
                     self.index.execute(statement)
             has_active = self.index.execute(
                 f"SELECT 1 FROM {name} WHERE state = 'active'"

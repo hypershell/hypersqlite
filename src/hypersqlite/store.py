@@ -161,6 +161,8 @@ class Store:
 
     def create(self, model: type) -> None:
         """Create the model's table if missing (STRICT, from its fields); a Hyper is chunked."""
+        self._not_a_block('create()')
+        self._not_holding('create()')
         info = info_of(model)
         if model not in self.models:
             self.models.append(model)
@@ -213,6 +215,7 @@ class Store:
         """Who holds which roles: a table in index.db keyed by issuer and subject."""
         from hypersqlite.roles import Members
 
+        self._not_a_block('members')
         return Members(self)
 
     def _scope_of(self, model: type) -> Pred | None:
@@ -228,18 +231,27 @@ class Store:
         """The plan for a query, without running it (`engine='duckdb'` forces that route)."""
         if self._block is not None:
             return self._plan_in_block(query, engine)
+        if held(self._index_path()):
+            return self._sqlite_only(query, engine, 'while this thread or task holds a block, ')
         return plan(self, query, engine=engine)
 
-    def _plan_in_block(self, query: Query[Any], engine: str | None) -> Planned:
-        """Inside a block every read runs on SQLite: a DuckDB read may refresh a replica, which
-        writes index.db, whose lock the block holds. A hyper query joined to an ordinary table
-        is refused: its ordinary side would be read as it was before the block's writes."""
-        self._block.check()  # type: ignore[union-attr]
+    def _sqlite_only(self, query: Query[Any], engine: str | None, where: str) -> Planned:
+        """A plan on SQLite alone: a DuckDB read may refresh a replica, which writes index.db,
+        and the block holds its lock."""
         if engine == 'duckdb' or (query.is_aggregate and not query.distributive):
             raise TransactionError(
-                'a transaction reads on SQLite only: run DuckDB queries (median, '
-                "count_distinct, quantile, engine='duckdb') outside the block"
+                f'{where}reads run on SQLite only: run DuckDB queries (median, '
+                "count_distinct, quantile, engine='duckdb') after the block closes"
             )
+        return plan(self, query, engine='sqlite')
+
+    def _plan_in_block(self, query: Query[Any], engine: str | None) -> Planned:
+        """Inside a block every read runs on SQLite (see _sqlite_only). A hyper query joined
+        to an ordinary table is refused: its ordinary side would be read as it was before the
+        block's writes."""
+        self._block.check()  # type: ignore[union-attr]
+        if engine == 'duckdb' or (query.is_aggregate and not query.distributive):
+            return self._sqlite_only(query, engine, 'in a transaction, ')
         if query.joined is not None and info_of(query.model).hyper:
             raise TransactionError(
                 'a join from a hyper table reads its ordinary side outside the transaction, '
@@ -287,11 +299,14 @@ class Store:
         the one transaction, and a read sees the block's own writes. A hyper table cannot join:
         a write to one through the block raises, and a read stands outside it, on committed
         data. It commits on a clean exit, and rolls back and re-raises on any exception. Blocks
-        do not nest, and while one is open, a write through the store itself from the same
-        thread or task raises (it would wait on the block's own lock): write through `tx`.
+        do not nest. While one is open, anything through the store itself from the same thread
+        or task that would wait on the block's own lock raises at once (a write, a membership
+        change, `create`, a DuckDB read, `duck`, `maintain`, `close`): write through `tx`. If
+        SQLite ends the whole transaction on an error, the block is lost: nothing in it lands,
+        and every later call and the exit raise TransactionError.
         """
         view = self._begin()
-        with hold(view._index_path()):
+        with hold(view._index_path(), view._block):  # type: ignore[arg-type]
             try:
                 yield view
             except BaseException:
@@ -328,10 +343,14 @@ class Store:
                     'chunk is its own file); write it outside the block'
                 )
             return
+        self._not_holding('a write through the store')
+
+    def _not_holding(self, what: str) -> None:
+        """Refuse, at once, what would wait on the lock of a block this thread or task holds."""
         if held(self._index_path()):
             raise TransactionError(
-                'this thread or task holds an open transaction on this store: write through '
-                'the block (`tx`), or after it closes'
+                f'this thread or task holds an open transaction on this store: {what} would '
+                'wait on its lock. Write through the block (`tx`), or after it closes'
             )
 
     @contextmanager
@@ -843,6 +862,7 @@ class Store:
         from hypersqlite.hatch import run
 
         self._not_a_block('duck()')
+        self._not_holding('duck()')
         return run(self, template, into)
 
     def _not_a_block(self, what: str) -> None:
@@ -867,6 +887,7 @@ class Store:
         `columnar_after` makes due, delete files whose grace has passed. Run it from a timer or
         cron (`db maintain`), or call it here."""
         self._not_a_block('maintain()')
+        self._not_holding('maintain()')
         return self.engine.maintain(keep_lease=keep_lease)
 
     # -- lifetime
@@ -874,6 +895,7 @@ class Store:
     def close(self) -> None:
         """Close the pool, every read connection and the engine (a scoped store: nothing)."""
         self._not_a_block('close()')
+        self._not_holding('close()')
         if self._owner:
             self.executor.close()
             self.engine.close()

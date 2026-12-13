@@ -18,6 +18,8 @@ pool when the thread rule says so.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,7 +28,7 @@ from typing import Any, overload
 
 import msgspec
 
-from hypersqlite.block import hold
+from hypersqlite.block import as_caller, hold, owner
 from hypersqlite.expr import Assign, Where
 from hypersqlite.hatch import run
 from hypersqlite.planner import Planned
@@ -51,7 +53,13 @@ class Store:
             self.sync = SyncStore(store, *models, **options)
 
     async def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return await asyncio.to_thread(fn, *args, **kwargs)
+        """One hop to a thread, as asyncio.to_thread, with this task named as the caller (so a
+        block this task holds is known in that thread, and no other task's is)."""
+        loop = asyncio.get_running_loop()
+        call = functools.partial(
+            contextvars.copy_context().run, as_caller, owner(), fn, *args, **kwargs
+        )
+        return await loop.run_in_executor(None, call)
 
     # -- scope
 
@@ -69,19 +77,33 @@ class Store:
         The block holds one connection from open to close, and every statement inside runs on
         it, whichever thread carries the call; two calls in one block (gathered, say) take
         turns on it. The task that opened it is marked, so a write through the store itself
-        from that task raises instead of waiting on the block's own lock; other tasks wait for
-        the lock as for any.
+        from that task raises instead of waiting on the block's own lock; other tasks, those
+        started inside the block too, wait for the lock as for any.
+
+        A thread cannot be stopped, so cancelling is settled at the edges. A cancel while the
+        block waits for its lock rolls back the block that opens later. A cancel while it
+        commits lets the commit finish: the block has landed, and the CancelledError rises
+        with a note saying so.
         """
-        view = await self._run(self.sync._begin)  # BEGIN IMMEDIATE may wait: off the loop
+        opening = asyncio.ensure_future(self._run(self.sync._begin))  # BEGIN may wait: off-loop
+        try:
+            view = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            opening.add_done_callback(_abandon)
+            raise
         block = view._block
         assert block is not None
-        with hold(view._index_path()):
+        with hold(view._index_path(), block):
             try:
                 yield Store(view)
             except BaseException:
-                await asyncio.shield(self._run(block.end, False))
+                await _settle(asyncio.ensure_future(self._run(block.end, False)))
                 raise
-            await self._run(block.end, True)
+            try:
+                await _settle(asyncio.ensure_future(self._run(block.end, True)))
+            except asyncio.CancelledError as error:
+                error.add_note('the transaction committed before the cancel took effect')
+                raise
 
     # -- reads
 
@@ -165,3 +187,23 @@ class Store:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
+
+
+def _abandon(opening: asyncio.Future[Any]) -> None:
+    """A block opened for a caller that was cancelled while it waited: roll it back."""
+    if not opening.cancelled() and opening.exception() is None:
+        opening.result()._block.end(False)  # a rollback under a lock it holds: no wait
+
+
+async def _settle(ending: asyncio.Future[Any]) -> None:
+    """Wait for a block's end to finish, even through a cancel, then raise what it raised (or
+    the cancel)."""
+    cancelled: asyncio.CancelledError | None = None
+    while not ending.done():
+        try:
+            await asyncio.shield(ending)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    ending.result()
+    if cancelled is not None:
+        raise cancelled

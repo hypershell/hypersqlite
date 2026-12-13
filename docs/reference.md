@@ -164,7 +164,8 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 `WriteReport` has `rows` (changed or deleted), `chunks` (committed, in order), `failed`
 (`{chunk: error}`), `missing` (the keys given that had no row, or whose row the scope hides)
 and `complete` (nothing failed). A delete in a sealed chunk recounts its rows and leaves its
-replica stale until maintenance rebuilds it.
+replica stale until maintenance rebuilds it; an open chunk's count is read live, and recorded
+when it seals.
 
 ### Transactions
 
@@ -174,18 +175,22 @@ replica stale until maintenance rebuilds it.
 | a clean exit | commits |
 | any exception | rolls back and re-raises |
 | a call that fails | undoes only itself (a savepoint); the block goes on if the error is caught |
+| an error after which SQLite ends the whole transaction (a trigger's `RAISE(ROLLBACK)`, a full disk) | the call's own error rises; the block is lost: every later call, and a clean exit, raises `TransactionError`, and nothing in it lands |
 | reads of ordinary tables | in the block, seeing its own writes |
 | reads of hyper tables | outside it, on committed data |
 | a write to a hyper table | `TransactionError`, nothing written |
 | a read that needs DuckDB, or joins a hyper table to an ordinary one | `TransactionError` |
 | `transaction()` inside a block | `TransactionError`: blocks do not nest |
-| a write through the store itself from the same thread or task | `TransactionError`, at once |
-| `duck`, `maintain`, `close`, `aio` | `TransactionError` |
+| through the store itself, from the same thread or task: a write, `members.add`/`drop`, `create`, a read that needs DuckDB, `duck`, `maintain`, `close` | `TransactionError`, at once (it would wait on the block's own lock) |
+| a task or thread started inside the block | not the holder: it waits for the lock as any other |
+| `duck`, `maintain`, `close`, `aio`, `members`, `create` on `tx` | `TransactionError` |
 | any call after the block ends | `TransactionError` |
 
 The scoped store, the role store and the awaitable store open the same block. The awaitable
 one (`async with db.transaction() as tx`) holds one connection from open to close, and its
-calls take turns on it.
+calls take turns on it. A cancel while it waits for the lock rolls back the block that opens
+later; a cancel while it commits lets the commit finish, and the `CancelledError` carries a
+note that it committed.
 
 ### Planner
 
@@ -257,6 +262,6 @@ the handler markers. All of it is in [server.md](server.md).
 | `TypeError` | a value of the wrong type, an `into` that does not fit, `and` between conditions, a write to a key, a column the model lacks |
 | `ValueError` | a negative limit, a quantile outside 0..1, a whole-query aggregate forced onto SQLite |
 | `ScopeError` | a write that would leave a row outside a scoped store's scope; a scoped hatch without `scoped_duck_rows`, or past it; a join to a scoped model; a hidden column, a model or write a role does not have (a `HyperError` and a `PermissionError`) |
-| `TransactionError` | a hyper write, a DuckDB read or a nested block inside `transaction()`; a write through the store from the thread or task holding a block; a call on a block that has ended (a `HyperError`) |
+| `TransactionError` | a hyper write, a DuckDB read or a nested block inside `transaction()`; through the store, from the thread or task holding a block, anything that would wait on its lock; a call on a block that has ended or that SQLite ended (a `HyperError`) |
 | `BudgetError` | a query that keeps more chunks, rows or bytes than its role's budget, refused before it runs (a `ScopeError`) |
 | `HyperError`, `IdRangeError`, `NotExactError`, `PlanMismatchError` | from the engine: see its [reference](engine-reference.md) |

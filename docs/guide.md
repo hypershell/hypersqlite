@@ -84,8 +84,9 @@ db.delete_where(Task.where(Task.status == 'lost'))
 Inserts go to the active chunk. `set` and `delete` find the row's chunk by key: a lookup that
 stays flat as chunks grow (E20). A write to a sealed chunk runs the engine's update cycle, so
 plans keep that chunk until the write is done and its bounds are copied back. A delete there
-also recounts the chunk's rows, and leaves its replica stale until maintenance rebuilds it: a
-deleted row never comes back through a replica. A chunk emptied by deletes stays until
+also recounts the chunk's rows, and leaves its replica stale until maintenance rebuilds it. The
+store never reads a stale replica, so a deleted row never comes back through one (the engine's
+`duckdb(live=False)` reads replicas as they are, stale ones included). A chunk emptied by deletes stays until
 retention drops it.
 
 The bulk calls return a `WriteReport` (`rows`, `chunks`, `failed`, `missing`, `complete`). On an
@@ -112,15 +113,19 @@ with db.transaction() as tx:
 It takes index.db's write lock when it opens, commits on a clean exit, and rolls back and
 re-raises on any exception. Other writers wait for it, up to `busy_timeout`, so keep it to
 milliseconds. A call that fails inside it undoes only itself: catch the error and the block
-goes on, or let it rise and nothing lands.
+goes on, or let it rise and nothing lands. Some errors make SQLite end the whole transaction
+(a trigger's `RAISE(ROLLBACK)`, a full disk): the call's own error rises, the block is lost
+with every write in it, and every later call, and the block's exit, raises `TransactionError`.
 
 Hyper tables stand outside the block. A write to one through `tx` raises `TransactionError`
 before anything is written, and a read of one sees committed data. A read through `tx` that
 needs DuckDB, or that joins a hyper table to an ordinary one, raises too, because it could not
-see the block's writes. Blocks do not nest, and while one is open, a write through `db` itself
-from the same thread or task raises at once (it would wait on the block's own lock): write
-through `tx`. The block has no `duck`, `maintain` or `close`, and the Server's generated routes
-never open one. In ten writes, a block saves about a fifth of the time; it is for atomicity, not
+see the block's writes. Blocks do not nest. While one is open, anything through `db` itself,
+from the same thread or task, that would wait on the block's own lock raises at once: a write,
+a change to `members`, `create`, a read that needs DuckDB, `duck`, `maintain` and `close`.
+Write through `tx`. A task or thread started inside the block is not its holder: it waits for
+the lock as any other does. The block has no `duck`, `maintain`, `close`, `members` or
+`create`, and the Server's generated routes never open one. In ten writes, a block saves about a fifth of the time; it is for atomicity, not
 speed (E22).
 
 ### Four cases
@@ -323,7 +328,9 @@ its configuration locked: the SQL cannot reach a row around the scope by name or
 `hypersqlite.aio.Store(path, Task)` or take `db.aio` from a store. Each call makes one hop off the
 event loop to a thread and runs there as the sync call does. `async with db.transaction() as
 tx:` is the block, awaited: it holds one connection from open to close, and gathered calls in
-it take turns.
+it take turns. A cancel while the block waits for its lock rolls back the block that opens
+later. A cancel while it commits lets the commit finish, so the `CancelledError` that rises
+carries a note that the transaction committed.
 
 ## Roles and the Server
 

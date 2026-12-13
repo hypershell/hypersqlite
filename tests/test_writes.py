@@ -463,3 +463,37 @@ def test_the_grid_agrees_with_the_oracle(
             assert got['n'] == want[0] and (got['total'] or 0) == want[1]
     finally:
         world.close()
+
+
+def test_a_delete_in_an_open_chunk_leaves_its_count_to_the_seal(
+    mixed: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import hypersqlite.site as site_module
+
+    db, site = mixed.db, mixed.db.engine.site
+    keys, states = _keys(mixed), _states(mixed)
+    for chunk, state in states.items():
+        if state in ('active', 'closing'):
+            assert db.delete(Task, keys[chunk][0]) is True
+            ref = next(r for r in site.plan('task').chunks if r.id == chunk)
+            assert ref.rows is None, state  # an open chunk's count is read live
+    closing_id = next(c for c, s in states.items() if s == 'closing')
+    victims = keys[closing_id][1:3]
+    real = site_module.live_size
+
+    def racing(conn: sqlite3.Connection) -> int:  # a delete lands while the seal is under way
+        monkeypatch.setattr(site_module, 'live_size', real)
+        other = threading.Thread(target=lambda: db.delete_many(Task, victims))
+        other.start()
+        other.join()
+        return real(conn)
+
+    monkeypatch.setattr(site_module, 'live_size', racing)
+    mixed.clock.advance(minutes=1)
+    assert closing_id in site.seal_due('task')
+    ref = next(r for r in site.plan('task').chunks if r.id == closing_id)
+    with closing(sqlite3.connect(chunk_uri(ref.path, 'ro'), uri=True)) as conn:
+        actual = conn.execute('SELECT count(*) FROM task').fetchone()[0]
+    assert ref.state == 'sealed' and ref.rows == actual == len(keys[closing_id]) - 3

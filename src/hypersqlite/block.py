@@ -12,16 +12,25 @@ once. A hyper table cannot join: each chunk is its own file, and SQLite does not
 files atomically in WAL mode. Its reads stand outside the block, on committed data; its writes
 are refused.
 
-The thread or task that opened a block is marked (a context variable): a write through the
-store itself from there would wait on the block's own lock, so it raises at once instead.
+The thread or task that opened a block is marked: a write through the store itself from there
+would wait on the block's own lock, so it raises at once instead. The mark is a context
+variable naming its owner (the task, else the thread), so a task or thread started inside the
+block, which copies the context, is not the owner: it waits for the lock as any other does.
+The awaitable store names the calling task as the owner of the thread that carries its call.
+
+SQLite can end a whole transaction on its own (a trigger's RAISE(ROLLBACK), a full disk, an
+interrupt). The block then is lost: every write in it is gone, every later call raises, and a
+clean exit raises too, so nothing after the loss can land by itself.
 """
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -31,22 +40,50 @@ from hypersqlite.catalog import connect
 from hypersqlite.errors import TransactionError
 from hypersqlite.execute import Executor, Fragment
 
-__all__ = ['Block', 'BlockExecutor', 'held', 'hold']
+__all__ = ['Block', 'BlockExecutor', 'as_caller', 'held', 'hold', 'owner']
 
-# the index.db paths on which this thread or task holds an open block
-_HELD: ContextVar[frozenset[str]] = ContextVar('hypersqlite_blocks', default=frozenset())
+# the open blocks this context holds: (index.db path, owner, block)
+_HELD: ContextVar[tuple[tuple[str, object, Block], ...]] = ContextVar(
+    'hypersqlite_blocks', default=()
+)
+# the task an awaited call was made from, in the thread that carries it
+_CALLER: ContextVar[object | None] = ContextVar('hypersqlite_caller', default=None)
 _NAMES = itertools.count()
+
+
+def owner() -> object:
+    """Who is calling: the awaiting task that sent this call to a thread, else the running
+    task, else the thread."""
+    caller = _CALLER.get()
+    if caller is not None:
+        return caller
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no event loop in this thread
+        task = None
+    return task if task is not None else threading.current_thread()
+
+
+def as_caller[T](caller: object, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run `fn` with `caller` as its owner (in a copied context: nothing leaks back)."""
+    _CALLER.set(caller)
+    return fn(*args, **kwargs)
+
+
+def _key(path: Path) -> str:
+    return os.path.realpath(path)
 
 
 def held(path: Path) -> bool:
     """Whether this thread or task holds an open block on the site at `path` (index.db)."""
-    return str(path) in _HELD.get()
+    key, me = _key(path), owner()
+    return any(p == key and o is me and b.open for p, o, b in _HELD.get())
 
 
 @contextmanager
-def hold(path: Path) -> Iterator[None]:
-    """Mark this thread or task as holding a block on `path` for the body."""
-    token = _HELD.set(_HELD.get() | {str(path)})
+def hold(path: Path, block: Block) -> Iterator[None]:
+    """Mark this thread or task as holding `block` on `path` for the body."""
+    token = _HELD.set((*_HELD.get(), (_key(path), owner(), block)))
     try:
         yield
     finally:
@@ -60,6 +97,7 @@ class Block:
         self.path = path
         self.lock = threading.RLock()
         self.open = False
+        self.lost = False  # SQLite ended the transaction itself: nothing in it lands
         self.conn = connect(path, busy_timeout=busy_timeout)
         try:
             self.conn.set_authorizer(authorizer)
@@ -70,8 +108,27 @@ class Block:
         self.open = True
 
     def check(self) -> None:
+        if self.lost:
+            raise TransactionError(_LOST)
         if not self.open:
             raise TransactionError('the transaction is closed: use the store, or a new block')
+
+    def _undo(self, name: str) -> None:
+        """After a failed call: roll back to its savepoint, or, when SQLite has ended the
+        whole transaction, mark the block lost (the caller re-raises the call's own error)."""
+        if self.conn.in_transaction:
+            try:
+                self.conn.execute(f'ROLLBACK TO {name}')
+                self.conn.execute(f'RELEASE {name}')
+                return
+            except sqlite3.Error:
+                pass
+        self.lost = True
+        try:
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK')
+        except sqlite3.Error:
+            pass
 
     @contextmanager
     def savepoint(self) -> Iterator[sqlite3.Connection]:
@@ -82,23 +139,36 @@ class Block:
             self.conn.execute(f'SAVEPOINT {name}')
             try:
                 yield self.conn
-            except BaseException:
-                self.conn.execute(f'ROLLBACK TO {name}')
                 self.conn.execute(f'RELEASE {name}')
+            except BaseException:
+                self._undo(name)
                 raise
-            self.conn.execute(f'RELEASE {name}')
+            if not self.conn.in_transaction:  # ended by SQLite without an error reaching us
+                self.lost = True
+                raise TransactionError(_LOST)
 
     def read(self, sql: str, params: Any) -> list[Any]:
         with self.lock:
             self.check()
-            return self.conn.execute(sql, params).fetchall()
+            try:
+                return self.conn.execute(sql, params).fetchall()
+            except BaseException:
+                if not self.conn.in_transaction:
+                    self.lost = True
+                raise
 
     def end(self, commit: bool) -> None:
-        """Commit (or roll back) and close; the block is closed either way."""
+        """Commit (or roll back) and close; the block is closed either way. A lost block
+        cannot commit: asked to, it raises TransactionError."""
         with self.lock:
             if not self.open:
                 return
             self.open = False
+            if self.lost:
+                self.conn.close()
+                if commit:
+                    raise TransactionError(_LOST)
+                return
             try:
                 if self.conn.in_transaction:
                     self.conn.execute('COMMIT' if commit else 'ROLLBACK')
@@ -108,6 +178,12 @@ class Block:
                 raise
             finally:
                 self.conn.close()
+
+
+_LOST = (
+    'SQLite ended the transaction (an error that rolls back the whole transaction): every '
+    'write in the block is gone, and nothing more can land in it'
+)
 
 
 class BlockExecutor(Executor):

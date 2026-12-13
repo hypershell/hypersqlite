@@ -1100,13 +1100,14 @@ class Site:
         rows: int | None = None,
     ) -> None:
         """Inside an index transaction: copy bounds, dirty - 1, version + 1, drop the claim;
-        with `rows`, record the chunk's rows counted afresh (after a delete)."""
+        with `rows`, record the chunk's rows counted afresh (after a delete) if it is sealed: an
+        open chunk's count is read live, and its seal records it."""
         if self.index.execute('DELETE FROM "_claim" WHERE token = ?', (token,)).rowcount != 1:
             return  # released already (a repair cleared it): never count it down twice
         sets, params = _bounds_update(info, bounds or {})
         tail = 'dirty = max(dirty - 1, 0), version = version + 1'
         if rows is not None:
-            tail = f'rows = ?, {tail}'
+            tail = f"rows = CASE WHEN state = 'sealed' THEN ? ELSE rows END, {tail}"
             params = [*params, rows]
         sets = f'{sets}, {tail}' if sets else tail
         self.index.execute(
@@ -1279,9 +1280,12 @@ class Site:
         for chunk_id in due:
             self._beat()
             with self._chunk(info, chunk_id) as conn:
-                rows = seal(conn, info)  # bounds computed outside the index lock
+                seal(conn, info)  # bounds computed outside the index lock
                 size = live_size(conn)
                 with immediate(self.index):
+                    # Count under the index lock, as a delete's release does: the last of the
+                    # two to take it records the count that is current.
+                    rows = _count(conn, info)
                     sets, params = _bounds_update(info, read_bounds(conn) or {})
                     self.index.execute(
                         f"UPDATE {name} SET state = 'sealed', sealed = ?, rows = ?, bytes = ?, "

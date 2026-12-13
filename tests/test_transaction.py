@@ -140,7 +140,7 @@ def test_blocks_do_not_nest_and_never_wait_on_themselves(world: World) -> None:
             lambda: db.insert(Task(owner='ada', status='queued')),  # hyper too: rotation, claims
             lambda: db.scoped(Host.rack == 'r1').set_where(Host.where(), cores=1),
         ):
-            with pytest.raises(TransactionError, match='write through the block'):
+            with pytest.raises(TransactionError, match='holds an open transaction'):
                 write()
         assert time.monotonic() - started < 1  # at once, not after the busy timeout
         assert db.get(Host, 'n01') is not None  # reads through the store are fine
@@ -226,7 +226,7 @@ def test_an_awaited_block(world: World) -> None:
                 *(tx.insert(Host(name=n, rack='rg', cores=1)) for n in names)
             )
             assert len(await tx.all(Host.where(Host.rack == 'rg'))) == 20
-            with pytest.raises(TransactionError, match='write through the block'):
+            with pytest.raises(TransactionError, match='holds an open transaction'):
                 await adb.set(Host, 'n02', cores=1)  # the store itself, from this task
         assert len(db.all(Host.where(Host.rack == 'rg'))) == 20
         with pytest.raises(RuntimeError):
@@ -263,3 +263,141 @@ def test_two_awaited_blocks_never_share_or_see_each_other(tmp_path: Path) -> Non
 
         asyncio.run(both())
         assert seen == {'one': 10, 'two': 10} and _cores(db, 'n01') == 20
+
+
+def test_a_block_sqlite_ends_is_lost(tmp_path: Path) -> None:
+    with Store(tmp_path / 'site', Host) as db:
+        db.engine.index.execute(
+            "CREATE TRIGGER no_bad BEFORE INSERT ON host WHEN NEW.rack = 'bad' "
+            "BEGIN SELECT RAISE(ROLLBACK, 'bad rack'); END"
+        )
+        with pytest.raises(TransactionError, match='SQLite ended the transaction'):
+            with db.transaction() as tx:
+                tx.insert(Host(name='a', rack='ok', cores=1))
+                with pytest.raises(sqlite3.IntegrityError, match='bad rack'):  # its own error
+                    tx.insert(Host(name='b', rack='bad', cores=1))
+                with pytest.raises(TransactionError, match='SQLite ended the transaction'):
+                    tx.insert(Host(name='c', rack='ok', cores=1))
+                with pytest.raises(TransactionError, match='SQLite ended the transaction'):
+                    tx.get(Host, 'a')
+            # a clean exit after the loss raises too: nothing can land by itself
+        assert db.all(Host.where()) == []
+        db.insert(Host(name='d', rack='ok', cores=1))  # the store goes on
+        assert [h.name for h in db.all(Host.where())] == ['d']
+
+
+def test_what_would_wait_on_the_block_refuses_at_once(world: World) -> None:
+    db = world.db
+    with db.transaction() as tx:
+        started = time.monotonic()
+        for refused in (
+            lambda: db.members.add('hosts', 'ada', 'racker'),
+            lambda: db.members.drop('hosts', 'ada'),
+            lambda: tx.members,
+            lambda: db.create(Host),
+            lambda: tx.create(Host),
+            lambda: db.all(Task.where().agg(m=median(Task.duration))),
+            lambda: db.all(Task.where().agg(n=count()), engine='duckdb'),
+            lambda: db.duck(t'SELECT 1'),
+            db.maintain,
+            db.close,
+        ):
+            with pytest.raises(TransactionError):
+                refused()
+        assert time.monotonic() - started < 1
+        assert db.all(Task.where().agg(n=count()))[0]['n'] > 0  # SQLite reads are fine
+        assert db.members.of('hosts', 'ada') == []
+    assert db.members.add('hosts', 'ada', 'racker') is True  # after the block, as ever
+
+
+def test_a_task_or_thread_started_in_a_block_waits_rather_than_raising(tmp_path: Path) -> None:
+    with Store(tmp_path / 'site', Host, busy_timeout=5) as db:
+        db.insert(Host(name='n01', rack='r1', cores=1))
+        adb = db.aio
+        seen: list[str] = []
+
+        async def later() -> None:
+            await adb.set(Host, 'n01', cores=5)  # waits for the block's lock, then lands
+            seen.append('task')
+
+        def thread() -> None:
+            db.set(Host, 'n01', cores=6)
+            seen.append('thread')
+
+        async def run() -> None:
+            async with adb.transaction() as tx:
+                await tx.insert(Host(name='n02', rack='r', cores=1))
+                child = asyncio.create_task(later())
+                await asyncio.sleep(0.1)
+                assert seen == []  # waiting, not refused
+            await child
+            await adb.set(Host, 'n01', cores=7)  # the opener writes once the block closes
+
+        asyncio.run(run())
+        with db.transaction():
+            other = threading.Thread(target=thread)
+            other.start()
+            time.sleep(0.1)
+            assert seen == ['task']
+        other.join()
+        assert seen == ['task', 'thread'] and db.get(Host, 'n02') is not None
+
+
+def test_cancelling_an_awaited_block_while_it_waits_for_the_lock(tmp_path: Path) -> None:
+    with Store(tmp_path / 'site', Host, busy_timeout=2) as db:
+        db.insert(Host(name='n01', rack='r1', cores=1))
+        adb = db.aio
+        other = sqlite3.connect(tmp_path / 'site' / 'index.db', isolation_level=None)
+        other.execute('BEGIN IMMEDIATE')
+
+        async def opener() -> None:
+            async with adb.transaction() as tx:
+                await tx.set(Host, 'n01', cores=7)
+
+        async def run() -> None:
+            task = asyncio.create_task(opener())
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            other.execute('ROLLBACK')  # the waiting thread now opens its block, and drops it
+            await asyncio.sleep(0.3)
+            started = time.monotonic()
+            await adb.set(Host, 'n01', cores=8)
+            assert time.monotonic() - started < 1
+
+        asyncio.run(run())
+        other.close()
+        assert _cores(db, 'n01') == 8
+
+
+def test_cancelling_an_awaited_block_while_it_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hypersqlite import block
+
+    end = block.Block.end
+
+    def slow(self: block.Block, commit: bool) -> None:
+        time.sleep(0.3)
+        end(self, commit)
+
+    monkeypatch.setattr(block.Block, 'end', slow)
+    with Store(tmp_path / 'site', Host) as db:
+        db.insert(Host(name='n01', rack='r1', cores=1))
+        adb = db.aio
+
+        async def body() -> None:
+            async with adb.transaction() as tx:
+                await tx.set(Host, 'n01', cores=42)
+
+        async def run() -> None:
+            task = asyncio.create_task(body())
+            await asyncio.sleep(0.15)  # in the commit
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as raised:
+                await task
+            assert 'committed' in ' '.join(getattr(raised.value, '__notes__', []))
+            assert _cores(db, 'n01') == 42  # landed before the cancel rose
+
+        asyncio.run(run())

@@ -12,14 +12,14 @@
 
    | Query | Per chunk (SQLite) | Combine | Schedule |
    |---|---|---|---|
-   | rows | same SQL | concatenate | parallel |
-   | rows, ordered | same SQL, ORDER BY | k-way merge | parallel |
-   | rows, ordered, limit | top N | k-way merge, first N | parallel |
+   | rows | same SQL | concatenate | in order, calling thread |
+   | rows, ordered | same SQL, ORDER BY | k-way merge | in order, calling thread |
+   | rows, ordered, limit | top N | k-way merge, first N | in order, calling thread |
    | newest(n) | top N by key | first N by key | newest chunk first, stop early |
    | get(key) | point lookup | first hit | newest chunk first, stop |
    | count, sum, min, max, avg | partials (avg as sum and count) | reduce | parallel |
    | group | partial groups | merge by group key | parallel |
-   | join to an ordinary table | join with index.db attached | concatenate | parallel |
+   | join to an ordinary table | join, index.db attached | concatenate | in order, calling thread |
    | median, count_distinct, quantile | none | none | whole query in DuckDB |
 
 4. Route: SQLite fragments on the chunk files, or the whole query in DuckDB over the chunks'
@@ -414,25 +414,25 @@ def _plan_sqlite(store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred |
         key = _sort_key(positions)
 
         def run_merge() -> list[Any]:
-            runs = ex.all(frags)
+            runs = ex.each(frags)
             merged = heapq.merge(*runs, key=key)
             if query.limit_ is not None:
                 merged = (row for _, row in zip(range(query.limit_), merged, strict=False))
             return decode(list(merged))
 
         return Planned(
-            query, 'rows, ordered', 'sqlite', 'parallel, k-way merge', frags, considered,
+            query, 'rows, ordered', 'sqlite', 'in order, k-way merge', frags, considered,
             predicate=pred, run=run_merge,
         )  # fmt: skip
 
     def run_rows() -> list[Any]:
-        rows = [row for part in ex.all(frags) for row in part]
+        rows = [row for part in ex.each(frags) for row in part]
         if query.limit_ is not None:
             rows = rows[: query.limit_]
         return decode(rows)
 
     return Planned(
-        query, 'join' if query.joined else 'rows', 'sqlite', 'parallel', frags, considered,
+        query, 'join' if query.joined else 'rows', 'sqlite', 'in order', frags, considered,
         predicate=pred, run=run_rows,
     )  # fmt: skip
 

@@ -616,6 +616,33 @@ async def finish(task_id: uuid.UUID, data: Finish) -> None:
 POST /tasks and GET /stats are in the two files. They differ only by axis 7 (`await`) and axis 2
 (a `Struct` or a dict).
 
+**Composition C, the ORM exploration** (runs, prototype; not the API):
+[`orm/routes.py`](orm/routes.py) on [`orm/`](orm/README.md), every route scoped by the
+request's JWT, checked by [E18](../experiments/e18_scope_service.md). The nine scenarios are in
+[`orm/examples/scenarios.py`](orm/examples/scenarios.py).
+
+```python
+# C
+@get('/tasks/{task_id:uuid}')
+async def read(db: Scoped[Store], task_id: UUID) -> Task:
+    if (row := await db.get(Task, task_id)) is None:
+        raise NotFoundException()
+    return row
+
+
+@get('/tasks')
+async def search(db: Scoped[Store], f: Filter[Task], page: Page[Task]) -> list[Task]:
+    return await db.all(Task.where(f).page(page))
+
+
+@patch('/tasks/{task_id:uuid}')
+async def update(db: Scoped[Store], task_id: UUID, data: TaskPatch) -> Task:
+    values = {k: v for k, v in msgspec.structs.asdict(data).items() if v is not UNSET}
+    if (row := await db.set(Task, task_id, **values)) is None:
+        raise NotFoundException()
+    return row
+```
+
 ---
 
 ## The rulings this sheet serves

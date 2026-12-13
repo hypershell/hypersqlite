@@ -12,7 +12,9 @@ in the pool and an event loop awaits it.
 
 Schedules:
 
-- `all`: every fragment, in parallel; results in fragment order (concatenate or reduce after).
+- `each`: every fragment in the calling thread, in order (fragments that return rows).
+- `all`: every fragment, in parallel; results in fragment order (fragments that return few
+  rows: partial aggregates, E15).
 - `first`: newest chunk first, one at a time, stopping at the first fragment with a row (`get`).
 - `newest`: the n rows with the newest keys. Sequential mode reads chunks newest first and skips
   a chunk whose recorded newest key is older than the n-th row found (as `Plan.latest`);
@@ -103,6 +105,11 @@ class Executor:
         return fragment.decode(rows) if fragment.decode is not None else rows
 
     # -- schedules
+
+    def each(self, fragments: Sequence[Fragment]) -> list[list[Any]]:
+        """Every fragment in the calling thread, in order: for fragments that return rows. On a
+        build with the GIL, threads fetching rows hand it back and forth once per row (E15)."""
+        return [self.fetch(f) for f in fragments]
 
     def all(self, fragments: Sequence[Fragment]) -> list[list[Any]]:
         """Every fragment in parallel; one result list per fragment, in fragment order."""

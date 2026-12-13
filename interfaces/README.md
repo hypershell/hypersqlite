@@ -13,6 +13,11 @@ read, so they can be compared line for line before any of them becomes final cod
 > read and write forms are open again before the build goes further. [scenarios.md](scenarios.md)
 > codes nine scenarios and five server routes every open way, most of them runnable.
 
+> **ORM exploration (prototype, not the API).** [orm/](orm/README.md) is a fourth set: typed
+> `msgspec.Struct` models, a closed query grammar with a planner, a scope from a request's JWT and
+> a t-string hatch to DuckDB, on the same engine, with the nine scenarios and five routes recoded
+> on it. Experiments E13–E19 are its evidence.
+
 Every proposal sits on the same engine and keeps the same principles:
 
 - A library, not a server. The application plans its reads against files other programs can open.

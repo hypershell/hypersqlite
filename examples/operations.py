@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
-# Provisional: written against the current surface; it will be rewritten to whatever the interface
-#   rulings choose (all axes). See interfaces/scenarios.md.
+# Written against the engine, hypersqlite.tables, beneath the typed surface (examples/scenarios.py
+#   is the typed surface). Whether the engine is public is not ruled.
 
 """Worked example 3: operations, from code and from the `db` commands.
 
@@ -19,7 +19,7 @@ from pathlib import Path
 
 from cmdkit.app import ApplicationGroup
 
-import hypersqlite
+import hypersqlite.tables
 from hypersqlite.commands import Database, DbCommand
 
 SCHEMA = """
@@ -36,8 +36,8 @@ CREATE TABLE alert (
 START = datetime(2026, 3, 1, 0, 0, tzinfo=UTC)
 CRASH = """
 import os
-import hypersqlite
-store = hypersqlite.Store({site!r})
+import hypersqlite.tables
+store = hypersqlite.tables.Store({site!r})
 with store.table('task').update(bytes.fromhex({row!r})) as conn:
     conn.execute("UPDATE task SET exit_code = 99 WHERE id = ?", (bytes.fromhex({row!r}),))
     os._exit(1)  # killed inside the write: the chunk stays dirty, the claim stays behind
@@ -60,7 +60,7 @@ class Pipeline(ApplicationGroup):
     commands = (DbCommand,)
 
 
-def fill(store: hypersqlite.Store, clock: Clock, oracle: sqlite3.Connection) -> None:
+def fill(store: hypersqlite.tables.Store, clock: Clock, oracle: sqlite3.Connection) -> None:
     """Six hours of tasks and alerts, a maintenance pass each hour."""
     store.index.executescript(SCHEMA)
     oracle.executescript(SCHEMA)
@@ -93,7 +93,7 @@ def fill(store: hypersqlite.Store, clock: Clock, oracle: sqlite3.Connection) -> 
 def main(folder: Path) -> None:
     clock = Clock()
     oracle = sqlite3.connect(':memory:', isolation_level=None)
-    store = hypersqlite.Store(folder / 'site', clock=clock)
+    store = hypersqlite.tables.Store(folder / 'site', clock=clock)
     fill(store, clock, oracle)
     tasks, alerts = store.table('task'), store.table('alert')
     clock.now = START + timedelta(hours=6, minutes=1)
@@ -109,7 +109,7 @@ def main(folder: Path) -> None:
     # The same work as one pass, under the site's lease: one process maintains at a time.
     tasks.rotate()
     clock.now += timedelta(minutes=2)
-    with hypersqlite.Store(folder / 'site', clock=clock) as other:
+    with hypersqlite.tables.Store(folder / 'site', clock=clock) as other:
         with other.lease(keep=False) as held:
             print(f'another process holds the lease ({held}); our pass: {store.maintain()}')
     report = store.maintain()
@@ -172,7 +172,7 @@ def main(folder: Path) -> None:
     assert count() == before
 
     # 5. info for the site.
-    print(hypersqlite.describe(store.info()))
+    print(hypersqlite.tables.describe(store.info()))
     store.close()
 
     # The same operations from the db commands an application mounts.

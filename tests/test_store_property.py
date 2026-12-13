@@ -22,10 +22,11 @@ from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 from test_property import predicates, rows
 
-from hypersqlite import NotExactError, Store
+from hypersqlite import NotExactError
 from hypersqlite.catalog import connect
 from hypersqlite.ids import id_floor, new_id
 from hypersqlite.predicate import Pred, row_sql
+from hypersqlite.tables import Store
 
 SCHEMA = 'CREATE TABLE events (id BLOB PRIMARY KEY, x INTEGER, y TEXT, z REAL) STRICT'
 MIRROR = 'INSERT INTO events (id, x, y, z) VALUES (?, ?, ?, ?)'

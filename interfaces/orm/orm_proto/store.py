@@ -29,7 +29,7 @@ from typing import Any, overload
 
 import msgspec
 
-import hypersqlite
+import hypersqlite.tables
 from hypersqlite.catalog import quote
 from hypersqlite.ids import as_blob
 from hypersqlite.predicate import And, Atom, Not, Or, Pred
@@ -130,7 +130,7 @@ def _equalities(pred: Pred | None) -> dict[str, Any]:
 class Store:
     """A HyperSQLite site seen through models."""
 
-    engine: hypersqlite.Store
+    engine: hypersqlite.tables.Store
     executor: Executor
     models: list[type]
 
@@ -152,7 +152,7 @@ class Store:
             )
             self._owner = False
         else:
-            self.engine = hypersqlite.Store(path, clock=clock, test_mode=test_mode)
+            self.engine = hypersqlite.tables.Store(path, clock=clock, test_mode=test_mode)
             self.executor = Executor(workers)
             self.models = []
             self._owner = True

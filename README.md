@@ -1,61 +1,79 @@
-> **Provisional:** the API shown here is under review: names, signatures, row types and read and write forms may change with the interface rulings (all axes). See [interfaces/scenarios.md](interfaces/scenarios.md).
-
 # HyperSQLite
 
-SQLite with time-chunked hyper tables, and Parquet replicas of sealed chunks for analytics.
+SQLite with time-chunked hyper tables, typed by msgspec models, and Parquet replicas of sealed
+chunks for analytics.
 
 HyperSQLite is a Python library, not a server. A database is a directory. Its `index.db` holds
 your ordinary tables. Each *hyper* table keeps its rows in time-ordered SQLite chunk files named
 by a UUIDv7, and the index records per-column bounds for each sealed chunk, so a read visits only
-the chunks that can match. The active chunk rotates by size or by schedule. For analytics, sealed
-chunks get Parquet replicas that DuckDB queries behind `.duckdb()`. The SQLite chunk stays the
-source of truth.
+the chunks that can match. A model class is the table, the row and the wire type at once; queries
+are built from its typed columns, and a planner decides which chunks to read, what to run on each
+and how to combine the parts. Sealed chunks get Parquet replicas that DuckDB reads for the
+aggregates SQLite cannot split per chunk. The SQLite chunk stays the source of truth.
 
 **Status:** a design spike (`0.0.0a0` on PyPI only reserves the name). The library here runs and
-is tested, but the API may still change, and there is no release yet.
+is tested, but there is no release yet.
 
 ```python
-import hypersqlite
+import msgspec
 
-store = hypersqlite.Store('data/site')
-store.index.execute(
-    'CREATE TABLE task (id BLOB PRIMARY KEY, status TEXT NOT NULL, exit_code INTEGER) STRICT'
-)
-tasks = store.table('task')
-tasks.make_hyper('@daily', stats=['exit_code'], columnar_after='7d')
+from hypersqlite import NULL, Col, Hyper, Stat, Store, avg, count
 
-ids = tasks.insert({'status': 'queued'} for _ in range(100))  # the library mints uuid7 ids
-with tasks.update(ids[0]) as conn:
-    conn.execute("UPDATE task SET status = 'done', exit_code = 0 WHERE id = ?", (ids[0].bytes,))
 
-failed = tasks.plan(tasks.c.exit_code > 0)  # keeps only chunks whose bounds may match
-rows = list(failed.query('SELECT id, status FROM task WHERE {where} ORDER BY id'))
+class Task(Hyper, rotate='@daily', columnar_after='7d'):  # chunked by its uuid7 key, `id`
+    status: Stat[str]  # bounds per sealed chunk: conditions on it prune chunks
+    exit_code: Col[int | None] = NULL
+    duration: Col[float | None] = NULL
 
-with tasks.duckdb() as duck:  # DuckDB SQL over every row, through Parquet replicas
-    duck.execute('SELECT status, count(*) FROM task GROUP BY status').fetchall()
 
-store.maintain()  # rotate, seal, warm replicas, collect files (or `db maintain` from cron)
+class Summary(msgspec.Struct):
+    status: str
+    n: int
+    mean: float | None
+
+
+with Store('data/site', Task) as db:  # creates what is missing
+    tasks = db.insert([Task(status='queued') for _ in range(100)])  # ids minted
+    done = db.set(Task, tasks[0].id, status='done', exit_code=0, duration=12.5)  # Task | None
+    assert done is not None and db.get(Task, done.id) == done
+
+    queued = db.all(Task.where(Task.status == 'queued').newest(10))  # list[Task]
+    summary = db.all(
+        Task.where(Task.id.since('1h'))
+        .group(Task.status)
+        .agg(n=count(), mean=avg(Task.duration))
+        .into(Summary)
+    )  # list[Summary]
+    print(db.explain(Task.where(Task.status == 'queued').newest(10)))
+
+    db.maintain()  # rotate, seal, build replicas, collect files (or `db maintain` from cron)
 ```
+
+pyright and mypy type all of it: `Task.status` is a `Column[str]`, `db.get` returns `Task |
+None`, and a query `into(Summary)` returns `list[Summary]`.
 
 ## Documentation
 
-- [docs/guide.md](docs/guide.md) is the user guide. It covers the concepts and how to write,
-  read, analyse and operate a store, and lists the rules that keep reads correct.
-- [docs/reference.md](docs/reference.md) covers every public call, its arguments and what it
-  raises, plus the `db` commands.
+- [docs/guide.md](docs/guide.md) is the user guide: models, writing, reading, how a query runs,
+  and the rules that keep answers the same on every route.
+- [docs/reference.md](docs/reference.md) covers every public name, its arguments and what it
+  raises.
 - [docs/layout.md](docs/layout.md) describes the files on disk and the guarantees the library
   keeps between them.
-- [examples/](examples/) holds three worked examples: a task queue, an event stream and
-  operations. Each checks its answers against a plain SQLite database.
-- [experiments/](experiments/) holds the measurements behind the design (E1 to E10), each with
+- [docs/engine-guide.md](docs/engine-guide.md) and [docs/engine-reference.md](docs/engine-reference.md)
+  describe the engine beneath the typed surface, `hypersqlite.tables`, and the `db` commands.
+- [examples/](examples/) holds worked examples: nine scenarios on the typed surface, and a task
+  queue, an event stream and operations on the engine. Each checks its answers against a plain
+  SQLite database.
+- [experiments/](experiments/) holds the measurements behind the design (E1 to E20), each with
   its script.
-- [interfaces/](interfaces/) holds the interface proposals that preceded the library, kept as
-  the record of the choice.
+- [interfaces/](interfaces/) holds the interface proposals and prototypes that preceded the
+  library, kept as the record of the choice.
 
 ## Requirements
 
 - Python 3.14 or newer.
-- DuckDB 2.0 (installed with the package).
+- msgspec 0.23 and DuckDB 2.0 (installed with the package).
 - CmdKit 3.0 (installed with the package): rotation and duration types, and the `db` commands.
 - One host. Many processes may share a store, with many readers and one writer at a time per
   chunk, on a local filesystem. SQLite's WAL mode needs shared memory, so a store must not be

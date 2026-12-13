@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import hypersqlite
+import hypersqlite.tables
 
 SCHEMA = """
 CREATE TABLE host (name TEXT PRIMARY KEY, rack TEXT NOT NULL, cores INTEGER NOT NULL) STRICT;
@@ -47,7 +47,7 @@ class Clock:
 
 @dataclass
 class World:
-    store: hypersqlite.Store
+    store: hypersqlite.tables.Store
     oracle: sqlite3.Connection
     clock: Clock
 
@@ -59,7 +59,7 @@ class World:
 def build(folder: Path) -> World:
     clock = Clock()
     rng = random.Random(5)
-    store = hypersqlite.Store(folder / 'site', clock=clock)
+    store = hypersqlite.tables.Store(folder / 'site', clock=clock)
     store.index.executescript(SCHEMA)
     oracle = sqlite3.connect(folder / 'oracle.db', isolation_level=None)
     oracle.executescript(SCHEMA)

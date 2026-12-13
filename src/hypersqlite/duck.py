@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
-# Provisional: the view naming and the session surface may change with the interface rulings:
-#   aggregates and naming (axes 5, 6). See interfaces/scenarios.md.
+# The engine's DuckDB session, beneath the typed surface (its DuckDB route, and the hatch): its
+#   names may change, since whether the engine is public is not ruled.
 
 """`.duckdb()`: one DuckDB connection over the chunks of one or more plans. DuckDB's SQL.
 

@@ -1,0 +1,234 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The executor: runs a plan's per-chunk fragments, in the calling thread or on a small pool.
+
+The thread rule: the store declares the largest pool it may use, and the pool runs only the
+per-chunk partials of an aggregate, only when the plan keeps more than `parallel_after` chunks.
+Rows, newest N, `get` and every write run in the calling thread. On a build with the GIL, threads
+fetching rows hand it back and forth once per row, so rows never gain from threads; partial
+aggregates do (E15, E20).
+
+Each thread keeps its own read-only connections to chunk files, at most `connections` of them
+(least recently used closed first), and they close when the thread ends (E15 found the
+prototype holding one per chunk per thread, forever).
+"""
+
+from __future__ import annotations
+
+import heapq
+import sqlite3
+import threading
+import uuid
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from operator import itemgetter
+from pathlib import Path
+from typing import Any
+
+from hypersqlite.chunk import chunk_uri
+from hypersqlite.ids import register_functions
+
+__all__ = ['Fragment', 'Executor', 'WORKERS', 'PARALLEL_AFTER', 'CONNECTIONS']
+
+type Decode = Callable[[list[tuple]], list[Any]]
+
+WORKERS = 4  # the largest pool a store may use for partial aggregates
+PARALLEL_AFTER = 1  # the pool runs only when a plan keeps more chunks than this (E20)
+CONNECTIONS = 64  # read connections kept open per thread
+
+
+@dataclass(frozen=True, slots=True)
+class Fragment:
+    """One chunk's part of a query: plain data, runnable in any thread."""
+
+    chunk: uuid.UUID | None  # None: an ordinary table, read from index.db itself
+    path: Path  # the chunk's .db (or index.db)
+    sql: str
+    params: tuple[Any, ...] = ()
+    upper: bytes | None = None  # the chunk's recorded newest key, when sealed and clean
+    index: Path | None = None  # index.db, attached read-only as idx (joins to ordinary tables)
+    reach: bytes | None = None  # from Site.walk: no fragment after this one holds a newer key
+    decode: Decode | None = field(default=None, compare=False)  # rows to values; None: tuples
+
+
+def _close_all(entries: OrderedDict[Any, sqlite3.Connection]) -> None:
+    while entries:
+        entries.popitem()[1].close()
+
+
+class _Readers:
+    """One thread's read connections: closed when the thread's locals are collected."""
+
+    __slots__ = ('__weakref__', '_finalizer', 'entries')
+
+    def __init__(self) -> None:
+        self.entries: OrderedDict[tuple[Path, Path | None], sqlite3.Connection] = OrderedDict()
+        self._finalizer = weakref.finalize(self, _close_all, self.entries)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+class Executor:
+    """Runs fragments: in the calling thread, or (partial aggregates past a threshold) a pool."""
+
+    def __init__(
+        self,
+        workers: int = WORKERS,
+        *,
+        parallel_after: int = PARALLEL_AFTER,
+        connections: int = CONNECTIONS,
+    ) -> None:
+        if workers < 1:
+            raise ValueError(f'workers must be at least 1, not {workers}')
+        if connections < 1:
+            raise ValueError(f'connections must be at least 1, not {connections}')
+        self.workers = workers
+        self.parallel_after = parallel_after
+        self.connections = connections
+        self._pool: ThreadPoolExecutor | None = None
+        self._local = threading.local()
+        self._readers: weakref.WeakSet[_Readers] = weakref.WeakSet()
+        self._lock = threading.Lock()
+        self.fragments_run = 0  # for tests and explain
+
+    # -- connections
+
+    def _entries(self) -> OrderedDict[tuple[Path, Path | None], sqlite3.Connection]:
+        held = getattr(self._local, 'readers', None)
+        if held is None:
+            held = self._local.readers = _Readers()
+            with self._lock:
+                self._readers.add(held)
+        return held.entries
+
+    def open_connections(self) -> int:
+        """Read connections this thread holds (for tests)."""
+        return len(self._entries())
+
+    def connection(self, path: Path, index: Path | None = None) -> sqlite3.Connection | None:
+        """This thread's read-only connection to a chunk file (index.db attached when asked).
+
+        None when the file does not exist: a chunk the catalog holds before its first row has
+        no file yet, and no rows. A missing file is not remembered, as it may appear.
+        """
+        entries = self._entries()
+        key = (path, index)
+        conn = entries.get(key)
+        if conn is not None:
+            entries.move_to_end(key)
+            return conn
+        if not path.exists():
+            return None
+        conn = sqlite3.connect(
+            chunk_uri(path, 'ro'), uri=True, isolation_level=None, check_same_thread=False
+        )
+        try:
+            register_functions(conn)
+            if index is not None and index != path:
+                conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(index, 'ro'),))
+        except BaseException:
+            conn.close()
+            raise
+        entries[key] = conn
+        while len(entries) > self.connections:
+            entries.popitem(last=False)[1].close()
+        return conn
+
+    def fetch(self, fragment: Fragment) -> list[Any]:
+        """Run one fragment in the calling thread."""
+        conn = self.connection(fragment.path, fragment.index)
+        rows = [] if conn is None else conn.execute(fragment.sql, fragment.params).fetchall()
+        with self._lock:
+            self.fragments_run += 1
+        return fragment.decode(rows) if fragment.decode is not None else rows
+
+    # -- schedules
+
+    def each(self, fragments: Iterable[Fragment]) -> list[list[Any]]:
+        """Every fragment in the calling thread, in order."""
+        return [self.fetch(f) for f in fragments]
+
+    def until(self, fragments: Iterable[Fragment], limit: int) -> list[Any]:
+        """Rows from fragments in order, in the calling thread, until `limit` rows are held."""
+        out: list[Any] = []
+        for fragment in fragments:
+            if len(out) >= limit:
+                break
+            out += self.fetch(fragment)
+        return out[:limit]
+
+    def parallel(self, fragments: Sequence[Fragment]) -> bool:
+        """Whether partials over these fragments run on the pool (the thread rule)."""
+        return self.workers > 1 and len(fragments) > self.parallel_after
+
+    def partials(self, fragments: Sequence[Fragment]) -> list[list[Any]]:
+        """Every fragment of an aggregate; on the pool past the threshold. In fragment order."""
+        if not self.parallel(fragments):
+            return self.each(fragments)
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(self.workers, thread_name_prefix='hsq-partial')
+            pool = self._pool
+        return list(pool.map(self.fetch, fragments))
+
+    def first(self, fragments: Iterable[Fragment]) -> Any | None:
+        """The first row found, reading fragments in the order given."""
+        for fragment in fragments:
+            rows = self.fetch(fragment)
+            if rows:
+                return rows[0]
+        return None
+
+    def newest(
+        self,
+        fragments: Iterable[Fragment],
+        n: int,
+        *,
+        key: Callable[[Any], bytes] = itemgetter(0),
+    ) -> list[Any]:
+        """The n rows with the newest keys; each fragment returns its rows key-descending.
+
+        `fragments` come in Site.walk order (live and dirty chunks, then sealed ones by reach
+        descending), lazily: reading stops at the first fragment whose reach is at or before the
+        n-th key held, so the rest of the walk is never planned.
+        """
+        if n <= 0:
+            return []
+        best: list[tuple[bytes, int, Any]] = []
+        for fragment in fragments:
+            if len(best) >= n and fragment.reach is not None and fragment.reach <= best[0][0]:
+                break  # no chunk from here on holds a key newer than the n-th row held
+            if len(best) >= n and fragment.upper is not None and fragment.upper < best[0][0]:
+                continue  # nothing in this chunk is newer than the n-th row held
+            for row in self.fetch(fragment):
+                found = key(row)
+                if len(best) < n:
+                    heapq.heappush(best, (found, len(best), row))
+                elif found > best[0][0]:
+                    heapq.heapreplace(best, (found, best[0][1], row))
+                else:
+                    break
+        return [row for _, _, row in sorted(best, key=itemgetter(0), reverse=True)]
+
+    # -- lifetime
+
+    def close(self) -> None:
+        with self._lock:
+            pool, self._pool = self._pool, None
+            readers, self._readers = list(self._readers), weakref.WeakSet()
+        if pool is not None:
+            pool.shutdown(wait=True)
+        for held in readers:
+            held.close()
+        self._local = threading.local()
+
+    def __enter__(self) -> Executor:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

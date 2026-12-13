@@ -326,11 +326,12 @@ class Plan:
     def considered(self) -> int:
         """Every chunk of the table, counted when first asked: a count reads the whole
         tracking table, which a plan that keeps one chunk of 10^5 must not do (E20)."""
-        if self._considered is None:
-            self._considered = self.site.index.execute(
+        found = self._considered
+        if found is None:
+            found = self._considered = self.site.index.execute(
                 f'SELECT count(*) FROM {quote(self.table)}'
             ).fetchone()[0]
-        return self._considered
+        return found
 
     @property
     def pruned(self) -> int:

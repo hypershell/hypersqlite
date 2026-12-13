@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
-# Provisional: how a predicate is rendered into chunk SQL ({where} with parameters, or a view with
-#   literals), and the Col helper names, may change with the interface rulings: scoping and naming
-#   (axes 1, 6). See interfaces/scenarios.md.
+# The engine's grammar, beneath the typed surface's conditions (hypersqlite.expr): its names may
+#   change, since whether the engine is public is not ruled.
 
 """The pruning grammar: predicates rendered for the tracking table and for chunk rows."""
 
@@ -293,6 +292,8 @@ def key_range(pred: Pred | None, key: str) -> tuple[bytes | None, bytes | None] 
             values = [as_blob(value) for value in item.values]
         except TypeError, ValueError:
             return None
+        lo: bytes | None
+        hi: bytes | None
         match item.op:
             case '=' | 'in' if values:
                 lo, hi = min(values), max(values)

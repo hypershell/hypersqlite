@@ -1,0 +1,289 @@
+> **The engine beneath the typed surface.** This guide describes `hypersqlite.tables`, the layer the typed surface ([guide.md](guide.md)) runs on: chunks, plans and raw SQL on each chunk. Whether this layer is public is not ruled; its names may change.
+
+# The engine: a user guide to `hypersqlite.tables`
+
+This guide explains how HyperSQLite stores rows, then how to write, read, analyse and look after
+a store through the engine. The [engine reference](engine-reference.md) lists every call. [layout.md](layout.md) describes the
+files on disk.
+
+## The model
+
+A **store** is a directory. Its `index.db` is an ordinary SQLite database: you create your tables
+there with plain SQL, and any table can stay ordinary for good.
+
+A **hyper table** is a `STRICT` table whose primary key is a single `BLOB` column holding a UUIDv7
+(the default name is `id`). Once you make a table hyper, its rows live in **chunks**: SQLite files
+in a folder named after the table, each named by a UUIDv7. `index.db` keeps one **tracking row** per
+chunk, in a table with the hyper table's own name.
+
+A chunk moves through three states:
+
+- **active** takes inserts. There is exactly one active chunk per table.
+- **closing** has been rotated out, and waits a grace period (`grace`, default 60 s) so that
+  writers which picked it up just before the rotation can finish.
+- **sealed** has had its bounds computed. For every stats column, the chunk records the minimum,
+  the maximum and the number of NULLs. Triggers keep those bounds covering the rows if the chunk
+  is written again.
+
+The active chunk **rotates** by one policy, either a size (`'512MB'`, the chunk's live size from
+SQLite's page counts) or a schedule (`'@hourly'`, `'0 0 * * *'`), never both. An insert that finds
+its chunk due rotates it first. A schedule table that receives no inserts rotates when maintenance
+runs.
+
+**Stats are opt-in.** Name the columns you filter by: `make_hyper('@daily', stats=['status',
+'exit_code'])`. The key always has stats. Each stats column adds three columns to the tracking
+table and one aggregate to the work of sealing a chunk. A predicate on a column without stats is
+allowed, but it prunes nothing, and `plan.explain()` says so.
+
+Every chunk keeps its `.db` for life. For analytics, a sealed chunk can also have a **replica**, a
+Parquet copy built from one version of the chunk and kept beside it (`{id}.v{version}.pq`). See
+[Analytics](#analytics-duckdb).
+
+## Ids and where rows go
+
+**The library mints ids.** `table.insert(rows)` gives every row without a key a fresh UUIDv7 at the
+store's clock and returns the keys in order. Ids minted within one millisecond come out in order.
+Inside `table.batch()`, `new_id()` is an SQL function that does the same.
+
+**Rows are routed by arrival.** Every insert goes to the active chunk, whatever its id says. So an
+id supplied by the application must be close to now. The table's `id_tolerance` (default five
+minutes) is the limit. Every key a batch inserts or changes must be a 16-byte UUIDv7 no further from
+now than that; one that is not raises `IdRangeError`, and the batch is rolled back whole. An update
+context (`table.update`, `update_many`) changes rows in place: it refuses inserts and key changes. The tolerance lets a client that minted ids a moment ago, or a slightly skewed
+clock, insert normally. It keeps every chunk's id range close to its time span, which is what
+time-range reads prune on. Importing history with old ids is not supported in this release.
+
+Chunk ranges therefore overlap by up to the tolerance. Plans never assume they don't: a chunk is
+kept or pruned by its recorded bounds, and `plan.latest` checks those bounds rather than chunk
+order.
+
+## Writing
+
+```python
+ids = tasks.insert({'command': cmd, 'status': 'queued'} for cmd in commands)
+
+with tasks.batch() as conn:  # your own SQL, on the active chunk
+    conn.executemany("INSERT INTO task (id, command, status) VALUES (new_id(), ?, 'queued')", rows)
+
+with tasks.update(task_id) as conn:  # the chunk that holds the row, however old
+    conn.execute("UPDATE task SET status = 'running' WHERE id = ?", (task_id.bytes,))
+
+for conn, hits in tasks.update_many(finished):  # one transaction per chunk
+    conn.executemany("UPDATE task SET status = 'done' WHERE id = ?", [(h,) for h in hits])
+```
+
+Statements in a batch reach only the active chunk. To change rows by id, use `update` or
+`update_many`. They find the chunk that holds each row, and `update_many` locates every id before
+it writes anything.
+
+**Writing to a sealed or closing chunk** goes through the *dirty cycle*. The chunk's tracking row
+is marked dirty, with a claim naming your process, for the length of the transaction, so every plan
+keeps it. Triggers widen the chunk's bounds to cover the change. On commit, the widened bounds are
+copied to the index and the chunk's `version` goes up, which makes its replica stale. This is
+correct and cheap: well under a millisecond per transaction (E6). Group many rows of one chunk into
+one transaction, which is what `update_many` does. Bounds only widen on this path, so a chunk
+rewritten often prunes less until its replica is rebuilt, which recomputes its bounds exactly.
+
+## Reading with plans
+
+A **plan** is the set of chunks a predicate may match. You hand it SQL for one chunk, with
+`{where}` where the plan's predicate goes:
+
+```python
+failed = tasks.plan(tasks.c.exit_code > 0)
+for row in failed.query('SELECT id, command FROM task WHERE {where} ORDER BY id'):
+    ...
+```
+
+Predicates are built from `table.c` (or `hypersqlite.predicate.Col`) with comparisons, `between`, `isin`,
+`is_null`, `not_null`, `id.time_between(start, end)`, and `&`, `|` and `~`. Pruning runs in SQL
+against `index.db`, so SQLite's own comparison rules decide which chunks are kept.
+
+> **Ruled, not yet built (2026-12-12).** Every chunk connection a read opens will be seeded with
+> a TEMP view named like the table, carrying the plan's predicate, so `SELECT ... FROM task ...`
+> needs no `{where}`. Two limits stay. The view scopes only the unqualified name: `main.task`
+> still reaches every row. And write contexts use the table itself. Whether `{where}` stays
+> alongside the view is still open.
+
+### The read contract
+
+**The SQL you run on a chunk must imply the plan's predicate.** The plan left out chunks that
+cannot hold rows matching it. If your SQL asks for other rows as well, the rows in the pruned
+chunks are silently missing. The library holds you to this where it can:
+
+- A template must contain `{where}`, or it is refused.
+- The predicate goes in parentheses, and you AND your own conditions onto it:
+  `WHERE {where} AND client = :c`. Never `WHERE {where} OR ...`.
+- Parameters are named (`:c`). A positional `?` is refused, because it could not be merged safely
+  with the plan's own parameters.
+- `{where:t}` qualifies the predicate's columns with an alias, for joins. Ordinary tables in
+  `index.db` are attached to every chunk as `idx`.
+
+What the library cannot check, your tests can:
+
+- `plan.verify(template)` runs one query with pruning and without, and raises `PlanMismatchError`
+  if the rows differ.
+- **Test mode** turns pruning off for every plan, so results must not change. Run your test suite
+  with `HYPERSQLITE_TEST_MODE=1`, or open the store with `Store(path, test_mode=True)`. A suite that
+  passes both ways is not relying on pruning to filter rows.
+
+### Combining results
+
+`query` runs the template on each kept chunk in turn and chains the rows, so an aggregate comes
+back once per chunk. Sum the counts, or sum the sums and the counts for a mean.
+
+- `merge` gives one order across chunks. The template must `ORDER BY` the merge key.
+- `latest(n, ...)` gives the newest rows and reads as few chunks as their bounds allow.
+- `map(fn)` runs a function on every chunk in threads.
+
+Each chunk is read through its own read-only connection. A plan is consistent per chunk, not one
+point in time across chunks.
+
+## Analytics: `.duckdb()`
+
+```python
+with tasks.duckdb() as duck:
+    duck.execute('SELECT status, count(*) FROM task GROUP BY status').fetchall()
+
+window = alerts.plan(alerts.c.id.time_between(start, end))
+with window.duckdb() as duck:  # the view holds exactly the window's rows
+    duck.execute('SELECT source, avg(mag) FROM alert GROUP BY source').fetchall()
+    print(duck.explain())
+
+with store.duckdb(tasks.plan(tasks.c.status == 'failed'), store.table('client')) as duck:
+    duck.execute('SELECT host, count(*) FROM task JOIN client ON client = name GROUP BY host')
+```
+
+A session is one DuckDB connection with one view per table, named after the table. The SQL is
+DuckDB's: the key is a `UUID`, and `uuid_extract_timestamp(id)` gives its time. Ordinary tables
+named in the session are copied into it.
+
+How a session is built:
+
+1. **The plan prunes first.** Only the chunks it kept take part.
+2. **A sealed chunk uses its replica**, built or rebuilt first if it is missing or stale. A replica
+   is *fresh* when the chunk is sealed, no write cycle holds it, and the replica was built from the
+   chunk's current version. Replicas are kept, so an old chunk pays for its replica once.
+3. **A live chunk** (active, closing, or held by a writer) is copied for this session only, in one
+   step, so the copy is one point in time. The copy is removed when the session closes.
+4. **The view carries the plan's predicate**, written in DuckDB SQL, so it holds exactly the plan's
+   rows. A predicate DuckDB would not evaluate exactly as SQLite does is refused with
+   `NotExactError` before anything is built. This happens, for example, when you compare a TEXT
+   column with a number, an INTEGER column with a fraction, or use a bool. Such a predicate still
+   works in `plan.query`.
+
+`live=False` builds nothing. Existing replicas are used as they are, stale ones included, and
+chunks without one are left out. Use it for dashboards that can lag. `duck.explain()` says, chunk
+by chunk, which replica was used, refreshed, copied, stale or left out.
+
+**Keep replicas current ahead of time** with the `columnar_after` policy. A sealed chunk whose
+newest row is older than this age gets its replica at the next maintenance pass. With no policy
+(the default), replicas are built only when a session needs them. The age counts from the newest
+row, not from the seal.
+
+**What writes to old rows cost now.** Changing a row in a chunk with a replica is an ordinary
+update. It marks the replica stale, and the next live session rebuilds the replica, which takes
+about a second and a half for a five-million-row chunk (E10). A table whose old rows change all the
+time is better served by plans than by replicas.
+
+Building a replica uses DuckDB's `sqlite` extension when it can find it, in the directory named by
+`Store(extension_directory=...)` or by `HYPERSQLITE_DUCKDB_EXTENSIONS`. Nothing is ever installed.
+Without the extension, rows stream through Python, which is correct but about 13 times slower.
+Compute nodes without internet need the extension installed into a shared directory beforehand.
+
+## Maintenance
+
+Someone has to rotate idle schedule tables, seal closing chunks, warm replicas and delete files
+whose grace has passed. That is one **maintenance pass**:
+
+```python
+store.maintain()  # returns what it did, or None if another process holds the lease
+```
+
+A pass runs under a **lease** in `index.db`, so one process maintains a store at a time. A lease
+whose holder died lapses after five minutes. A pass renews it as it goes, between chunks, so a long
+pass keeps it, and stops if another process has taken it over. A process that finds the lease held
+elsewhere skips without taking a write lock. There is no background thread. Call `maintain()`
+where it suits your program: from its main loop, from a CmdKit command using the
+`MaintainedDatabase` mixin (`self.maintain()` runs a pass at most once a minute), or from cron with
+`db maintain`.
+
+> **Ruled, not yet built (2026-12-12).** Maintenance will run itself by default.
+>
+> - When a pass ends, it records the next due time on the `maintain` lease row in `index.db`. Every
+>   process reads that one time, so at most one pass runs per interval across all of them, and no
+>   process tries for the lease before it. A per-process memo of the time only saves the read on
+>   each insert; it does not decide when a pass is due.
+> - Once the time has passed, the insert takes the lease itself, synchronously, then starts a
+>   thread that runs one pass, renews the lease while it works, gives the lease back and exits.
+>   The insert returns at once. A flag in the process keeps a second insert from starting a second
+>   thread while one runs.
+> - Where DuckDB's sqlite extension is missing, the pass runs in a subprocess instead, or inline if
+>   one cannot start. Streaming rows through Python in a thread stalls the inserts (E12).
+> - The library keeps no standing thread.
+> - A store-level switch, not yet named, turns automatic maintenance off. Then `db maintain` from
+>   cron or a Kubernetes CronJob, or `store.maintain()` from the application, takes it over.
+>   Rotation stays on the insert path either way.
+> - Automatic mode relies on SQLite's file locking. On a network filesystem, turn it off and run
+>   one maintainer.
+
+### The `db` commands
+
+Mount `hypersqlite.commands.DbCommand` in your CmdKit application, as you would CmdKit's
+`ConfigCommand`:
+
+```console
+$ pipeline db info
+$ pipeline db maintain                      # one pass; --loop for a long-running maintainer
+$ pipeline db check --repair
+$ pipeline db warm alert                    # build the replicas columnar_after makes due
+$ pipeline db drop alert --before 2026-01-01 --yes
+$ pipeline db rebuild alert
+```
+
+The site directory is the application's `database.path` setting, by default `db` in the program's
+lib directory.
+
+### Retention
+
+`table.drop_before(when)` removes every row whose id is older than `when`. Sealed chunks wholly
+before it are unregistered in one transaction, and their files are deleted after grace. Rows are
+deleted from the chunks that straddle the cutoff.
+
+### Checking and repair
+
+`table.check()` verifies that each sealed chunk's recorded bounds cover its rows, and reports:
+
+- orphan and missing files;
+- chunks left dirty;
+- claims whose process has exited.
+
+`check(repair=True)` clears only the claims it can tell are stale: their process on this host has
+exited, or the dirty count exceeds the chunk's claims. In the same `index.db` transaction it gives
+each such chunk the bounds its file records and a new version, so its replica goes stale. A sealed
+chunk whose bounds are still wrong is recomputed exactly. Claims held by live processes and by
+other hosts are left alone.
+
+`table.rebuild_index()` re-registers chunk files that `index.db` has lost. It reads each `.db`
+file's own record of its table, state and bounds, and restores the table's registration from the
+newest chunk if `index.db` lost that too.
+
+## The application's connection to `index.db`
+
+`store.index` is yours, for DDL, ordinary tables and joins. It may read anything, including the
+tracking rows. It may not write them: writes and DDL that touch a hyper table's tracking rows or the
+library's own tables (`_hyper`, `_deferred`, `_lease`, `_claim`) fail with
+`sqlite3.DatabaseError: not authorized`. The check goes by name in every attached database except
+`temp`, so attaching `index.db` or a chunk under another name does not get around it.
+
+## Limits in this release
+
+- One host, local filesystem (see the README).
+- TEXT columns with a collation cannot carry stats.
+- A hyper table cannot have triggers of its own.
+- Which columns carry stats is fixed when the table is made hyper.
+- Importing history with old ids is not supported.
+- A key is unique within a chunk, not across chunks. Inserting a supplied id again after the chunk
+  that holds it has rotated stores a second row with that key.
+- Indexes are fixed when the table is made hyper: `store.index` refuses `CREATE INDEX` on a hyper
+  table, and new chunks copy the recorded indexes.

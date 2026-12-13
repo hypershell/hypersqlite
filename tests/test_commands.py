@@ -9,8 +9,8 @@ import pytest
 from cmdkit.app import Application, ApplicationGroup
 from conftest import Clock
 
-from hypersqlite import Store
 from hypersqlite.commands import Database, DbCommand, MaintainedDatabase
+from hypersqlite.tables import Store
 
 SCHEMA = 'CREATE TABLE task (id BLOB PRIMARY KEY, status TEXT NOT NULL) STRICT'
 PASSES: list[Any] = []

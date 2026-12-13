@@ -10,9 +10,10 @@ from datetime import timedelta
 import pytest
 from conftest import Clock
 
-import hypersqlite
-from hypersqlite import Col, IdRangeError, PlanMismatchError, Store
+from hypersqlite import IdRangeError, PlanMismatchError
 from hypersqlite.ids import new_id
+from hypersqlite.predicate import Col
+from hypersqlite.tables import Store, describe
 
 SCHEMA = """
 CREATE TABLE label (name TEXT PRIMARY KEY, note TEXT) STRICT;
@@ -178,7 +179,7 @@ def test_duckdb_over_a_plan_and_an_ordinary_table(store: Store, clock: Clock) ->
 
 def test_describe(store: Store, clock: Clock) -> None:
     fill(store, clock)
-    text = hypersqlite.describe(store.info())
+    text = describe(store.info())
     assert 'label: ordinary, 2 rows' in text and 'stats on id, exit_code' in text
 
 

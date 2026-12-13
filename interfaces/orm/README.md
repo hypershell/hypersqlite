@@ -1,7 +1,9 @@
 # HyperSQLite: the "orm" exploration
 
-> **Prototype, not the API.** Nothing here is adopted, and the library's surface in
-> `src/hypersqlite` is unchanged. This folder is one round of evidence for a typed surface over
+> **Adopted, then built.** The typed surface was ruled the interface on 2026-12-12 and is built
+> in `src/hypersqlite` (see [docs/guide.md](../../docs/guide.md)); this folder stays as the record
+> of the exploration, and its prototype is not the API. As written then: nothing here was adopted,
+> and the library's surface in `src/hypersqlite` was unchanged. This folder is one round of evidence for a typed surface over
 > the same engine: `msgspec.Struct` models, typed expressions in a closed grammar, a planner over
 > that grammar, a thread-pool executor that is also the asyncio bridge, a scope from a request's
 > claims, and raw DuckDB SQL as a t-string hatch. It sits beside the [tables](../tables/README.md)

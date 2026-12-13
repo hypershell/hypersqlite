@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
-# Provisional: written against the current surface; it will be rewritten to whatever the interface
-#   rulings choose (all axes). See interfaces/scenarios.md.
+# Written against the engine, hypersqlite.tables, beneath the typed surface (examples/scenarios.py
+#   is the typed surface). Whether the engine is public is not ruled.
 
 """Worked example 1: a task queue.
 
@@ -16,7 +16,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import hypersqlite
+import hypersqlite.tables
 
 SCHEMA = """
 CREATE TABLE client (name TEXT PRIMARY KEY, host TEXT NOT NULL, registered TEXT NOT NULL) STRICT;
@@ -57,7 +57,7 @@ def main(folder: Path) -> None:
 
     # 1. A new site, both tables, three clients, task made hyper with stats on the columns
     #    reads filter by. Nothing runs in the background: maintenance is called below.
-    store = hypersqlite.Store(folder / 'site', clock=clock)
+    store = hypersqlite.tables.Store(folder / 'site', clock=clock)
     store.index.executescript(SCHEMA)
     clients = store.table('client')
     rows = [
@@ -144,7 +144,9 @@ def main(folder: Path) -> None:
     start = datetime(2026, 1, 5, 8, 5, tzinfo=UTC)
     window = tasks.plan(tasks.c.id.time_between(start, start + timedelta(minutes=10)))
     found = list(window.merge('SELECT id, submitted FROM task WHERE {where} ORDER BY id'))
-    low, high = hypersqlite.Col('id').time_between(start, start + timedelta(minutes=10)).items
+    low, high = (
+        hypersqlite.predicate.Col('id').time_between(start, start + timedelta(minutes=10)).items
+    )
     expected = oracle.execute(
         'SELECT id, submitted FROM task WHERE id >= ? AND id < ? ORDER BY id',
         (low.values[0].bytes, high.values[0].bytes),

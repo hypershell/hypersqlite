@@ -11,7 +11,8 @@ parallel then merge), and an asyncio bridge `run`. This experiment measures what
 buy at 1, 2, 4 and 8 workers, what a reading executor costs a writer on the active chunk, what
 the bridge adds per call, and the same on the free-threaded build when one is available.
 
-The store is built with the library (`hypersqlite.Store`, an injected clock, hourly rotation):
+The store is built with the library (`hypersqlite.tables.Store`, an injected clock, hourly
+rotation):
 `E15_CHUNKS` sealed chunks of `E15_CHUNK_ROWS` rows and an active chunk of `E15_ACTIVE_ROWS`.
 Fragments come from real plans (`store.table('task').plan(...)`).
 
@@ -53,7 +54,7 @@ from _common import (
     write_result,
 )
 
-import hypersqlite
+import hypersqlite.tables
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'interfaces' / 'orm'))
 from orm_proto.execute import Executor, Fragment, fragments_newest_first  # noqa: E402
@@ -99,7 +100,7 @@ class Clock:
 def build(path: Path) -> None:
     """Sealed hourly chunks of CHUNK_ROWS rows each and an active chunk of ACTIVE_ROWS."""
     clock = Clock(START)
-    with hypersqlite.Store(path, clock=clock) as store:
+    with hypersqlite.tables.Store(path, clock=clock) as store:
         store.index.execute(TASK_DDL)
         store.index.execute(STATUS_INDEX)
         task = store.table('task')
@@ -136,7 +137,9 @@ def store_copy() -> Path:
     return run
 
 
-def fragments(plan: hypersqlite.Plan, sql: str, params: tuple = (), decode=None) -> list[Fragment]:
+def fragments(
+    plan: hypersqlite.tables.Plan, sql: str, params: tuple = (), decode=None
+) -> list[Fragment]:
     """One fragment per chunk the plan kept (oldest first, as plans order them)."""
     return [Fragment(c.ref.id, c.ref.path, sql, params, c.ref.key_max, None, decode) for c in plan]
 
@@ -176,7 +179,7 @@ def reduce_aggregates(parts: Sequence[list[tuple]]) -> dict[str, list]:
 # ---------------------------------------------------------------------------- 1. schedules
 
 
-def measure_schedules(store: hypersqlite.Store) -> dict:
+def measure_schedules(store: hypersqlite.tables.Store) -> dict:
     task = store.table('task')
     status = task.c.status
     plan = task.plan(status == 'failed')
@@ -234,7 +237,7 @@ def measure_schedules(store: hypersqlite.Store) -> dict:
     return results
 
 
-def measure_gets(store: hypersqlite.Store) -> dict:
+def measure_gets(store: hypersqlite.tables.Store) -> dict:
     """get by key: pruned plan + `first`, and unpruned (every chunk) sequential vs parallel."""
     task = store.table('task')
     refs = [c.ref for c in task.plan()]
@@ -315,7 +318,7 @@ def writer_summary(latencies: list[float]) -> dict:
     }
 
 
-def write_loop(task: hypersqlite.Table, seconds: float) -> list[float]:
+def write_loop(task: hypersqlite.tables.Table, seconds: float) -> list[float]:
     rows = [row[1:] for row in task_rows(BATCH, seed=3)]
     with task.batch() as conn:  # warm the writer's connection
         conn.executemany(INSERT, rows)
@@ -331,7 +334,7 @@ def write_loop(task: hypersqlite.Table, seconds: float) -> list[float]:
 
 def child_writer(path: str, now: str, ready, go, seconds: float, out) -> None:
     try:
-        with hypersqlite.Store(path, clock=Clock(datetime.fromisoformat(now))) as store:
+        with hypersqlite.tables.Store(path, clock=Clock(datetime.fromisoformat(now))) as store:
             task = store.table('task')
             with task.batch() as conn:
                 conn.executemany(INSERT, [row[1:] for row in task_rows(BATCH, seed=4)])
@@ -343,7 +346,7 @@ def child_writer(path: str, now: str, ready, go, seconds: float, out) -> None:
         ready.set()
 
 
-def measure_writer(store: hypersqlite.Store, clock: Clock, sealed: set) -> list[dict]:
+def measure_writer(store: hypersqlite.tables.Store, clock: Clock, sealed: set) -> list[dict]:
     """A writer inserting into the active chunk while the executor runs aggregates in a loop."""
     task = store.table('task')
     runs = []
@@ -409,7 +412,7 @@ def measure_writer(store: hypersqlite.Store, clock: Clock, sealed: set) -> list[
 # ---------------------------------------------------------------------------- 3. asyncio bridge
 
 
-def measure_bridge(store: hypersqlite.Store) -> dict:
+def measure_bridge(store: hypersqlite.tables.Store) -> dict:
     task = store.table('task')
     oldest = task.plan().chunks[0].ref
     key = keys_of(oldest.path, 1, random.Random(3))[0]
@@ -478,7 +481,7 @@ def measure_bridge(store: hypersqlite.Store) -> dict:
 def measure() -> dict:
     path = store_copy()
     clock = Clock(NOW)
-    with hypersqlite.Store(path, clock=clock) as store:
+    with hypersqlite.tables.Store(path, clock=clock) as store:
         refs = [c.ref for c in store.table('task').plan()]
         sealed = {r.id for r in refs if r.state == 'sealed' and r.key_max is not None}
         assert len(sealed) == CHUNKS, f'{len(sealed)} sealed chunks, expected {CHUNKS}'

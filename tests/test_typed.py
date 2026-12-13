@@ -1,0 +1,256 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The typed surface: reads and writes against an oracle, the thread rule, connections, the
+integer-overflow rerun, bulk sets that stop and resume, and startswith."""
+
+import gc
+import random
+import threading
+import uuid
+from collections.abc import Iterator
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from world import Clock, Host, StatusStats, Task, World, build
+
+from hypersqlite import Col, Hyper, Stat, Store, avg, count, id_floor, max, min, sum
+from hypersqlite.expr import after_prefix
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    made = build(tmp_path, hours=4, per_hour=40)
+    yield made
+    made.close()
+
+
+def oracle_ids(world: World, sql: str, params: tuple = ()) -> list[uuid.UUID]:
+    return [uuid.UUID(bytes=row[0]) for row in world.oracle.execute(sql, params)]
+
+
+# ---------------------------------------------------------------- reads against the oracle
+
+
+def test_rows_ordered_newest_and_first_agree(world: World) -> None:
+    db = world.db
+    failed = Task.where(Task.status == 'failed')
+    want = oracle_ids(world, "SELECT id FROM task WHERE status = 'failed' ORDER BY id")
+    assert [t.id for t in db.all(failed.order(Task.id))] == want
+    assert sorted(t.id for t in db.all(failed)) == want
+    assert [t.id for t in db.all(failed.newest(7))] == want[::-1][:7]
+    assert [t.id for t in db.all(failed.oldest(3))] == want[:3]
+    first = db.first(failed.order(Task.id))
+    assert first is not None and first.id == want[0]
+    assert db.first(Task.where(Task.status == 'no such status')) is None
+    assert db.get(Task, want[0]) == first
+    assert db.get(Task, uuid.UUID(int=5)) is None
+    assert db.get(Host, 'n01') == Host(name='n01', rack='r2', cores=64)
+
+
+def test_aggregates_agree_on_both_routes(world: World) -> None:
+    db = world.db
+    query = (
+        Task.where(Task.id.since('2h'))
+        .group(Task.status)
+        .agg(n=count(), mean=avg(Task.duration))
+        .into(StatusStats)
+    )
+    floor = id_floor(world.clock.now - timedelta(hours=2)).bytes
+    want = world.oracle.execute(
+        'SELECT status, count(*), avg(duration) FROM task WHERE id >= ? GROUP BY status '
+        'ORDER BY status',
+        (floor,),
+    ).fetchall()
+    for engine in ('sqlite', 'duckdb'):
+        got = db.all(query, engine=engine)
+        assert [(r.status, r.n) for r in got] == [(s, n) for s, n, _ in want]
+        assert all(
+            abs((r.mean or 0) - (m or 0)) < 1e-9 for r, (_, _, m) in zip(got, want, strict=True)
+        )
+    whole = db.all(Task.where().agg(n=count(), low=min(Task.duration), high=max(Task.duration)))
+    assert whole == [
+        dict(zip(('n', 'low', 'high'), world.oracle.execute(
+            'SELECT count(*), min(duration), max(duration) FROM task'
+        ).fetchone(), strict=True))
+    ]  # fmt: skip
+
+
+def test_first_stops_at_the_first_chunk_with_a_row(world: World) -> None:
+    db = world.db
+    before = db.executor.fragments_run
+    assert db.first(Task.where()) is not None
+    assert db.executor.fragments_run - before == 1
+
+
+# ---------------------------------------------------------------- the thread rule
+
+
+def test_only_partial_aggregates_use_the_pool(world: World) -> None:
+    db = world.db
+    seen: set[str] = set()
+    fetch = db.executor.fetch
+
+    def recording(fragment):  # type: ignore[no-untyped-def]
+        seen.add(threading.current_thread().name)
+        return fetch(fragment)
+
+    db.executor.fetch = recording  # type: ignore[method-assign]
+    db.all(Task.where(Task.status == 'failed').order(Task.id))
+    db.all(Task.where(Task.status == 'failed').newest(5))
+    db.get(Task, db.all(Task.where().oldest(1))[0].id)
+    assert seen == {threading.current_thread().name}
+    assert db.executor._pool is None
+    planned = db.plan(Task.where().agg(n=count()))
+    assert len(planned.fragments) > db.executor.parallel_after
+    assert planned.schedule == f'pool of {db.executor.workers}'
+    db.all(Task.where().agg(n=count()))
+    assert any(name.startswith('hsq-partial') for name in seen)
+
+
+def test_a_plan_at_the_threshold_stays_in_the_calling_thread(tmp_path: Path) -> None:
+    made = build(tmp_path, hours=2, per_hour=10)
+    try:
+        made.db.executor.parallel_after = 99
+        assert made.db.plan(Task.where().agg(n=count())).schedule == 'in order'
+        made.db.all(Task.where().agg(n=count()))
+        assert made.db.executor._pool is None
+    finally:
+        made.close()
+
+
+def test_read_connections_are_bounded_and_close_with_their_thread(tmp_path: Path) -> None:
+    clock = Clock()
+    with Store(tmp_path / 'site', Task, clock=clock, connections=2) as db:
+        for _ in range(5):
+            db.insert(Task(owner='ada', status='queued'))
+            clock.advance(hours=1)
+        db.engine.maintain()
+        assert len(db.all(Task.where())) == 5
+        assert db.executor.open_connections() == 2
+
+        def read() -> None:
+            db.all(Task.where())
+
+        before = len(db.executor._readers)
+        worker = threading.Thread(target=read)
+        worker.start()
+        worker.join()
+        del worker
+        gc.collect()
+        assert len(db.executor._readers) == before
+
+
+# ---------------------------------------------------------------- writes
+
+
+def test_set_by_key_both_forms(world: World) -> None:
+    db = world.db
+    key = db.all(Task.where().oldest(1))[0].id
+    row = db.set(Task, key, status='completed', exit_code=0)
+    assert row is not None and (row.status, row.exit_code) == ('completed', 0)
+    assert db.set(Task, key, Task.status.to('completed'), Task.exit_code.to(0)) == row
+    assert db.get(Task, key) == row
+    assert db.set(Task, uuid.UUID(int=5), status='x') is None
+    with pytest.raises(TypeError, match='key'):
+        db.set(Task, key, id=uuid.uuid4())
+    with pytest.raises(TypeError, match='no column'):
+        db.set(Task, key, colour='red')
+    with pytest.raises(TypeError, match='INTEGER'):
+        db.set(Task, key, exit_code='0')
+
+
+def test_set_where_stops_at_the_first_failure_and_resumes(world: World, monkeypatch) -> None:
+    db = world.db
+    query = Task.where(Task.status == 'queued')
+    want = len(db.all(query))
+    write_chunk = db.engine.site.write_chunk
+    calls = {'n': 0}
+
+    def failing(*args, **kwargs):  # type: ignore[no-untyped-def]
+        calls['n'] += 1
+        if calls['n'] == 2:
+            raise OSError('disk full (injected)')
+        return write_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(db.engine.site, 'write_chunk', failing)
+    report = db.set_where(query, status='cancelled')
+    assert not report.complete and len(report.chunks) == 1
+    assert 'disk full' in next(iter(report.failed.values()))
+    assert 0 < len(db.all(query)) < want
+    monkeypatch.setattr(db.engine.site, 'write_chunk', write_chunk)
+    again = db.set_where(query, status='cancelled')
+    assert again.complete and again.rows == want - report.rows
+    assert db.all(query) == []
+    assert len(db.all(Task.where(Task.status == 'cancelled'))) == want
+
+
+class Big(Hyper, rotate='@hourly', grace='0s'):
+    n: Stat[int]
+    label: Col[str]
+
+
+def test_an_integer_sum_that_overflows_reruns_in_duckdb(tmp_path: Path) -> None:
+    with Store(tmp_path / 'site', Big, clock=Clock()) as db:
+        db.insert([Big(n=2**62, label='a'), Big(n=2**62, label='a'), Big(n=5, label='b')])
+        rows = db.all(Big.where().group(Big.label).agg(total=sum(Big.n)))
+        assert rows == [{'label': 'a', 'total': 2**63}, {'label': 'b', 'total': 5}]
+
+
+# ---------------------------------------------------------------- startswith
+
+
+def test_after_prefix() -> None:
+    assert after_prefix('ab') == 'ac'
+    assert after_prefix('a\U0010ffff') == 'b'
+    assert after_prefix('\U0010ffff\U0010ffff') is None
+    assert after_prefix('퟿') == ''  # past the surrogates
+    assert after_prefix('é') == 'ê'
+
+
+def test_startswith_is_a_range_and_refuses_other_columns() -> None:
+    assert str(Task.args.startswith('--').pred) == "(args >= '--' AND args < '-.')"
+    assert str(Task.args.startswith('').pred) == 'args IS NOT NULL'
+    with pytest.raises(TypeError, match='not text'):
+        Task.exit_code.startswith('1')  # type: ignore[misc]
+
+
+class Note(Hyper, rotate='@hourly', grace='0s'):
+    text: Stat[str]
+
+
+TEXT = st.text(alphabet=['a', 'b', 'z', 'é', '￿', '\U0010ffff', '0', ' '], max_size=4)
+
+
+@pytest.fixture(scope='module')
+def notes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Store, list[str]]]:
+    rng = random.Random(7)
+    alphabet = ['a', 'b', 'z', 'é', '￿', '\U0010ffff', '0', ' ']
+    values = [''.join(rng.choices(alphabet, k=rng.randint(0, 4))) for _ in range(240)]
+    clock = Clock()
+    db = Store(tmp_path_factory.mktemp('notes') / 'site', Note, clock=clock)
+    for hour in range(4):
+        db.insert([Note(text=v) for v in values[hour * 60 : (hour + 1) * 60]])
+        clock.advance(hours=1)
+    db.engine.maintain()
+    yield db, values
+    db.close()
+
+
+@given(prefix=TEXT)
+@settings(
+    max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+def test_startswith_agrees_on_both_routes(notes: tuple[Store, list[str]], prefix: str) -> None:
+    db, values = notes
+    want = sorted(v for v in values if v.startswith(prefix))
+    query = Note.where(Note.text.startswith(prefix))
+    assert sorted(n.text for n in db.all(query)) == want
+    assert sorted(n.text for n in db.all(query, engine='duckdb')) == want
+    negated = Note.where(~Note.text.startswith(prefix))
+    assert sorted(n.text for n in db.all(negated)) == sorted(
+        v for v in values if not v.startswith(prefix)
+    )

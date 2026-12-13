@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
-# Provisional: written against the current surface; it will be rewritten to whatever the interface
-#   rulings choose (all axes). See interfaces/scenarios.md.
+# Written against the engine, hypersqlite.tables, beneath the typed surface (examples/scenarios.py
+#   is the typed surface). Whether the engine is public is not ruled.
 
 """Worked example 2: an append-mostly event stream.
 
@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import hypersqlite
+import hypersqlite.tables
 
 SCHEMA = """
 CREATE TABLE alert (
@@ -76,7 +76,7 @@ def main(folder: Path) -> None:
 
     # 1. Hourly chunks, stats on source and mag, Parquet replicas warmed once a chunk's newest
     #    row is two hours old.
-    store = hypersqlite.Store(folder / 'site', clock=clock)
+    store = hypersqlite.tables.Store(folder / 'site', clock=clock)
     store.index.executescript(SCHEMA)
     alerts = store.table('alert')
     alerts.make_hyper('@hourly', stats=['source', 'mag'], columnar_after='2h')
@@ -141,7 +141,8 @@ def main(folder: Path) -> None:
             totals[source][1] += count
     means = {source: total / count for source, (total, count) in sorted(totals.items())}
     bounds = [
-        hypersqlite.Col('id').time_between(low, high).items[i].values[0].bytes for i in (0, 1)
+        hypersqlite.predicate.Col('id').time_between(low, high).items[i].values[0].bytes
+        for i in (0, 1)
     ]
     expected = dict(
         oracle.execute(

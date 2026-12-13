@@ -554,8 +554,10 @@ def _refused(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return call(*args, **kwargs)
     except ScopeError:
         raise
-    except sqlite3.IntegrityError as error:  # a key that is taken, in scope or not
-        raise ClientException(f'conflict: {error}', status_code=409) from None
+    except sqlite3.IntegrityError:
+        # a key that is taken. A role whose scope hides rows never chooses a key (roles), so
+        # the row is one the caller may read; the detail stays generic all the same
+        raise ClientException('conflict: a row with this key exists', status_code=409) from None
     except (TypeError, ValueError) as error:
         raise ValidationException(str(error)) from None
 

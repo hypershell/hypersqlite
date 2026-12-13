@@ -377,7 +377,7 @@ def test_review_findings_over_http(world: World) -> None:
 
     roles = Roles(
         owner=ROLES['owner'],
-        rack=Role({Host: See(where=Host.rack == 'r1', insert={Host.name, Host.cores})}),
+        rack=Role({Host: See(insert={Host.name, Host.rack, Host.cores})}),  # no row scope
     )
     world.db.members.add(ISSUER, 'rhea', 'rack')
 
@@ -411,9 +411,11 @@ def test_review_findings_over_http(world: World) -> None:
 
         assert made.get('/whoami', headers=bearer('mallory')).status_code == 403  # no role held
         assert made.get('/whoami', headers=bearer(ME)).json() == {'sub': ME}
-        hidden = made.post('/host', json={'name': 'n01', 'cores': 8}, headers=bearer('rhea'))
-        fresh = made.post('/host', json={'name': 'n77', 'cores': 8}, headers=bearer('rhea'))
-        assert (hidden.status_code, fresh.status_code) == (409, 201)  # a taken key, not a 500
+        body = {'rack': 'r1', 'cores': 8}
+        taken = made.post('/host', json={'name': 'n01', **body}, headers=bearer('rhea'))
+        fresh = made.post('/host', json={'name': 'n77', **body}, headers=bearer('rhea'))
+        assert (taken.status_code, fresh.status_code) == (409, 201)  # a taken key, not a 500
+        assert taken.json()['detail'] == 'conflict: a row with this key exists'  # not SQLite's
         assert made.get('/task', params={'status': ''}, headers=bearer(ME)).status_code == 200
         assert made.get('/host', params={'cores': ''}, headers=bearer('rhea')).status_code == 400
         assert made.get('/task', params={'exit_code': ''}, headers=bearer(ME)).status_code == 400

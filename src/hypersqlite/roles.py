@@ -23,6 +23,9 @@
   read and checked on every write (a scope). `update=` names the columns the role may set, and
   `insert=` the columns it may give when it inserts (any other column takes the scope's
   equality or the model's default); both are empty by default.
+- A role whose scope reads a column other than the key inserts only with a key the library
+  mints (`Key[UUID] = MINT`), and may not give the key: a key it chose could meet a row it
+  cannot see, and the refusal would tell it that row exists.
 - A hidden column leaves the caller's grammar: no condition, order, group or aggregate on it,
   and rows come back as the role's projection of the model (a Struct with only what it reads).
 - A budget refuses, before it runs, a plan that keeps more chunks, rows or bytes than allowed.
@@ -46,6 +49,7 @@ from hypersqlite.expr import Agg, Assign, Column, Where
 from hypersqlite.model import ColumnInfo, info_of
 from hypersqlite.query import Query
 from hypersqlite.scope import columns as pred_columns
+from hypersqlite.scope import equalities
 
 if TYPE_CHECKING:
     from hypersqlite.planner import Planned
@@ -143,6 +147,8 @@ class Role:
                 raise TypeError(f'{model.__name__}: a role may update only columns it reads')
             if any(c.info.key for c in see.update):
                 raise TypeError(f'{model.__name__}: no role updates the key')
+            if isinstance(see.where, Where):
+                _check_insert(model, see, see.where)
 
 
 class Roles:
@@ -168,6 +174,28 @@ class Roles:
 
     def names(self) -> list[str]:
         return list(self.roles)
+
+
+def _check_insert(model: type, see: See, condition: Where) -> None:
+    """Refuse a role that could insert a key of its choosing against rows its scope hides.
+
+    A scope that reads only the key hides no row with a key the role may insert (that row
+    would be in scope too). Any other scope needs inserts keyed by the library.
+    """
+    if not see.insert:
+        return
+    info = info_of(model)
+    beyond = sorted(pred_columns(condition.pred) - {info.key})
+    if not beyond:
+        return
+    why = (
+        f'{model.__name__}: the scope reads {beyond[0]!r}, so a key the role chose could meet a '
+        'row it cannot see'
+    )
+    if any(c.info.key for c in see.insert):
+        raise TypeError(f'{why}; it may not give the key')
+    if not info.minted:
+        raise TypeError(f'{why}; its inserts need a key the library mints (Key[UUID] = MINT)')
 
 
 def _readable(model: type, see: See) -> list[str]:
@@ -273,6 +301,7 @@ class RoleStore:
                 continue
             if condition.models != {model}:
                 raise TypeError(f'role {name!r}: a See on {model.__name__} holds its own columns')
+            _check_insert(model, see, condition)  # a callable's condition, now it is known
             conditions.append(condition)
         self._store = store.scoped(*conditions)  # private: its rows are not projected
 
@@ -455,10 +484,26 @@ class RoleStore:
         allowed = {c.info.name for c in see.insert}
         if not allowed:
             raise ScopeError(f'role {self.name!r} may not insert into {model.__name__}')
+        info = info_of(model)
+        stamps = set(equalities(self._store._scope_of(model)))
+        visible = set(self.readable(model))
         for item in batch:
             names = set(item.__struct_fields__) if isinstance(item, msgspec.Struct) else set(item)
             if extra := sorted(names - allowed):
                 raise ScopeError(f'role {self.name!r} may not give {model.__name__}.{extra[0]}')
+            missing = [
+                n
+                for n, c in info.columns.items()
+                if n not in names and n not in stamps and not c.has_default
+            ]
+            if missing:  # a column the role reads is named; a hidden one is not
+                shown = next((n for n in missing if n in visible), None)
+                if shown:
+                    raise TypeError(f'{model.__name__}: {shown!r} was left out and has no default')
+                raise ScopeError(
+                    f'role {self.name!r} cannot insert into {model.__name__}: a column it cannot '
+                    'give has no default'
+                )
 
     def _updates(self, model: type, assigns: Sequence[Assign], values: Mapping[str, Any]) -> None:
         allowed = {c.info.name for c in self.see(model).update}

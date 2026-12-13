@@ -249,6 +249,18 @@ class ModelInfo:
         return self.key_info.name
 
     @property
+    def minted(self) -> bool:
+        """Whether the library mints the key: a UUID key whose default is MINT (every Hyper
+        model's `id`, and an ordinary table's `id: Key[UUID] = MINT`)."""
+        key = self.key_info
+        if key.python is not uuid.UUID or not key.has_default:
+            return False
+        fields = self.model.__struct_fields__  # type: ignore[attr-defined]
+        given = self.model.__struct_defaults__  # type: ignore[attr-defined]
+        i = fields.index(key.name) - (len(fields) - len(given))
+        return i >= 0 and given[i] == MINT
+
+    @property
     def stats(self) -> list[str]:
         return [c.name for c in self.columns.values() if c.stats and not c.key]
 

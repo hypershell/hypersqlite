@@ -374,8 +374,8 @@ class Store:
 
         `insert(Task, {...})` (or any Struct with the fields named) builds the row: a column left
         out takes the scope's equality on it, else the model's default. A key left as MINT (a
-        Hyper row's id) gets one minted, and the row comes back with it. Many rows:
-        `insert_many`.
+        Hyper row's id, or an ordinary table's `Key[UUID] = MINT`) gets one minted, and the row
+        comes back with it. Many rows: `insert_many`.
         """
         if isinstance(row, type):
             return self._insert([self._build(row, _one(row, data))])[0]
@@ -411,9 +411,10 @@ class Store:
         mappings = []
         out = []
         for row in batch:
-            values = self._prepare(
-                model, dict(zip(info.columns, msgspec.structs.astuple(row), strict=True))
-            )
+            values = dict(zip(info.columns, msgspec.structs.astuple(row), strict=True))
+            if not info.hyper and info.minted and values[info.key] == MINT:
+                values[info.key] = new_id(self.engine.clock())  # an ordinary table's minted key
+            values = self._prepare(model, values)
             stored = {c.name: encode(c, values[c.name]) for c in cols}
             if info.hyper and values['id'] == MINT:
                 stored['id'] = None

@@ -14,7 +14,8 @@ directory when that is unset. DuckDB loads its `sqlite` extension from
 `$HYPERSQLITE_DUCKDB_EXTENSIONS` when set, and never installs anything on its own.
 
 E1–E3, E5, E7–E10 and E11 use stdlib `sqlite3`, `duckdb` and `hypothesis` directly (E11 borrows
-the library's chunk URI and SQL functions); E4, E6 and E12 measure the library itself. Shared helpers (scratch space, DuckDB connections that never install or autoload,
+the library's chunk URI and SQL functions); E4, E6 and E12 measure the library itself. E13–E19 belong to the ORM exploration round: they use the prototype in `interfaces/orm/orm_proto/`
+(not the API) and the `orm` dependency group (`uv sync --group orm`). Shared helpers (scratch space, DuckDB connections that never install or autoload,
 the task-chunk fixture, timing, result writing) live in `_common.py`. Large fixtures are built
 once under `$HYPERSQLITE_SCRATCH/fixtures/` and reused; delete that directory to rebuild them.
 `HYPERSQLITE_STORAGE` sets the disk description printed in each result's environment table.
@@ -34,5 +35,9 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e10_replicas.py` | Parquet replicas: refreshing a live chunk by each route, many chunks in parallel, one view over 50 | `E10_LIVE_ROWS`, `E10_REPEATS`, `E10_CHUNKS`, `E10_CHUNK_ROWS`, `E10_PROCS`, `E10_FILES`, `E10_VIEW_ROWS` |
 | `e11_temp_view.py` | Can a TEMP view per chunk connection hide the table and carry the plan's predicate? Index use, cost, literal rendering | `E11_ROWS`, `E11_CHECK_ROWS`, `E11_PAIRS`, `E11_OPENS`, `E11_VALUES` |
 | `e12_maintenance_thread.py` | Does refreshing replicas in a thread of the writing process stall its inserts? | `E12_CHUNKS`, `E12_CHUNK_ROWS`, `E12_SECONDS`, `E12_BATCH` |
+| `e13_typed_columns.py` | Can a msgspec.Struct model type its class attribute as an expression for pyright and mypy, at no cost to msgspec? | `E13_NUMBER` |
+| `e14_rows_into_structs.py` | The cheapest path from a chunk cursor to a list of Structs, and its time under the GIL | `E14_SIZES`, `E14_BUSY_ROWS`, `E14_BATCH` |
+| `e16_operator_rules.py` | Do the planner's operator rules agree with one SQLite file, on SQLite chunks and on DuckDB replicas? Where do the engines disagree? | `E16_EXAMPLES`, `E16_HOURS`, `E16_PER_HOUR` |
+| `e17_known_updates.py` | Updates that name their values: bounds widened before the write; a bulk set broken part-way | `E17_UPDATES`, `E17_PER_HOUR` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

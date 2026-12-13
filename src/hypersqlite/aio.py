@@ -18,7 +18,7 @@ pool when the thread rule says so.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from string.templatelib import Template
 from typing import Any, overload
@@ -29,8 +29,8 @@ from hypersqlite.expr import Assign, Where
 from hypersqlite.hatch import run
 from hypersqlite.planner import Planned
 from hypersqlite.query import Query
-from hypersqlite.store import SetReport
 from hypersqlite.store import Store as SyncStore
+from hypersqlite.store import WriteReport
 
 __all__ = ['Store']
 
@@ -99,8 +99,22 @@ class Store:
     async def set[M](self, model: type[M], key: Any, *assigns: Assign, **values: Any) -> M | None:
         return await self._run(self.sync.set, model, key, *assigns, **values)
 
-    async def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
+    async def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> WriteReport:
         return await self._run(self.sync.set_where, query, *assigns, **values)
+
+    async def set_many(
+        self, model: type, changes: Mapping[Any, Mapping[str, Any] | Sequence[Assign]]
+    ) -> WriteReport:
+        return await self._run(self.sync.set_many, model, changes)
+
+    async def delete(self, model: type, key: Any) -> bool:
+        return await self._run(self.sync.delete, model, key)
+
+    async def delete_many(self, model: type, keys: Iterable[Any]) -> WriteReport:
+        return await self._run(self.sync.delete_many, model, list(keys))
+
+    async def delete_where(self, query: Query[Any], *, all: bool = False) -> WriteReport:
+        return await self._run(self.sync.delete_where, query, all=all)
 
     # -- the hatch
 

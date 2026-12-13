@@ -48,7 +48,7 @@ from hypersqlite.scope import columns as pred_columns
 
 if TYPE_CHECKING:
     from hypersqlite.planner import Planned
-    from hypersqlite.store import SetReport, Store
+    from hypersqlite.store import Store, WriteReport
 
 __all__ = [
     'Who',
@@ -468,7 +468,7 @@ class RoleStore:
         row = self._store.set(model, key, *assigns, **values)
         return None if row is None else self._project(model, row)
 
-    def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
+    def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> WriteReport:
         self._updates(query.model, assigns, values)
         checked = self._check(query)
         self._budget(checked)

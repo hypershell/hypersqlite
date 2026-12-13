@@ -184,6 +184,11 @@ def _belongs(meta: dict[str, Any], info: HyperInfo, chunk_id: uuid.UUID) -> bool
         return False
 
 
+def _count(conn: sqlite3.Connection, info: HyperInfo) -> int:
+    """A chunk's rows, counted (after a delete, for its tracking row)."""
+    return conn.execute(f'SELECT count(*) FROM {quote(info.name)}').fetchone()[0]
+
+
 def _arm(
     conn: sqlite3.Connection,
     info: HyperInfo,
@@ -970,12 +975,19 @@ class Site:
 
     @contextmanager
     def write_chunk(
-        self, table: str, chunk_id: uuid.UUID | bytes | str, *, guard: bool = False
+        self,
+        table: str,
+        chunk_id: uuid.UUID | bytes | str,
+        *,
+        guard: bool = False,
+        recount: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         """A write connection on one chunk inside a transaction, under one dirty cycle.
 
         The raw path: rows inserted here land in this chunk, whatever it is (tests and repair
-        tools use it). With `guard`, inserts and key changes are refused, as in update().
+        tools use it). With `guard`, inserts and key changes are refused, as in update(). With
+        `recount` (a delete), a closing or sealed chunk's recorded rows are counted again when
+        its claim is released, so routing and budgets read the rows that are left.
         """
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
@@ -1001,10 +1013,10 @@ class Site:
                 if guard:
                     _disarm(conn)
                 return
-        yield from self._dirty_cycle(info, chunk_id, guard=guard)
+        yield from self._dirty_cycle(info, chunk_id, guard=guard, recount=recount)
 
     def _dirty_cycle(
-        self, info: HyperInfo, chunk_id: uuid.UUID, *, guard: bool = False
+        self, info: HyperInfo, chunk_id: uuid.UUID, *, guard: bool = False, recount: bool = False
     ) -> Iterator[sqlite3.Connection]:
         """Write to a closing or sealed chunk under a claim.
 
@@ -1043,19 +1055,27 @@ class Site:
                         _disarm(conn)
                 finally:
                     with immediate(self.index):
-                        # Read _bounds under the index lock, so the last writer copies the widest.
-                        self._release(info, chunk_id, token, read_bounds(conn))
+                        # Read _bounds (and the rows) under the index lock, so the last writer
+                        # copies the widest bounds and the latest count.
+                        rows = _count(conn, info) if recount else None
+                        self._release(info, chunk_id, token, read_bounds(conn), rows=rows)
                     released = True
         except Exception:
             # A failed release after a good write: report nothing if the second try lands.
-            if released or not self._release_again(info, chunk_id, token) or not written:
+            if (
+                released
+                or not self._release_again(info, chunk_id, token, recount=recount)
+                or not written
+            ):
                 raise
         except BaseException:
             if not released:
-                self._release_again(info, chunk_id, token)
+                self._release_again(info, chunk_id, token, recount=recount)
             raise
 
-    def _release_again(self, info: HyperInfo, chunk_id: uuid.UUID, token: str) -> bool:
+    def _release_again(
+        self, info: HyperInfo, chunk_id: uuid.UUID, token: str, *, recount: bool = False
+    ) -> bool:
         """Release a claim whose first release failed, with bounds read from the file."""
         try:
             path = chunk_path(self.path, info.name, chunk_id)
@@ -1063,20 +1083,31 @@ class Site:
                 sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
             ) as conn:
                 bounds = read_bounds(conn)
+                rows = _count(conn, info) if recount else None
             with immediate(self.index):
-                self._release(info, chunk_id, token, bounds)
+                self._release(info, chunk_id, token, bounds, rows=rows)
             return True
         except Exception:  # leave the claim: plans keep the chunk; repair clears it later
             return False
 
     def _release(
-        self, info: HyperInfo, chunk_id: uuid.UUID, token: str, bounds: Bounds | None
+        self,
+        info: HyperInfo,
+        chunk_id: uuid.UUID,
+        token: str,
+        bounds: Bounds | None,
+        *,
+        rows: int | None = None,
     ) -> None:
-        """Inside an index transaction: copy bounds, dirty - 1, version + 1, drop the claim."""
+        """Inside an index transaction: copy bounds, dirty - 1, version + 1, drop the claim;
+        with `rows`, record the chunk's rows counted afresh (after a delete)."""
         if self.index.execute('DELETE FROM "_claim" WHERE token = ?', (token,)).rowcount != 1:
             return  # released already (a repair cleared it): never count it down twice
         sets, params = _bounds_update(info, bounds or {})
         tail = 'dirty = max(dirty - 1, 0), version = version + 1'
+        if rows is not None:
+            tail = f'rows = ?, {tail}'
+            params = [*params, rows]
         sets = f'{sets}, {tail}' if sets else tail
         self.index.execute(
             f'UPDATE {quote(info.name)} SET {sets} WHERE id = ?', [*params, chunk_id.bytes]

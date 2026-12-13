@@ -25,9 +25,10 @@ SQLite partials (a split); DuckDB's threads, replica builds included, are capped
 from __future__ import annotations
 
 import copy
+import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from string.templatelib import Template
@@ -41,7 +42,7 @@ from hypersqlite.errors import ScopeError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where, resolve
 from hypersqlite.ids import datetime_text, new_id
-from hypersqlite.model import MINT, ColumnInfo, info_of
+from hypersqlite.model import MINT, ColumnInfo, ModelInfo, info_of
 from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import And, Pred, row_sql
 from hypersqlite.query import Query
@@ -51,24 +52,28 @@ if TYPE_CHECKING:
     from hypersqlite.aio import Store as AsyncStore
     from hypersqlite.roles import Members, Roles, RoleStore, Who
 
-__all__ = ['Store', 'SetReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
+__all__ = ['Store', 'WriteReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
 
+_IN_BATCH = 500  # keys per IN (...) list: well under SQLite's bound on parameters
 DUCK_ROWS = 250_000  # the routing rule's fixed part (E21)
 DUCK_ROWS_PER_CHUNK = 0  # and its part per chunk kept (E21: past the connection bound, a SQLite
 # chunk costs as much as a DuckDB file, so the two per-chunk costs cancel)
 
 
 @dataclass
-class SetReport:
-    """What a bulk set did: rows changed, chunks committed, and the chunk that failed.
+class WriteReport:
+    """What a bulk write did (`set_many`, `set_where`, and the deletes): rows changed or
+    deleted, chunks committed in order, the chunk that failed, and the keys given that had no
+    row (or whose row the scope hides).
 
     Chunks commit one after another, each in its own transaction; the first failure stops the
-    call. Assignments are constants, so running the same call again finishes the job.
+    call. Values are constants, so running the same call again finishes the job.
     """
 
     rows: int = 0
     chunks: list[uuid.UUID | None] = field(default_factory=list)
     failed: dict[uuid.UUID | None, str] = field(default_factory=dict)
+    missing: list[Any] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -402,7 +407,7 @@ class Store:
         if not holds(scope, values):
             raise ScopeError(f'this change takes the row out of scope ({scope})')
 
-    def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> SetReport:
+    def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> WriteReport:
         """Set columns on every row a query matches: one transaction per chunk, one after
         another, in the calling thread.
 
@@ -423,7 +428,7 @@ class Store:
         sql = f'UPDATE {quote(info.table)} SET {sets} WHERE {where}'
         params = [*[encode(a.info, a.value) for a in changes], *wparams]
         table = self.engine.table(info.table)
-        report = SetReport()
+        report = WriteReport()
         for fragment in planned.fragments:
             chunk = fragment.chunk
             try:
@@ -439,6 +444,257 @@ class Store:
             report.rows += changed
             report.chunks.append(chunk)
         return report
+
+    def set_many(
+        self, model: type, changes: Mapping[Any, Mapping[str, Any] | Sequence[Assign]]
+    ) -> WriteReport:
+        """Set each row's own columns, by key: `set_many(Task, {key: {'status': 'done'}, ...})`;
+        a key may map to `.to()` assignments instead of a mapping.
+
+        Every row is checked as `set` checks it before anything is written, and every key is
+        found before the first write. An ordinary table is one transaction; a hyper table
+        commits one chunk at a time, in order, and the first failure stops the call (the chunks
+        before it stay committed, and the same call again finishes the job). A key with no row,
+        or one the scope hides, is listed in the report's `missing`, and the rest are written.
+        On a scoped store a column the scope reads cannot be set.
+        """
+        info = info_of(model)
+        planned: dict[Any, list[Assign]] = {}
+        for key, values in changes.items():
+            if isinstance(values, Mapping):
+                found = self._assignments(model, (), values)
+            elif isinstance(values, Sequence) and not isinstance(values, str):
+                found = self._assignments(model, values, {})
+            else:
+                raise TypeError(
+                    f'set_many() takes a mapping or assignments for each key, not {values!r}'
+                )
+            self._check_set_where(model, found)
+            planned[key] = found
+
+        def write(conn: sqlite3.Connection, keys: list[Any], scope: tuple[str, list]) -> list:
+            where, params = scope
+            done = []
+            for key in keys:
+                assigns = planned[key]
+                sets = ', '.join(f'{quote(a.info.name)} = ?' for a in assigns)
+                changed = conn.execute(
+                    f'UPDATE {quote(info.table)} SET {sets} '
+                    f'WHERE {quote(info.key)} = ? AND ({where})',
+                    [
+                        *(encode(a.info, a.value) for a in assigns),
+                        encode(info.key_info, key),
+                        *params,
+                    ],
+                ).rowcount
+                if changed:
+                    done.append(key)
+            return done
+
+        return self._keyed(model, list(planned), write, recount=False)
+
+    def delete(self, model: type, key: Any) -> bool:
+        """Delete the row with this key, and say whether a row went. A key with no row, or one
+        the scope hides, is not an error. On a hyper table the key finds its chunk, and the
+        delete runs there as an ordinary one (a sealed chunk under a claim, as `set` writes)."""
+        report = self._keyed(model, [key], self._deleter(model), recount=True, raises=True)
+        return report.rows == 1
+
+    def delete_many(self, model: type, keys: Iterable[Any]) -> WriteReport:
+        """Delete the rows with these keys: one transaction on an ordinary table, one per chunk
+        on a hyper table, as `set_many`. A key with no row, or one the scope hides, is listed in
+        the report's `missing`."""
+        return self._keyed(model, list(keys), self._deleter(model), recount=True)
+
+    def delete_where(self, query: Query[Any], *, all: bool = False) -> WriteReport:
+        """Delete every row a plain `where()` query matches (and the scope keeps): one
+        transaction per chunk, in order, as `set_where`; a chunk with no such row is not
+        touched. A query with no condition deletes every row, so it says so:
+        `delete_where(Task.where(), all=True)`. To shed a hyper table's history, `drop_before`
+        removes whole chunks, which is far cheaper than deleting their rows."""
+        model = query.model
+        info = info_of(model)
+        if query.joined is not None or query.is_aggregate or query.limit_ is not None:
+            raise TypeError('delete_where() takes a plain where() query')
+        if query.condition is None and not all:
+            raise TypeError(
+                'delete_where() with no condition deletes every row: pass all=True to mean it'
+            )
+        planned = self.plan(query)
+        where, wparams = row_sql(planned.predicate, key=info.key)
+        name = quote(info.table)
+        table = self.engine.table(info.table)
+        report = WriteReport()
+        for fragment in planned.fragments:
+            chunk = fragment.chunk
+            if chunk is not None:
+                probe = replace(
+                    fragment,
+                    sql=f'SELECT 1 FROM {name} WHERE {where} LIMIT 1',
+                    params=tuple(wparams),
+                    decode=None,
+                )
+                if not self.executor.fetch(probe):
+                    continue  # nothing to delete: the chunk and its replica are left alone
+            try:
+                if chunk is None:
+                    with table.batch() as conn:
+                        gone = conn.execute(f'DELETE FROM {name} WHERE {where}', wparams).rowcount
+                else:
+                    with self.engine.site.write_chunk(
+                        info.table, chunk, guard=True, recount=True
+                    ) as conn:
+                        gone = conn.execute(f'DELETE FROM {name} WHERE {where}', wparams).rowcount
+            except Exception as error:  # noqa: BLE001 - reported, not hidden
+                report.failed[chunk] = f'{type(error).__name__}: {error}'
+                break
+            report.rows += gone
+            report.chunks.append(chunk)
+        return report
+
+    def _deleter(
+        self, model: type
+    ) -> Callable[[sqlite3.Connection, list[Any], tuple[str, list]], list]:
+        info = info_of(model)
+
+        def write(conn: sqlite3.Connection, keys: list[Any], scope: tuple[str, list]) -> list:
+            where, params = scope
+            encoded = {encode(info.key_info, k): k for k in keys}
+            gone: list[Any] = []
+            batch = list(encoded)
+            for start in range(0, len(batch), _IN_BATCH):
+                part = batch[start : start + _IN_BATCH]
+                marks = ', '.join('?' * len(part))
+                gone += [
+                    encoded[row[0]]
+                    for row in conn.execute(
+                        f'DELETE FROM {quote(info.table)} WHERE {quote(info.key)} IN ({marks}) '
+                        f'AND ({where}) RETURNING {quote(info.key)}',
+                        [*part, *params],
+                    ).fetchall()
+                ]
+            return gone
+
+        return write
+
+    def _keyed(
+        self,
+        model: type,
+        keys: list[Any],
+        write: Callable[[sqlite3.Connection, list[Any], tuple[str, list]], list],
+        *,
+        recount: bool,
+        raises: bool = False,
+    ) -> WriteReport:
+        """Find every key under the scope, group them by chunk, then write: one transaction on
+        an ordinary table, one per chunk, in order, on a hyper table. `write` returns the keys
+        it changed; a key not found, or whose row went before the write, is `missing`."""
+        info = info_of(model)
+        given = list(dict.fromkeys(keys))  # in the order given, once each
+        report = WriteReport()
+        if not given:
+            return report
+        scope = self._scope_sql(model)
+        table = self.engine.table(info.table)
+        done: list[Any] = []
+        if not info.hyper:
+            try:
+                with table.batch() as conn:
+                    stored = self._found(conn, info, given, scope)
+                    present = [k for k in given if encode(info.key_info, k) in stored]
+                    done = write(conn, present, scope) if present else []
+            except Exception as error:
+                if raises:
+                    raise
+                report.failed[None] = f'{type(error).__name__}: {error}'
+                return report
+            written = set(done)
+            report.rows, report.chunks = len(done), [None]
+            report.missing = [k for k in given if k not in written]
+            return report
+        located = self._locate(model, info, given, scope)
+        for chunk, here in located.items():
+            assert chunk is not None  # a hyper table's fragments name their chunk
+            try:
+                with self.engine.site.write_chunk(
+                    info.table, chunk, guard=True, recount=recount
+                ) as conn:
+                    changed = write(conn, here, scope)
+            except Exception as error:
+                if raises:
+                    raise
+                report.failed[chunk] = f'{type(error).__name__}: {error}'
+                break
+            done += changed
+            report.rows += len(changed)
+            report.chunks.append(chunk)
+        found = {k for here in located.values() for k in here}
+        reached = {k for chunk in report.chunks for k in located[chunk]}
+        written = set(done)
+        # missing: never found, or found in a chunk written but gone before the write; a key in
+        # a chunk the call did not reach (after a failure) is neither written nor missing
+        report.missing = [k for k in given if k not in found or (k in reached and k not in written)]
+        return report
+
+    def _scope_sql(self, model: type) -> tuple[str, list[Any]]:
+        """The scope as row SQL, ANDed into every keyed write ('1' when unscoped)."""
+        scope = self._scope_of(model)
+        if scope is None:
+            return '1', []
+        where, params = row_sql(scope, key=info_of(model).key)
+        return where, list(params)
+
+    def _found(
+        self,
+        conn: sqlite3.Connection,
+        info: ModelInfo,
+        keys: list[Any],
+        scope: tuple[str, list],
+    ) -> frozenset[Any]:
+        """The stored keys among `keys` that have a row the scope keeps, read on `conn`."""
+        where, params = scope
+        found: list[Any] = []
+        encoded = [encode(info.key_info, k) for k in keys]
+        for start in range(0, len(encoded), _IN_BATCH):
+            part = encoded[start : start + _IN_BATCH]
+            marks = ', '.join('?' * len(part))
+            found += [
+                row[0]
+                for row in conn.execute(
+                    f'SELECT {quote(info.key)} FROM {quote(info.table)} '
+                    f'WHERE {quote(info.key)} IN ({marks}) AND ({where})',
+                    [*part, *params],
+                )
+            ]
+        return frozenset(found)
+
+    def _locate(
+        self, model: type, info: ModelInfo, keys: list[Any], scope: tuple[str, list]
+    ) -> dict[uuid.UUID | None, list[Any]]:
+        """The chunk of each key's row (under the scope), keys in the order given, chunks in
+        key order. A key with no row is in none."""
+        where, params = scope
+        key_col: Column[Any] = info.expressions[info.key]
+        by_encoded = {encode(info.key_info, k): k for k in keys}
+        located: dict[uuid.UUID | None, list[Any]] = {}
+        for start in range(0, len(keys), _IN_BATCH):
+            part = keys[start : start + _IN_BATCH]
+            planned = self.plan(Query(model).where(key_col.isin(part)))
+            encoded = [encode(info.key_info, k) for k in part]
+            marks = ', '.join('?' * len(encoded))
+            sql = (
+                f'SELECT {quote(info.key)} FROM {quote(info.table)} '
+                f'WHERE {quote(info.key)} IN ({marks}) AND ({where})'
+            )
+            for fragment in planned.fragments:
+                probe = replace(fragment, sql=sql, params=(*encoded, *params), decode=None)
+                for (stored,) in self.executor.fetch(probe):
+                    located.setdefault(fragment.chunk, []).append(by_encoded[stored])
+        order = {k: i for i, k in enumerate(keys)}
+        return {
+            chunk: sorted(here, key=order.__getitem__)
+            for chunk, here in sorted(located.items(), key=lambda item: item[0] or uuid.UUID(int=0))
+        }
 
     def _check_set_where(self, model: type, changes: Sequence[Assign]) -> None:
         """Refuse a bulk change to a column the scope reads, before it starts."""

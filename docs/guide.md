@@ -76,7 +76,7 @@ chunks grow (E20). A write to a sealed chunk runs the engine's update cycle, so 
 chunk until the write is done and its bounds are copied back.
 
 `set_where` writes one chunk at a time, in the calling thread, each in its own transaction. The
-first failure stops the call: the chunks before it stay committed, and the `SetReport` says
+first failure stops the call: the chunks before it stay committed, and the `WriteReport` says
 which (`rows`, `chunks`, `failed`, `complete`). Assignments are constants, so running the same
 call again changes only the rows still to change (E17).
 

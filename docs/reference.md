@@ -146,7 +146,7 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.insert(row)`, `db.insert(Model, data)` | one row: the row back, a MINT key minted; `data` is a mapping or a Struct, and a column left out takes the scope's equality, else the model's default. A sequence is a TypeError that names `insert_many` |
 | `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]` |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
-| `db.set_where(query, *assigns, **values)` | a `SetReport`: one transaction per chunk, in order; stops at the first failure |
+| `db.set_where(query, *assigns, **values)` | a `WriteReport`: one transaction per chunk, in order; stops at the first failure |
 | `db.scoped(*conditions)` | the same store, narrowed: each condition (one model's columns) ANDed into reads of its model and checked on writes |
 | `db.duck(t'...', into=None)` | DuckDB SQL as a t-string (below): tuples, or `into` Structs |
 | `db.aio` | the same store, awaitable (`hypersqlite.aio.Store`) |
@@ -156,7 +156,7 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |
 
-`SetReport` has `rows` (changed), `chunks` (committed, in order), `failed` (`{chunk: error}`)
+`WriteReport` has `rows` (changed), `chunks` (committed, in order), `failed` (`{chunk: error}`)
 and `complete` (nothing failed).
 
 ### Planner

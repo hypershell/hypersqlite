@@ -48,13 +48,13 @@ from hypersqlite.model import MINT, NULL, Col, Hyper, Indexed, Key, Ref, Stat, T
 from hypersqlite.planner import Planned
 from hypersqlite.query import Page, Query
 from hypersqlite.roles import Budget, BudgetError, Role, Roles, See, Who
-from hypersqlite.store import SetReport, Store
+from hypersqlite.store import Store, WriteReport
 
 __version__ = '0.0.0a0'
 
 __all__ = [
     'Store', 'Table', 'Hyper', 'Key', 'Stat', 'Col', 'Indexed', 'Ref', 'MINT', 'NULL', 'default',
-    'Query', 'Page', 'Column', 'Where', 'Planned', 'SetReport',
+    'Query', 'Page', 'Column', 'Where', 'Planned', 'WriteReport',
     'count', 'sum', 'avg', 'min', 'max', 'median', 'count_distinct', 'quantile',
     'id_floor', 'id_time',
     'Role', 'Roles', 'See', 'Budget', 'Who',

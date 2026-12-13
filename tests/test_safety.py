@@ -61,11 +61,11 @@ def test_a_failed_release_is_retried_from_the_file(site: Site, sealed, monkeypat
     real = Site._release
     calls = []
 
-    def flaky(self, *args):
+    def flaky(self, *args, **kwargs):
         calls.append(args)
         if len(calls) == 1:
             raise sqlite3.OperationalError('database is locked')
-        return real(self, *args)
+        return real(self, *args, **kwargs)
 
     monkeypatch.setattr(Site, '_release', flaky)
     with site.update('events', keys[0]) as conn:  # the write commits; the release fails once
@@ -78,7 +78,7 @@ def test_a_failed_release_is_retried_from_the_file(site: Site, sealed, monkeypat
 def test_a_release_that_cannot_land_leaves_the_claim(site: Site, sealed, monkeypatch) -> None:
     chunk, keys = sealed
 
-    def broken(self, *args):
+    def broken(self, *args, **kwargs):
         raise sqlite3.OperationalError('database is locked')
 
     monkeypatch.setattr(Site, '_release', broken)

@@ -33,7 +33,7 @@ class Summary(msgspec.Struct):
 
 
 with Store('data/site', Task) as db:  # creates what is missing
-    tasks = db.insert([Task(status='queued') for _ in range(100)])  # ids minted
+    tasks = db.insert_many([Task(status='queued') for _ in range(100)])  # ids minted
     done = db.set(Task, tasks[0].id, status='done', exit_code=0, duration=12.5)  # Task | None
     assert done is not None and db.get(Task, done.id) == done
 

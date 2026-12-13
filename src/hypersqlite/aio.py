@@ -79,17 +79,22 @@ class Store:
     @overload
     async def insert[M](self, model: type[M], data: Mapping[str, Any] | msgspec.Struct, /) -> M: ...
     @overload
-    async def insert[M](
+    async def insert[M](self, row: M, /) -> M: ...
+    async def insert(self, row: Any, data: Any = None, /) -> Any:
+        if data is None:
+            return await self._run(self.sync.insert, row)
+        return await self._run(self.sync.insert, row, data)
+
+    @overload
+    async def insert_many[M](
         self, model: type[M], data: Sequence[Mapping[str, Any] | msgspec.Struct], /
     ) -> list[M]: ...
     @overload
-    async def insert[M](self, rows: Sequence[M], /) -> list[M]: ...
-    @overload
-    async def insert[M](self, rows: M, /) -> M: ...
-    async def insert(self, rows: Any, data: Any = None, /) -> Any:
+    async def insert_many[M](self, rows: Sequence[M], /) -> list[M]: ...
+    async def insert_many(self, rows: Any, data: Any = None, /) -> list[Any]:
         if data is None:
-            return await self._run(self.sync.insert, rows)
-        return await self._run(self.sync.insert, rows, data)
+            return await self._run(self.sync.insert_many, rows)
+        return await self._run(self.sync.insert_many, rows, data)
 
     async def set[M](self, model: type[M], key: Any, *assigns: Assign, **values: Any) -> M | None:
         return await self._run(self.sync.set, model, key, *assigns, **values)

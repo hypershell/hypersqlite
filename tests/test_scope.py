@@ -94,7 +94,7 @@ def test_a_scoped_insert_is_stamped_and_checked(world: World) -> None:
     assert made.owner == ME and db.get(Task, made.id) == made
     body = scoped.insert(Task, NewTask(status='running', duration=1.5))
     assert (body.owner, body.status, body.duration) == (ME, 'running', 1.5)
-    many = scoped.insert(Task, [{'status': 'queued'}, NewTask(status='failed')])
+    many = scoped.insert_many(Task, [{'status': 'queued'}, NewTask(status='failed')])
     assert [t.owner for t in many] == [ME, ME]
     assert scoped.insert(Task(owner=ME, status='queued')).owner == ME
     with pytest.raises(ScopeError):

@@ -101,7 +101,7 @@ def build(
     clock = Clock()
     rng = random.Random(seed)
     db = Store(folder / 'site', Host, Task, clock=clock)
-    db.insert(HOSTS)
+    db.insert_many(HOSTS)
     oracle = sqlite3.connect(folder / 'oracle.db', isolation_level=None)
     from hypersqlite.model import info_of
 

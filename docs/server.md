@@ -117,7 +117,7 @@ view.set(Task, key, owner='grace')  # ScopeError: owner is not a column the role
 ```
 
 `as_role` returns a `RoleStore` with the store's names: `all`, `first`, `get`, `plan`,
-`explain`, `insert`, `set`, `set_where`, and `schema()` (what the role reads and changes). It has
+`explain`, `insert`, `insert_many`, `set`, `set_where`, and `schema()` (what the role reads and changes). It has
 no hatch, because raw SQL could read a hidden column. The caller vouches for `who` and for its
 holding the role: `as_role` does not read the membership table, and the Server checks both.
 
@@ -133,7 +133,7 @@ For each model the roles name, the router serves these routes for the caller's a
 |---|---|---|
 | `GET /{table}` | search: rows newest first, streamed, a page at a time | 200 |
 | `GET /{table}/{key}` | the row with this key | 200, or 404 when it is missing or the role's scope hides it |
-| `POST /{table}` | insert a JSON object, or a list of them | 201, with the rows as stored; 409 when a key is taken |
+| `POST /{table}` | insert a JSON object (`insert`), or a list of them in one transaction (`insert_many`) | 201, with the rows as stored; 409 when a key is taken |
 | `PATCH /{table}/{key}` | set columns from a JSON object | 200 with the row, or 404 |
 | `GET /_schema` | the active role, and for each model it sees: its table, key, columns (name, type, nullable), what it may update and insert, and its budget | 200 |
 

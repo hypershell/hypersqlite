@@ -527,7 +527,8 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
         view = await gate.aview(request)
         view.see(model)
         data = _decode(model, 'post', await request.body())
-        made = await asyncio.to_thread(_refused, view.insert, model, data)
+        call = view.insert_many if isinstance(data, list) else view.insert
+        made = await asyncio.to_thread(_refused, call, model, data)
         return _one(request, made, status=201)
 
     @patch(f'/{table}/{{key:str}}', operation_id=f'set_{name}')

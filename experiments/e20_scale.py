@@ -168,7 +168,7 @@ def lookups(label: str) -> None:
             start = time.perf_counter()
             while made < target:
                 clock.now = START + timedelta(minutes=made, seconds=1)
-                inserted = db.insert(rows(rng, made, ROWS_PER_SMALL))
+                inserted = db.insert_many(rows(rng, made, ROWS_PER_SMALL))
                 ids.append(inserted[len(inserted) // 2].id)
                 made += 1
                 if made % 1000 == 0:
@@ -223,7 +223,7 @@ def build_sealed(folder: Path, rows_per_chunk: int, chunks: int) -> tuple[Store,
     for i in range(chunks):
         clock.now = START + timedelta(minutes=i, seconds=1)
         for start in range(0, rows_per_chunk, 10_000):
-            db.insert(rows(rng, i, min(10_000, rows_per_chunk - start)))
+            db.insert_many(rows(rng, i, min(10_000, rows_per_chunk - start)))
     clock.now = START + timedelta(minutes=chunks, seconds=1)
     site.rotate('ev')
     site.seal_due('ev')
@@ -386,7 +386,7 @@ def plans() -> tuple[list[str], list[str]]:
     with Store(folder / 'site', Ev, clock=clock) as db:
         for i in range(50):
             clock.now = START + timedelta(minutes=i, seconds=1)
-            key = db.insert(rows(random.Random(i), i, 2))[0].id
+            key = db.insert_many(rows(random.Random(i), i, 2))[0].id
         db.engine.site.seal_due('ev')
         site = db.engine.site
         info = site.info('ev')

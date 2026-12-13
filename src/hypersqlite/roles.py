@@ -413,22 +413,49 @@ class RoleStore:
 
     # -- writes
 
-    def insert(self, model: type, data: Any) -> Any:
-        """Insert from a mapping or a Struct (or a list of them), naming only columns the role
-        may give; the scope stamps and checks the rest."""
+    def insert(self, row: Any, data: Any = None, /) -> Any:
+        """Insert one row (a Struct, or a model and a mapping), naming only columns the role may
+        give; the scope stamps and checks the rest. Many rows: `insert_many`."""
+        from hypersqlite.store import _many_hint, _one
+
+        if isinstance(row, type):
+            model, item = row, _one(row, data)
+        elif data is None and isinstance(row, msgspec.Struct):
+            model, item = type(row), row
+        else:
+            raise TypeError(_many_hint(row))
+        self._may_insert(model, [item])
+        made: Any = self._store.insert(model, item)
+        return self._project(model, made)
+
+    def insert_many(self, rows: Any, data: Any = None, /) -> list[Any]:
+        """Insert rows of one model in one transaction, as `insert` checks each."""
+        from hypersqlite.store import _many
+
+        if isinstance(rows, type):
+            model, batch = rows, _many(data)
+        else:
+            if data is not None:
+                raise TypeError('insert_many() takes a sequence of rows, or a model and one')
+            batch = _many(rows)
+            if not batch:
+                return []
+            model = type(batch[0])
+        if not batch:
+            return []
+        self._may_insert(model, batch)
+        made: list[Any] = self._store.insert_many(model, batch)
+        return [self._project(model, row) for row in made]
+
+    def _may_insert(self, model: type, batch: Sequence[Any]) -> None:
         see = self.see(model)
         allowed = {c.info.name for c in see.insert}
         if not allowed:
             raise ScopeError(f'role {self.name!r} may not insert into {model.__name__}')
-        single = isinstance(data, Mapping | msgspec.Struct)
-        batch = [data] if single else list(data)
         for item in batch:
             names = set(item.__struct_fields__) if isinstance(item, msgspec.Struct) else set(item)
             if extra := sorted(names - allowed):
                 raise ScopeError(f'role {self.name!r} may not give {model.__name__}.{extra[0]}')
-        made: list[Any] = self._store.insert(model, batch)
-        rows = [self._project(model, row) for row in made]
-        return rows[0] if single else rows
 
     def _updates(self, model: type, assigns: Sequence[Assign], values: Mapping[str, Any]) -> None:
         allowed = {c.info.name for c in self.see(model).update}

@@ -494,7 +494,7 @@ class Big(Hyper, rotate='@hourly', grace='0s'):
 
 def test_an_integer_sum_that_overflows_reruns_in_duckdb(tmp_path: Path) -> None:
     with Store(tmp_path / 'site', Big, clock=Clock()) as db:
-        db.insert([Big(n=2**62, label='a'), Big(n=2**62, label='a'), Big(n=5, label='b')])
+        db.insert_many([Big(n=2**62, label='a'), Big(n=2**62, label='a'), Big(n=5, label='b')])
         rows = db.all(Big.where().group(Big.label).agg(total=sum(Big.n)))
         assert rows == [{'label': 'a', 'total': 2**63}, {'label': 'b', 'total': 5}]
 
@@ -532,7 +532,7 @@ def notes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Store, lis
     clock = Clock()
     db = Store(tmp_path_factory.mktemp('notes') / 'site', Note, clock=clock)
     for hour in range(4):
-        db.insert([Note(text=v) for v in values[hour * 60 : (hour + 1) * 60]])
+        db.insert_many([Note(text=v) for v in values[hour * 60 : (hour + 1) * 60]])
         clock.advance(hours=1)
     db.engine.maintain()
     yield db, values
@@ -563,7 +563,7 @@ class Event(Table):
 def test_datetime_conditions_match_the_stored_text(tmp_path: Path) -> None:
     eight = datetime(2026, 3, 2, 8, 0, tzinfo=UTC)
     with Store(tmp_path / 'site', Event) as db:
-        db.insert([Event(name='a', at=eight), Event(name='b', at=eight + timedelta(hours=1))])
+        db.insert_many([Event(name='a', at=eight), Event(name='b', at=eight + timedelta(hours=1))])
         same_instant = eight.astimezone(timezone(timedelta(hours=-5)))  # 03:00-05:00
         for when in (eight, same_instant):
             assert [e.name for e in db.all(Event.where(Event.at == when))] == ['a']

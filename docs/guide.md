@@ -65,7 +65,7 @@ id may be). `table=` names the table (default: the class name, lower case).
 
 ```python
 task = db.insert(Task(owner='ada', status='queued'))  # the row back, its id minted
-batch = db.insert([Task(owner='ada', status='queued') for _ in range(100)])  # one transaction
+batch = db.insert_many([Task(owner='ada', status='queued') for _ in range(100)])  # one transaction
 db.set(Task, task.id, status='completed', exit_code=0)  # the updated row, or None
 db.set(Task, task.id, Task.status.to('completed'))  # the same, checked by the checker
 report = db.set_where(Task.where(Task.status == 'running'), status='lost')

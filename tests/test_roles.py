@@ -152,7 +152,7 @@ def test_writes_hold_the_scope_and_the_column_sets(world: World) -> None:
     made = view.insert(Task, {'status': 'queued'})
     assert made.owner == ME and made.status == 'queued'  # stamped from the scope
     assert must(world.db.get(Task, made.id)).owner == ME
-    batch = view.insert(Task, [{'status': 'queued'}, {'status': 'running', 'duration': 1.0}])
+    batch = view.insert_many(Task, [{'status': 'queued'}, {'status': 'running', 'duration': 1.0}])
     assert [t.owner for t in batch] == [ME, ME]
     with pytest.raises(ScopeError, match='may not give Task.owner'):
         view.insert(Task, {'status': 'queued', 'owner': ME})

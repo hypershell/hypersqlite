@@ -226,7 +226,7 @@ def values(world: Any) -> tuple[list[list[str]], dict[str, str]]:
     drawn()
     # a row carrying each injection string as its text comes back exactly, by value
     rows = [Task(owner=OWNERS[0], status='queued', args=s) for s in INJECTIONS]
-    oracle_insert(world.oracle, db.insert(rows))
+    oracle_insert(world.oracle, db.insert_many(rows))
     found = sum(
         db.duck(t'SELECT count(*) FROM {Task} WHERE args = {s}')[0][0] == 1 for s in INJECTIONS
     )

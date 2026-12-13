@@ -252,33 +252,43 @@ class Store:
     @overload
     def insert[M](self, model: type[M], data: Mapping[str, Any] | msgspec.Struct, /) -> M: ...
     @overload
-    def insert[M](
+    def insert[M](self, row: M, /) -> M: ...
+    def insert(self, row: Any, data: Any = None, /) -> Any:
+        """Insert one row and return it: a model's Struct, or `insert(Task, {...})`.
+
+        `insert(Task, {...})` (or any Struct with the fields named) builds the row: a column left
+        out takes the scope's equality on it, else the model's default. A key left as MINT (a
+        Hyper row's id) gets one minted, and the row comes back with it. Many rows:
+        `insert_many`.
+        """
+        if isinstance(row, type):
+            return self._insert([self._build(row, _one(row, data))])[0]
+        if data is not None or not isinstance(row, msgspec.Struct):
+            raise TypeError(_many_hint(row))
+        return self._insert([row])[0]
+
+    @overload
+    def insert_many[M](
         self, model: type[M], data: Sequence[Mapping[str, Any] | msgspec.Struct], /
     ) -> list[M]: ...
     @overload
-    def insert[M](self, rows: Sequence[M], /) -> list[M]: ...
-    @overload
-    def insert[M](self, rows: M, /) -> M: ...
-    def insert(self, rows: Any, data: Any = None, /) -> Any:
-        """Insert one row, or a list of rows of one model, in one transaction.
-
-        `insert(Task, {...})` (or any Struct with the fields named) builds the row: a column left
-        out takes the scope's equality on it, else the model's default. A Hyper row whose id is
-        MINT gets one minted; the rows come back with their ids.
-        """
+    def insert_many[M](self, rows: Sequence[M], /) -> list[M]: ...
+    def insert_many(self, rows: Any, data: Any = None, /) -> list[Any]:
+        """Insert rows of one model in one transaction; the rows come back in order, minted keys
+        filled in. `insert_many(Task, [{...}, ...])` builds each row as `insert` does. An empty
+        sequence inserts nothing and returns []."""
         if isinstance(rows, type):
-            model = rows
-            single = isinstance(data, Mapping | msgspec.Struct)
-            built = [self._build(model, d) for d in ([data] if single else list(data))]
-            made = self.insert(built)
-            return made[0] if single else made
-        single = isinstance(rows, msgspec.Struct)
-        batch = [rows] if single else list(rows)
+            return self._insert([self._build(rows, d) for d in _many(data)])
+        if data is not None:
+            raise TypeError('insert_many() takes a sequence of rows, or a model and a sequence')
+        return self._insert(_many(rows))
+
+    def _insert(self, batch: Sequence[Any]) -> list[Any]:
         if not batch:
             return []
         model = type(batch[0])
         if any(type(row) is not model for row in batch):
-            raise TypeError('insert() takes rows of one model per call')
+            raise TypeError('insert_many() takes rows of one model per call')
         info = info_of(model)
         cols = list(info.columns.values())
         mappings = []
@@ -296,8 +306,7 @@ class Store:
         if ids is not None:
             for values, minted in zip(out, ids, strict=True):
                 values['id'] = minted
-        made = [model(**values) for values in out]
-        return made[0] if single else made
+        return [model(**values) for values in out]
 
     def _build(self, model: type, data: Mapping[str, Any] | msgspec.Struct) -> Any:
         """A model row from named values: left-out columns stamped from the scope's equalities,
@@ -515,3 +524,22 @@ def _default_of(model: type, name: str) -> Any:
     offset = len(fields) - len(given)
     i = fields.index(name)
     return given[i - offset] if i >= offset else msgspec.NODEFAULT
+
+
+def _one(model: type, data: Any) -> Any:
+    """The one row `insert(Model, data)` takes: a mapping or a Struct, never a sequence."""
+    if isinstance(data, Mapping | msgspec.Struct):
+        return data
+    raise TypeError(_many_hint(data, model))
+
+
+def _many(rows: Any) -> list[Any]:
+    """The rows `insert_many` takes: a sequence (or any iterable) of rows, never one row."""
+    if isinstance(rows, Mapping | msgspec.Struct) or not isinstance(rows, Iterable):
+        raise TypeError('insert_many() takes a sequence of rows; one row: insert()')
+    return list(rows)
+
+
+def _many_hint(value: Any, model: type | None = None) -> str:
+    what = f'insert({model.__name__}, ...)' if model is not None else 'insert()'
+    return f'{what} takes one row, not {type(value).__name__}; for many rows, use insert_many()'

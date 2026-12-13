@@ -104,7 +104,7 @@ def make_rows(rng: random.Random, i: int, k: int) -> list[Ev]:
 
 def insert(db: Store, rng: random.Random, i: int, k: int) -> None:
     for start in range(0, k, 10_000):
-        db.insert(make_rows(rng, i, min(10_000, k - start)))
+        db.insert_many(make_rows(rng, i, min(10_000, k - start)))
 
 
 def build(folder: Path, rows_per_chunk: int, chunks: int, live_rows: int) -> tuple[Store, Clock]:

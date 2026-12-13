@@ -91,7 +91,7 @@ def build() -> tuple[Store, sqlite3.Connection, Clock]:
     clock = Clock()
     rng = random.Random(16)
     db = Store(run / 'site', Host, Task, clock=clock)
-    db.insert(HOSTS)
+    db.insert_many(HOSTS)
     oracle = sqlite3.connect(run / 'oracle.db', isolation_level=None)
     for model in (Host, Task):
         for statement in info_of(model).ddl():

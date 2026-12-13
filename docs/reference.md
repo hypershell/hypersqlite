@@ -143,8 +143,8 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.first(query)` | `R \| None`; reading stops at the first row |
 | `db.plan(query)` | a `Planned`: `route` (`sqlite`, `duckdb` or `split`), `schedule`, `fragments` (the SQLite chunks), `duck_chunks` (a split's fresh replicas), `predicate`, `routed` (why it went to DuckDB), `explain()` |
 | `db.explain(query)` | the route, the schedule, the predicate and the chunks kept |
-| `db.insert(row)`, `db.insert(rows)` | the row or rows back, MINT keys minted; one transaction |
-| `db.insert(Model, data)`, `db.insert(Model, [data, ...])` | the same, each row built from a mapping or a Struct: a column left out takes the scope's equality, else the model's default |
+| `db.insert(row)`, `db.insert(Model, data)` | one row: the row back, a MINT key minted; `data` is a mapping or a Struct, and a column left out takes the scope's equality, else the model's default. A sequence is a TypeError that names `insert_many` |
+| `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]` |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
 | `db.set_where(query, *assigns, **values)` | a `SetReport`: one transaction per chunk, in order; stops at the first failure |
 | `db.scoped(*conditions)` | the same store, narrowed: each condition (one model's columns) ANDed into reads of its model and checked on writes |

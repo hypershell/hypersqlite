@@ -106,7 +106,7 @@ class Seed(Application, Database):
             )
             for _ in range(self.number)
         ]
-        self.db.insert(rows)
+        self.db.insert_many(rows)
         print(f'inserted {len(rows)} tasks')
 
 

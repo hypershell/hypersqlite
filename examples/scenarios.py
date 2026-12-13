@@ -119,7 +119,7 @@ def build(
     clock = Clock()
     rng = random.Random(seed)
     db = Store(folder / 'site', Host, Task, clock=clock)
-    db.insert(HOSTS)
+    db.insert_many(HOSTS)
     oracle = sqlite3.connect(folder / 'oracle.db', isolation_level=None)
     for model in (Host, Task):
         for statement in info_of(model).ddl():
@@ -144,7 +144,7 @@ def s1_insert_ordinary(world: World) -> Host:
 
 def s2_insert_hyper(world: World) -> list[Task]:
     one = world.db.insert(Task(owner='ada', status='queued', args='--seed 7'))
-    more = world.db.insert([Task(owner='grace', status='queued') for _ in range(3)])
+    more = world.db.insert_many([Task(owner='grace', status='queued') for _ in range(3)])
     return [one, *more]  # each with its minted uuid7 id
 
 

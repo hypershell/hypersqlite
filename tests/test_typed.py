@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from world import Clock, Host, StatusStats, Task, World, build
+from world import Clock, Host, StatusStats, Task, World, build, oracle_insert, task_row
 
 from hypersqlite import (
     Col,
@@ -198,19 +198,120 @@ def test_a_large_aggregate_over_fresh_replicas_routes_to_duckdb(
     assert db.plan(query).route == 'sqlite'
 
 
-def test_live_dirty_or_stale_chunks_keep_an_aggregate_on_sqlite(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db = world.db
-    db.duck_rows, db.duck_rows_per_chunk = 0, 0
-    query = Task.where().agg(n=count())
-    assert db.plan(query).route == 'sqlite'  # the active chunk is kept
-    _sealed_only(world, monkeypatch)
-    assert db.plan(query).route == 'duckdb'
-    oldest = db.all(Task.where().oldest(1))[0]
-    db.set(Task, oldest.id, status='stale')  # a write cycle: its replica is stale
-    assert db.plan(query).route == 'sqlite'
+def _rows(found: list[dict]) -> list[tuple]:
+    return [(r['status'], r['n'], r['lo'], r['hi'], r['total']) for r in found]
+
+
+SPLIT = (
+    Task.where()
+    .group(Task.status)
+    .agg(
+        n=count(),
+        mean=avg(Task.duration),
+        total=sum(Task.exit_code),
+        lo=min(Task.duration),
+        hi=max(Task.exit_code),
+    )
+)
+
+
+def _oracle(world: World, where: str = '1', params: tuple = ()) -> list[tuple]:
+    return world.oracle.execute(
+        f'SELECT status, count(*), min(duration), max(exit_code), sum(exit_code) FROM task '
+        f'WHERE {where} GROUP BY status ORDER BY status',
+        params,
+    ).fetchall()
+
+
+@pytest.fixture
+def split_world(world: World) -> World:
+    """Fresh replicas on every sealed chunk, rows in the live chunk, and a store that routes
+    any fresh rows (duck_rows 0)."""
+    site = world.db.engine.site
+    for ref in site.plan('task').chunks:
+        if ref.state == 'sealed':
+            site.refresh('task', ref.id)
+    rng = random.Random(9)
+    for _ in range(6):
+        oracle_insert(world.oracle, [world.db.insert(task_row(rng))])
+    world.db.duck_rows, world.db.duck_rows_per_chunk = 0, 0
+    return world
+
+
+def test_a_split_plan_equals_the_sqlite_plan_and_the_oracle(split_world: World) -> None:
+    db = split_world.db
+    planned = db.plan(SPLIT)
+    assert planned.route == 'split' and planned.duck_chunks == 4 and len(planned.fragments) == 1
+    assert planned.routed == '160 rows in 4 fresh replicas, over 0; 1 chunks on SQLite'
+    shown = planned.explain()
+    assert 'route: split' in shown and '4 fresh replicas in DuckDB, 1 on SQLite' in shown
+    assert f'({db.executor.workers} threads)' in planned.schedule
+    want = db.all(SPLIT, engine='sqlite')
+    got = planned.run()
+    assert _rows(got) == _rows(want) == _oracle(split_world)
+    for g, w in zip(got, want, strict=True):
+        assert g['mean'] == (None if w['mean'] is None else pytest.approx(w['mean'], rel=1e-12))
+    assert db.all(Task.where().agg(n=count())) == [{'n': 166}]
+    assert db.plan(SPLIT, engine='sqlite').route == 'sqlite'
     assert db.plan(Task.where().join(Host).agg(n=count())).route == 'sqlite'  # a join stays
+    db.duck_rows = None
+    assert db.plan(SPLIT).route == 'sqlite'
+    db.duck_rows, db.duck_rows_per_chunk = 100, 20  # 160 rows in 4: under 180
+    assert db.plan(SPLIT).route == 'sqlite'
+
+
+def test_a_split_plan_with_a_stale_replica_and_a_dirty_chunk(split_world: World) -> None:
+    db, site = split_world.db, split_world.db.engine.site
+    sealed = [ref for ref in site.plan('task').chunks if ref.state == 'sealed']
+    oldest = db.all(Task.where(Task.id < uuid.UUID(bytes=sealed[1].key_min)).oldest(1))[0]
+    db.set(Task, oldest.id, exit_code=7)  # a write cycle: the oldest chunk's replica is stale
+    split_world.oracle.execute('UPDATE task SET exit_code = 7 WHERE id = ?', (oldest.id.bytes,))
+    planned = db.plan(SPLIT)
+    assert (planned.route, planned.duck_chunks, len(planned.fragments)) == ('split', 3, 2)
+    assert _rows(planned.run()) == _rows(db.all(SPLIT, engine='sqlite')) == _oracle(split_world)
+    inside = db.all(Task.where(Task.id >= uuid.UUID(bytes=sealed[2].key_min)).oldest(1))[0]
+    with site.update('task', inside.id) as conn:  # held open: that chunk is dirty
+        conn.execute('UPDATE task SET exit_code = 99 WHERE id = ?', (inside.id.bytes,))
+        planned = db.plan(SPLIT)
+        assert (planned.route, planned.duck_chunks, len(planned.fragments)) == ('split', 2, 3)
+        got = planned.run()  # the uncommitted change is not read, on either part
+        assert _rows(got) == _rows(db.all(SPLIT, engine='sqlite')) == _oracle(split_world)
+
+
+def test_a_split_plan_carries_the_scope_and_the_role(split_world: World) -> None:
+    from hypersqlite.roles import Budget, BudgetError, Role, Roles, See, Who
+
+    db = split_world.db
+    me = 'ada'
+    mine = db.scoped(Task.owner == me)
+    assert mine.plan(SPLIT).route == 'split'
+    assert _rows(mine.all(SPLIT)) == _oracle(split_world, 'owner = ?', (me,))
+    failed = SPLIT.where(Task.status == 'failed')
+    assert _rows(mine.all(failed)) == _oracle(split_world, "owner = ? AND status = 'failed'", (me,))
+    db.roles = Roles(
+        owner=Role({Task: See(where=lambda who: Task.owner == who.sub)}),
+        tight=Role({Task: See()}, budget=Budget(chunks=4)),
+    )
+    view = db.as_role('owner', Who(iss='tasks', sub=me))
+    assert view.plan(SPLIT).route == 'split'
+    assert _rows(view.all(SPLIT)) == _oracle(split_world, 'owner = ?', (me,))
+    with pytest.raises(BudgetError, match='keeps 5 chunks'):  # both parts are counted
+        db.as_role('tight', Who(iss='tasks', sub=me)).all(SPLIT)
+
+
+def test_a_split_plan_without_an_exact_duckdb_filter_reads_all_on_sqlite(
+    split_world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hypersqlite.errors import NotExactError
+
+    class Refusing:
+        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise NotExactError('no exact filter')
+
+    want = split_world.db.all(SPLIT, engine='sqlite')
+    monkeypatch.setattr(planner, 'DuckSession', Refusing)
+    planned = split_world.db.plan(SPLIT)
+    assert planned.route == 'split' and _rows(planned.run()) == _rows(want)
 
 
 def test_duckdb_runs_under_the_store_thread_maximum(

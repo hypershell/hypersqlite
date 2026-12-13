@@ -44,14 +44,14 @@ import math
 import sqlite3
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from hypersqlite.catalog import quote
 from hypersqlite.chunk import chunk_path
 from hypersqlite.duck import DuckSession
-from hypersqlite.errors import ScopeError
+from hypersqlite.errors import NotExactError, ScopeError
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
@@ -107,14 +107,15 @@ class Planned:
 
     query: Query[Any]
     operator: str
-    route: str  # 'sqlite' or 'duckdb'
+    route: str  # 'sqlite', 'duckdb', or 'split' (fresh replicas in DuckDB, the rest on SQLite)
     schedule: str  # 'in order', 'pool', 'newest first, stop early', 'one statement', ...
-    fragments: list[Fragment] = field(default_factory=list)
+    fragments: list[Fragment] = field(default_factory=list)  # the SQLite chunks
     considered: int | Callable[[], int] = 0  # a callable counts when explain() asks
     duck_sql: str = ''
     duck_params: list[Any] = field(default_factory=list)
     predicate: Pred | None = None
-    routed: str = ''  # why a distributive aggregate went to DuckDB
+    routed: str = ''  # why a distributive aggregate went to DuckDB (whole, or split)
+    duck_chunks: int = 0  # on a split plan: the fresh replicas its DuckDB part reads
     run: Callable[[], list[Any]] = field(default=lambda: [], repr=False)
 
     def explain(self) -> str:
@@ -131,6 +132,13 @@ class Planned:
             total = self.considered() if callable(self.considered) else self.considered
             if self.operator == 'newest':
                 lines.append(f'chunks: walked newest first until the rows are found, of {total}')
+            elif self.route == 'split':
+                lines.append(f'routed: {self.routed}')
+                lines.append(
+                    f'chunks: {self.duck_chunks + len(self.fragments)} kept of {total}: '
+                    f'{self.duck_chunks} fresh replicas in DuckDB, {len(self.fragments)} on SQLite'
+                )
+                lines.append(f'duckdb partials: {self.duck_sql}')
             else:
                 lines.append(f'chunks: {len(self.fragments)} kept of {total}')
             if self.fragments:
@@ -351,6 +359,48 @@ def _routed(store: Store, query: Query[Any], refs: Sequence[Any]) -> str:
     return f'{rows} rows in {len(refs)} fresh replicas, over {bar}'
 
 
+def _split(store: Store, query: Query[Any], refs: Sequence[Any]) -> tuple[list, list, str]:
+    """The split plan's parts (fresh replicas for DuckDB, the rest for SQLite) and why, or
+    ([], [], '') to keep every chunk on SQLite.
+
+    The routing rule, applied to the plan's sealed chunks with fresh replicas: their recorded
+    rows over `duck_rows + duck_rows_per_chunk × fresh chunks`. Every other chunk (live, dirty,
+    a stale replica) stays on SQLite. A join stays on SQLite.
+    """
+    if store.duck_rows is None or query.joined is not None or not refs or refs[0] is None:
+        return [], [], ''
+    fresh = [ref for ref in refs if ref.fresh and ref.rows is not None]
+    rest = [ref for ref in refs if not (ref.fresh and ref.rows is not None)]
+    if not fresh or not rest:
+        return [], [], ''  # none to route, or all of them (the whole query: _routed)
+    rows = sum(ref.rows for ref in fresh)
+    bar = store.duck_rows + store.duck_rows_per_chunk * len(fresh)
+    if rows <= bar:
+        return [], [], ''
+    why = f'{rows} rows in {len(fresh)} fresh replicas, over {bar}; {len(rest)} chunks on SQLite'
+    return fresh, rest, why
+
+
+def _duck_partials(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> list[str]:
+    """One aggregate's partials in DuckDB, combinable with SQLite's (_partials, _combine)."""
+    c = col(agg.info) if agg.info is not None else None
+    match agg.kind:
+        case 'count' | 'min' | 'max':
+            return [_duck_agg(agg, col)]
+        case 'sum':
+            return [_duck_agg(agg, col)]  # fsum for floats, as SQLite compensates
+        case 'avg':
+            assert agg.info is not None
+            total = f'sum({c})' if agg.info.python is int else f'fsum({c})'
+            return [total, f'count({c})']
+    raise ValueError(f'{agg.kind} has no per-chunk part')
+
+
+def _as_sqlite(value: Any) -> Any:
+    """A DuckDB value as SQLite returns it for the same column: UUIDs as their 16 bytes."""
+    return value.bytes if isinstance(value, uuid.UUID) else value
+
+
 def _plan_sqlite(
     store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, *, route: bool = True
 ) -> Planned:
@@ -412,12 +462,44 @@ def _plan_sqlite(
         select = ', '.join(groups + partial_cols)
         group_by = f' GROUP BY {", ".join(groups)}' if groups else ''
         sql = f'SELECT {select} FROM {from_clause}{group_by}'
-        frags = fragments(sql, b.params)
+        fresh, rest, why = _split(store, query, chunk_refs()) if route else ([], [], '')
+        frags = (
+            [fragment(ref, sql, b.params) for ref in rest] if fresh else fragments(sql, b.params)
+        )
         ng = len(groups)
+        threads = ex.workers
+        duck_sql = ''
+        d: _Sql | None = None
+        engine_plan: SitePlan | None = None
+        if fresh:  # the DuckDB part: partials over the fresh replicas, the predicate in the view
+            d = _Sql(query, 'duckdb', quote(minfo.table), None)
+            dgroups = [d.col(g) for g in query.groups]
+            dcols = [p for _, agg in query.aggs for p in _duck_partials(agg, d.col)]
+            dgroup_by = f' GROUP BY {", ".join(dgroups)}' if dgroups else ''
+            duck_sql = (
+                f'SELECT {", ".join(dgroups + dcols)} FROM {d.from_clause(pred, filtered=False)}'
+                f'{dgroup_by}'
+            )
+            engine_plan = planned['engine']
+
+        def duck_parts() -> list[list[Any]]:
+            """The fresh replicas' partials, before the SQLite part: one after the other, so
+            the threads of both stay within `workers`."""
+            if d is None or engine_plan is None:
+                return []
+            site = store.engine.site
+            with DuckSession(
+                site, [replace(engine_plan, chunks=fresh)], threads=threads
+            ) as session:
+                found = session.execute(duck_sql, d.params or None).fetchall()
+            return [[_as_sqlite(v) for v in row] for row in found]
 
         def run_agg() -> list[Any]:
             try:
-                parts = ex.partials(frags)
+                parts = [duck_parts()] if fresh else []
+                parts += ex.partials(frags)
+            except NotExactError:  # the predicate has no exact DuckDB form: SQLite for all
+                parts = ex.partials(fragments(sql, b.params))
             except sqlite3.OperationalError as error:
                 if 'integer overflow' not in str(error):
                     raise
@@ -444,9 +526,16 @@ def _plan_sqlite(
             names = query.row.__struct_fields__  # type: ignore[attr-defined]
             return [query.row(**{n: v[n] for n in names}) for v in out_rows]
 
+        schedule = f'pool of {ex.workers}' if ex.parallel(frags) else 'in order'
+        if fresh:
+            return Planned(
+                query, 'group' if groups else 'aggregate', 'split',
+                f'one DuckDB statement over {len(fresh)} fresh replicas ({threads} threads), '
+                f'then {len(frags)} chunks on SQLite, {schedule}', frags, considered,
+                duck_sql=duck_sql, predicate=pred, routed=why, duck_chunks=len(fresh), run=run_agg,
+            )  # fmt: skip
         return Planned(
-            query, 'group' if groups else 'aggregate', 'sqlite',
-            f'pool of {ex.workers}' if ex.parallel(frags) else 'in order', frags,
+            query, 'group' if groups else 'aggregate', 'sqlite', schedule, frags,
             considered, predicate=pred, run=run_agg,
         )  # fmt: skip
 

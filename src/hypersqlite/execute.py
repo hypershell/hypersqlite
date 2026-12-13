@@ -117,14 +117,21 @@ class Executor:
         None when the file does not exist: a chunk the catalog holds before its first row has
         no file yet, and no rows. A missing file is not remembered, as it may appear.
         """
+        return self._connect(path, index, keep=True)[0]
+
+    def _connect(
+        self, path: Path, index: Path | None, *, keep: bool
+    ) -> tuple[sqlite3.Connection | None, bool]:
+        """A held connection, or a new one: held when `keep` (the least recently used one past
+        the bound closes), else transient (True: the caller closes it)."""
         entries = self._entries()
         key = (path, index)
         conn = entries.get(key)
         if conn is not None:
             entries.move_to_end(key)
-            return conn
+            return conn, False
         if not path.exists():
-            return None
+            return None, False
         conn = sqlite3.connect(
             chunk_uri(path, 'ro'), uri=True, isolation_level=None, check_same_thread=False
         )
@@ -135,32 +142,47 @@ class Executor:
         except BaseException:
             conn.close()
             raise
+        if not keep:
+            return conn, True
         entries[key] = conn
         while len(entries) > self.connections:
             entries.popitem(last=False)[1].close()
-        return conn
+        return conn, False
 
-    def fetch(self, fragment: Fragment) -> list[Any]:
-        """Run one fragment in the calling thread."""
-        conn = self.connection(fragment.path, fragment.index)
-        rows = [] if conn is None else conn.execute(fragment.sql, fragment.params).fetchall()
+    def fetch(self, fragment: Fragment, *, keep: bool = True) -> list[Any]:
+        """Run one fragment in the calling thread. `keep=False`: a connection not already held
+        is opened for this fragment only, and the held ones are left as they are."""
+        conn, transient = self._connect(fragment.path, fragment.index, keep=keep)
+        try:
+            rows = [] if conn is None else conn.execute(fragment.sql, fragment.params).fetchall()
+        finally:
+            if transient and conn is not None:
+                conn.close()
         with self._lock:
             self.fragments_run += 1
         return fragment.decode(rows) if fragment.decode is not None else rows
 
     # -- schedules
+    #
+    # A schedule holds connections for its first `connections` fragments only, and reads the
+    # rest through transient ones. Holding them all would evict, in a plan larger than the
+    # bound, every connection just before its next use: each run would reopen every chunk
+    # (E21: 5 times slower at 64 chunks of 1,000 rows).
+
+    def _keep(self, i: int) -> bool:
+        return i < self.connections
 
     def each(self, fragments: Iterable[Fragment]) -> list[list[Any]]:
         """Every fragment in the calling thread, in order."""
-        return [self.fetch(f) for f in fragments]
+        return [self.fetch(f, keep=self._keep(i)) for i, f in enumerate(fragments)]
 
     def until(self, fragments: Iterable[Fragment], limit: int) -> list[Any]:
         """Rows from fragments in order, in the calling thread, until `limit` rows are held."""
         out: list[Any] = []
-        for fragment in fragments:
+        for i, fragment in enumerate(fragments):
             if len(out) >= limit:
                 break
-            out += self.fetch(fragment)
+            out += self.fetch(fragment, keep=self._keep(i))
         return out[:limit]
 
     def parallel(self, fragments: Sequence[Fragment]) -> bool:
@@ -182,12 +204,13 @@ class Executor:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(self.workers, thread_name_prefix='hsq-partial')
             pool = self._pool
-        return list(pool.map(self.fetch, fragments))
+        keep = [self._keep(i) for i in range(len(fragments))]
+        return list(pool.map(lambda f, k: self.fetch(f, keep=k), fragments, keep))
 
     def first(self, fragments: Iterable[Fragment]) -> Any | None:
         """The first row found, reading fragments in the order given."""
-        for fragment in fragments:
-            rows = self.fetch(fragment)
+        for i, fragment in enumerate(fragments):
+            rows = self.fetch(fragment, keep=self._keep(i))
             if rows:
                 return rows[0]
         return None
@@ -208,12 +231,12 @@ class Executor:
         if n <= 0:
             return []
         best: list[tuple[bytes, int, Any]] = []
-        for fragment in fragments:
+        for i, fragment in enumerate(fragments):
             if len(best) >= n and fragment.reach is not None and fragment.reach <= best[0][0]:
                 break  # no chunk from here on holds a key newer than the n-th row held
             if len(best) >= n and fragment.upper is not None and fragment.upper < best[0][0]:
                 continue  # nothing in this chunk is newer than the n-th row held
-            for row in self.fetch(fragment):
+            for row in self.fetch(fragment, keep=self._keep(i)):
                 found = key(row)
                 if len(best) < n:
                     heapq.heappush(best, (found, len(best), row))

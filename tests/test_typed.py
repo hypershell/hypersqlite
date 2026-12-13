@@ -99,9 +99,9 @@ def test_only_partial_aggregates_use_the_pool(world: World) -> None:
     seen: set[str] = set()
     fetch = db.executor.fetch
 
-    def recording(fragment):  # type: ignore[no-untyped-def]
+    def recording(fragment, **kwargs):  # type: ignore[no-untyped-def]
         seen.add(threading.current_thread().name)
-        return fetch(fragment)
+        return fetch(fragment, **kwargs)
 
     db.executor.fetch = recording  # type: ignore[method-assign]
     db.executor.parallel_rows = 10  # the world's chunks hold 40 rows each
@@ -230,6 +230,9 @@ def test_read_connections_are_bounded_and_close_with_their_thread(tmp_path: Path
         db.engine.maintain()
         assert len(db.all(Task.where())) == 5
         assert db.executor.open_connections() == 2
+        held = list(db.executor._entries().values())
+        assert len(db.all(Task.where())) == 5  # a plan past the bound reopens nothing held
+        assert list(db.executor._entries().values()) == held
 
         def read() -> None:
             db.all(Task.where())

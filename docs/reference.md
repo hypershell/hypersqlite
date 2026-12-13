@@ -112,7 +112,7 @@ Store(
     workers=4,
     parallel_rows=10_000,
     duck_rows=250_000,
-    duck_rows_per_chunk=4_000,
+    duck_rows_per_chunk=0,
     connections=64,
     test_mode=None,
 )

@@ -139,9 +139,11 @@ checked when `into` is called. Without it, aggregate rows are dicts.
 4. **Route.** `median`, `count_distinct` and `quantile` have no per-chunk part: the whole query
    runs in DuckDB over the chunks' Parquet replicas. A distributive aggregate runs there too
    when every chunk it keeps is sealed with a fresh replica and they hold more than `duck_rows +
-   duck_rows_per_chunk × chunks` rows (by default 250,000 + 4,000 a chunk): DuckDB costs about
-   13 ms to start and a few nanoseconds a row, SQLite a fraction of a microsecond a row (E20,
-   E21). A plan that keeps a live chunk stays on SQLite. An integer sum that overflows in one
+   duck_rows_per_chunk × chunks` rows (by default 250,000, and nothing a chunk): DuckDB costs
+   about 13 ms to start and a few nanoseconds a row, SQLite a fraction of a microsecond a row
+   (E20, E21). A plan that keeps a live chunk stays on SQLite, and every plan keeps a table's
+   active chunk (its rows have no recorded bounds yet), so for now a distributive aggregate
+   takes this route only on a table with no live chunk. An integer sum that overflows in one
    chunk's partial runs again in DuckDB, whose sum is exact. DuckDB runs with at most `workers`
    threads. `db.all(query, engine='duckdb')` forces that route, `engine='sqlite'` keeps a
    distributive aggregate off it.
@@ -149,8 +151,10 @@ checked when `into` is called. Without it, aggregate rows are dicts.
 `db.explain(query)` shows the route, the schedule, the predicate and the chunks kept.
 
 Each thread keeps at most `connections` read connections to chunk files (64 by default), the
-least recently used closed first, and they close when the thread ends. A `get` costs about
-0.1 ms on a chunk whose connection is open and about 0.45 ms on one that is not (E20).
+least recently used closed first, and they close when the thread ends. A query holds them for
+the first `connections` chunks it reads and opens the rest for one read each, so a query over
+more chunks than that never closes a connection just before its next use (E21). A `get` costs
+about 0.1 ms on a chunk whose connection is open and about 0.45 ms on one that is not (E20).
 
 ## The rules that keep answers the same everywhere
 

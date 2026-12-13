@@ -91,10 +91,13 @@ def test_a_key_lookup_searches_and_never_scans(site: Site, many: list[list[bytes
 
 
 def test_overlapping_ranges_are_found(site: Site, many: list[list[bytes]]) -> None:
-    # A raw write puts an old key into a newer sealed chunk: their key ranges now overlap.
+    # A raw write puts an old key into a newer sealed chunk: their key ranges now overlap. The
+    # stray key lies just above the old chunk's least key, so inside its range (a chunk's five
+    # keys share a millisecond, in random order: any one of them may be its greatest).
     newer = kept(site, Col('id') == many[30][0])[0]
-    old_key = uuid.UUID(bytes=many[2][0])
+    old_key = uuid.UUID(bytes=min(many[2]))
     stray = uuid.UUID(int=old_key.int + 1).bytes
+    assert stray < max(many[2])
     with site.write_chunk('events', newer) as conn:
         conn.execute('INSERT INTO events (id, x, y, z) VALUES (?, 2, ?, 0.0)', (stray, '2'))
     assert reach_holds(site)

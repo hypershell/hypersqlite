@@ -38,8 +38,9 @@ from hypersqlite.query import Query
 
 __all__ = ['Store', 'SetReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
 
-DUCK_ROWS = 250_000  # the routing rule's fixed part (E20, E21)
-DUCK_ROWS_PER_CHUNK = 4_000  # and its part per chunk kept
+DUCK_ROWS = 250_000  # the routing rule's fixed part (E21)
+DUCK_ROWS_PER_CHUNK = 0  # and its part per chunk kept (E21: past the connection bound, a SQLite
+# chunk costs as much as a DuckDB file, so the two per-chunk costs cancel)
 
 
 @dataclass

@@ -425,25 +425,26 @@ async def stream_rows(
 
 # ---------------------------------------------------------------- bodies
 
-_BODIES: dict[tuple[type, str], type] = {}
+_BODIES: dict[tuple[type, str, frozenset[str]], type] = {}
 
 
-def _body_type(model: type, kind: str) -> type:
-    """A Struct for a request body: every column but the key (POST on a hyper model: the key
-    too is left out; it is minted), each optional, unknown fields refused."""
-    found = _BODIES.get((model, kind))
+def _body_type(model: type, kind: str, named: frozenset[str]) -> type:
+    """A Struct for a request body: the columns the role may name (those it reads, and on POST
+    those it may give), without the key on PATCH or on a hyper model's POST (it is minted), each
+    optional, unknown fields refused. A column the role cannot see is unknown, as in a search."""
+    found = _BODIES.get((model, kind, named))
     if found is None:
         info = info_of(model)
         fields = []
         for name, col in info.columns.items():
-            if col.key and (kind == 'patch' or info.hyper):
+            if name not in named or (col.key and (kind == 'patch' or info.hyper)):
                 continue
             base: Any = col.python | None if col.nullable else col.python
             fields.append((name, base | msgspec.UnsetType, msgspec.UNSET))
         found = msgspec.defstruct(
             f'{model.__name__}{kind.title()}', fields, kw_only=True, forbid_unknown_fields=True
         )
-        _BODIES[(model, kind)] = found
+        _BODIES[(model, kind, named)] = found
     return found
 
 
@@ -455,8 +456,16 @@ def _given(value: msgspec.Struct) -> dict[str, Any]:
     }
 
 
-def _decode(model: type, kind: str, body: bytes) -> Any:
-    kind_type: Any = _body_type(model, kind)
+def _named(view: RoleStore, model: type, kind: str) -> frozenset[str]:
+    """The columns a role may name in a body: those it reads, and on POST those it may give."""
+    named = set(view.readable(model))
+    if kind == 'post':
+        named |= {c.info.name for c in view.see(model).insert}
+    return frozenset(named)
+
+
+def _decode(model: type, kind: str, body: bytes, named: frozenset[str]) -> Any:
+    kind_type: Any = _body_type(model, kind, named)
     try:
         if kind == 'post' and body.lstrip().startswith(b'['):
             many: Any = msgspec.json.decode(body, type=types.GenericAlias(list, (kind_type,)))
@@ -517,6 +526,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
         request: Request[Any, Any, Any], key: Annotated[str, PathParameter()]
     ) -> Response[bytes]:
         view = await gate.aview(request)
+        view.see(model)
         row = await asyncio.to_thread(view.get, model, _key(model, key))
         if row is None:
             raise NotFoundException(f'no {model.__name__} {key}')
@@ -526,7 +536,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
     async def create(request: Request[Any, Any, Any]) -> Response[bytes]:
         view = await gate.aview(request)
         view.see(model)
-        data = _decode(model, 'post', await request.body())
+        data = _decode(model, 'post', await request.body(), _named(view, model, 'post'))
         call = view.insert_many if isinstance(data, list) else view.insert
         made = await asyncio.to_thread(_refused, call, model, data)
         return _one(request, made, status=201)
@@ -537,7 +547,7 @@ def _model_routes(gate: Gate, model: type) -> list[HTTPRouteHandler]:
     ) -> Response[bytes]:
         view = await gate.aview(request)
         view.see(model)
-        values = _decode(model, 'patch', await request.body())
+        values = _decode(model, 'patch', await request.body(), _named(view, model, 'patch'))
         if not values:
             raise ValidationException('name at least one column to set')
         row = await asyncio.to_thread(_refused, view.set, model, _key(model, key), **values)

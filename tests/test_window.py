@@ -24,7 +24,7 @@ import jwt
 import pytest
 from litestar import Litestar
 from litestar.testing import TestClient
-from world import Task, World, build
+from world import HOSTS, Clock, Host, Task, World, build
 
 from hypersqlite.expr import count
 from hypersqlite.expr import sum as total
@@ -40,6 +40,7 @@ from hypersqlite.roles import (
     Who,
 )
 from hypersqlite.server import Auth, router
+from hypersqlite.store import Store
 
 ISSUER, AUDIENCE, ME = 'tasks', 'tasks-api', 'ada'
 SECRET = 'a-test-secret-long-enough-for-hs256-0123456789'  # tests only
@@ -313,3 +314,92 @@ def test_a_key_only_scope_plan_shows_no_key(world: World) -> None:
     assert role.all(Task.where().agg(n=count()))[0]['n'] == keys.index(upper) + 1 + sum(
         r.rows or 0 for r in refs[:2]
     )
+
+
+# -- what a review found
+
+
+def _two_worlds(tmp: Path, hidden: bool) -> Store:
+    """Five hours of ada's rows; with `hidden`, one more row of grace's in the second hour."""
+    clock = Clock()
+    db = Store(tmp / ('hidden' if hidden else 'plain') / 'site', Host, Task, clock=clock)
+    db.insert_many(HOSTS)
+    for hour in range(5):
+        for i in range(10):
+            db.insert(Task(owner=ME, status='completed', duration=1.0))
+            if hidden and hour == 1 and i == 3:
+                db.insert(Task(owner='grace', status='zzz-secret', duration=9.0))
+            clock.advance(minutes=6)
+    db.engine.maintain()
+    db.roles = Roles(owner=Role({Task: See(where=mine, update={Task.duration})}))
+    return db
+
+
+def test_set_where_reports_and_touches_only_chunks_with_its_rows(tmp_path: Path) -> None:
+    reports, versions = [], []
+    for hidden in (False, True):
+        db = _two_worlds(tmp_path, hidden)
+        try:
+            site = db.engine.site
+            before = {r.id: site._chunk_row('task', r.id) for r in site.plan('task').chunks}
+            role = db.as_role('owner', Who(iss=ISSUER, sub=ME))
+            found = role.set_where(Task.where(Task.status == 'zzz-secret'), duration=2.0)
+            reports.append((found.rows, len(found.chunks), found.failed))
+            after = {r.id: site._chunk_row('task', r.id) for r in site.plan('task').chunks}
+            versions.append(before == after)
+        finally:
+            db.close()
+    assert reports[0] == reports[1] == (0, 0, {})  # no row of its own: nothing, either way
+    assert versions == [True, True]  # no chunk written, so no replica goes stale
+
+
+def test_explain_shows_no_total(world: World) -> None:
+    for name in ('owner', 'recent'):
+        world.db.members.add(ISSUER, ME, name)
+    for role in (
+        view(world, 'owner'),
+        RoleStore(
+            world.db, 'r', Role({Task: See(where=Task.id.since('2h'))}), Who(iss=ISSUER, sub=ME)
+        ),
+    ):
+        shown = role.explain(Task.where())
+        assert ' of ' not in shown, shown
+
+
+def test_a_body_names_only_columns_the_role_may_name(world: World) -> None:
+    roles = Roles(
+        clerk=Role(
+            {Task: See(where=mine, columns={Task.status, Task.duration}, update={Task.duration})}
+        )
+    )
+    world.db.members.add(ISSUER, ME, 'clerk')
+    auth = Auth(audience=AUDIENCE, issuer=ISSUER, secret=SECRET)
+    app = Litestar(route_handlers=[router(world.db, roles, auth=auth)])
+    mine_key = world.db.all(Task.where(Task.owner == ME).limit(1))[0].id
+    with TestClient(app) as client:
+        head = _token('clerk')
+        for hidden, unknown in (('owner', 'nosuch'), ('exit_code', 'nosuch')):
+            for body in ({hidden: 'x'}, {hidden: 5}):
+                a = client.patch(f'/task/{mine_key}', json=body, headers=head)
+                b = client.patch(f'/task/{mine_key}', json={unknown: body[hidden]}, headers=head)
+                assert a.status_code == b.status_code == 400
+                assert a.text.replace(hidden, unknown) == b.text  # as if no such column
+        assert (
+            client.patch(f'/task/{mine_key}', json={'status': 'x'}, headers=head).status_code == 403
+        )
+        assert (
+            client.patch(f'/task/{mine_key}', json={'duration': 3.0}, headers=head).status_code
+            == 200
+        )
+
+
+def test_a_model_the_role_does_not_see_is_403_whatever_the_key(world: World) -> None:
+    world.db.members.add(ISSUER, ME, 'hosts')
+    roles = Roles(owner=ROLES['owner'], hosts=Role({Host: See()}))
+    auth = Auth(audience=AUDIENCE, issuer=ISSUER, secret=SECRET)
+    app = Litestar(route_handlers=[router(world.db, roles, auth=auth)])
+    some = world.db.all(Task.where().limit(1))[0].id
+    with TestClient(app) as client:
+        head = _token('hosts')
+        for key in (str(some), 'not-a-key'):
+            assert client.get(f'/task/{key}', headers=head).status_code == 403

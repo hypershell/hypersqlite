@@ -93,7 +93,7 @@ to it.
 `See()` alone is every row and column, read only.
 
 **Hidden columns** leave the caller's grammar. A role cannot filter, sort, group or aggregate
-on a column it does not read, or name it in `into()`. Its rows come back as the role's
+on a column it does not read, or name it in `into()` or in a request body. Its rows come back as the role's
 projection of the model: a Struct named `TaskView`, with only the columns the role reads. When
 the role reads every column, its rows are the model itself.
 
@@ -137,8 +137,9 @@ of its scope holds rows it cannot see. `explain()` shows the same.
 What such a role can still learn:
 
 - the millisecond of a chunk's first and last row, where its time window's count changes;
-- roughly how many rows or bytes a time window holds in all, from the `rows=` and `bytes=`
-  budgets;
+- how many rows a time window holds in all, hidden ones included, from the `rows=` budget. The
+  count is exact, a live chunk's too, so watching it shows other callers' inserts as they land;
+  the `bytes=` budget gives the window's size on disk the same way;
 - that a narrow query is refused where an exact count would pass it;
 - from an aggregate, the window's row count (it sets the route) and whether the window's
   replicas are fresh; DuckDB may run where the plan keeps only a few chunks, costing a few
@@ -146,7 +147,8 @@ What such a role can still learn:
 - that a chunk outside the window was written since it was sealed: a chunk with changes not yet
   sealed again is always kept, so it is counted wherever it is;
 - how long a query takes, which depends on every row it reads;
-- for an ordinary table, its whole row count, which a budget on it counts.
+- for an ordinary table, its whole row count, which a budget on it counts, and the size of
+  index.db, which its `bytes=` counts (every ordinary table's and the membership table's).
 
 A role whose scope reads only the key keeps the exact count. Through it, it can learn the bounds
 of a `Stat` column over a chunk that straddles its scope's edge, hidden rows included, and
@@ -207,13 +209,15 @@ JSON, or MessagePack on request.
 - **401:** no bearer token, or one that fails verification (signature, expiry, audience,
   issuer).
 - **403:** no membership, a role not held, a model the role does not see, a write the role
-  may not make (a column it may not give, the key included), a value outside its scope, or a
+  may not make (a column it reads but may not give or set), a value outside its scope, or a
   budget exceeded. A budget's 403 names the count it refused. For a role whose scope reads a
   column other than the key, that is the time window's count.
 - **409:** an insert whose key is taken (`conflict: a row with this key exists`). Only a role
   that may give the key meets one: one with no scope, or a scope on the key alone, which hides
   no row with a key it may give. A role whose scope reads any other column has its keys minted.
-- **400:** a filter, body or `X-Role` the grammar refuses, or a role that must be named.
+- **400:** a filter, body or `X-Role` the grammar refuses, or a role that must be named. A body
+  names only columns the role reads, and on POST those it may give: any other column, a hyper
+  model's key included, is an unknown field, as a column that does not exist is.
 
 **The active role** is named by the `X-Role` header. Without it, the caller gets the roles'
 default if they hold it, else the one role they hold; holding several and no default, they

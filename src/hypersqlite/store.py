@@ -536,10 +536,10 @@ class Store:
         """Set columns on every row a query matches: one transaction per chunk, one after
         another, in the calling thread.
 
-        The first failure stops the call: the chunks before it stay committed and the report
-        says which. Assignments are constants, so the same call again changes only the rows
-        not yet changed and finishes the job. On a scoped store only rows in scope change, and
-        a column the scope reads cannot be set.
+        A chunk with no row to set is not touched. The first failure stops the call: the chunks
+        before it stay committed and the report says which. Assignments are constants, so the
+        same call again changes only the rows not yet changed and finishes the job. On a scoped
+        store only rows in scope change, and a column the scope reads cannot be set.
         """
         model = query.model
         info = info_of(model)
@@ -551,11 +551,21 @@ class Store:
         planned = self.plan(query)
         where, wparams = row_sql(planned.predicate, key=info.key)
         sets = ', '.join(f'{quote(a.info.name)} = ?' for a in changes)
-        sql = f'UPDATE {quote(info.table)} SET {sets} WHERE {where}'
+        name = quote(info.table)
+        sql = f'UPDATE {name} SET {sets} WHERE {where}'
         params = [*[encode(a.info, a.value) for a in changes], *wparams]
         report = WriteReport()
         for fragment in planned.fragments:
             chunk = fragment.chunk
+            if chunk is not None:
+                probe = replace(
+                    fragment,
+                    sql=f'SELECT 1 FROM {name} WHERE {where} LIMIT 1',
+                    params=tuple(wparams),
+                    decode=None,
+                )
+                if not self.executor.fetch(probe):
+                    continue  # nothing to set: the chunk and its replica are left alone
             try:
                 if chunk is None:
                     with self._ordinary() as conn:

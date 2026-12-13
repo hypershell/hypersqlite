@@ -395,7 +395,7 @@ class RoleStore:
             found = store.engine.site.index.execute(f'SELECT count(*) FROM "{info.table}"')
             path = store.engine.site.path / 'index.db'
             size = path.stat().st_size if path.exists() else 0
-            return Counted(1, found.fetchone()[0], size, 1)
+            return Counted(1, found.fetchone()[0], size)
         pred = planner._scoped(store, query)
         if self._windowed(query.model):
             pred = window(pred, info.key)
@@ -405,7 +405,6 @@ class RoleStore:
             len(refs),
             rows=lambda: sum(r.rows if r.rows is not None else _live_rows(r.path) for r in refs),
             bytes=lambda: sum(r.path.stat().st_size for r in refs if r.path.exists()),
-            considered=lambda: found_plan.considered,
         )
 
     def _budget(self, query: Query[Any]) -> None:
@@ -574,7 +573,6 @@ class Counted:
     chunks: int
     rows: int | Callable[[], int]
     bytes: int | Callable[[], int]
-    considered: int | Callable[[], int]
 
     def value(self, name: str) -> int:
         found: int | Callable[[], int] = getattr(self, name)
@@ -596,14 +594,13 @@ class RolePlan:
     windowed: bool = False
 
     def explain(self) -> str:
-        total = self.counted.value('considered')
+        # no total: the chunks wholly outside a scope on the key would show in it
         if self.windowed:
             counted = (
-                f'window: {self.counted.chunks} of {total} chunks, by the bounds on the key '
-                'to the millisecond'
+                f'window: {self.counted.chunks} chunks, by the bounds on the key to the millisecond'
             )
         else:
-            counted = f'chunks: {self.counted.chunks} kept of {total}'
+            counted = f'chunks: {self.counted.chunks} kept'
         return '\n'.join(
             [
                 f'query: {self.operator} on {self.query.model.__name__}',

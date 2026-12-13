@@ -149,7 +149,7 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]` |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
 | `db.set_many(Model, {key: values, ...})` | a `WriteReport`; `values` is a mapping or a list of `.to()` assignments. Every row is checked and every key found before the first write; one transaction on an ordinary table, one per chunk on a hyper table, in order, stopping at the first failure |
-| `db.set_where(query, *assigns, **values)` | a `WriteReport`: one transaction per chunk, in order; stops at the first failure |
+| `db.set_where(query, *assigns, **values)` | a `WriteReport`: one transaction per chunk with a row to set, in order (a chunk with none is not touched); stops at the first failure |
 | `db.delete(Model, key)` | True when a row went, False when no row has the key |
 | `db.delete_many(Model, keys)` | a `WriteReport`, as `set_many` |
 | `db.delete_where(query, *, all=False)` | a `WriteReport`: the rows a plain `where()` query matches, one transaction per chunk, in order; a chunk with no match is not touched. No condition needs `all=True` |

@@ -67,7 +67,9 @@ __all__ = [
     'BudgetError',
     'Members',
     'RoleStore',
+    'RolePlan',
     'projection',
+    'window',
 ]
 
 

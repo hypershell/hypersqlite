@@ -89,7 +89,8 @@ class IdMinter:
     Two ids minted in the same millisecond of the clock come out in order, as stdlib uuid7()
     does: a fresh draw not above the last id is replaced by one a random step above it
     (`id_step`), never the very next id. A clock that moves back (an injected clock in a test)
-    is followed, not overridden.
+    is followed, not overridden. The clock is read under the lock, so a draw is never compared
+    with an id minted after it.
     """
 
     def __init__(self, clock: Callable[[], datetime]) -> None:
@@ -99,12 +100,17 @@ class IdMinter:
         self._lock = threading.Lock()
 
     def __call__(self) -> uuid.UUID:
-        fresh = new_id(self.clock())
-        millis = _split(fresh)[0]
         with self._lock:
+            fresh = new_id(self.clock())
+            millis = _split(fresh)[0]
             last = self._last
-            # the same millisecond of the clock: the last id may have carried past it
-            if last is not None and millis == self._millis and fresh.int <= last.int:
+            # the clock has not moved back: the last id may have carried past its millisecond
+            if (
+                last is not None
+                and self._millis is not None
+                and millis >= self._millis
+                and fresh.int <= last.int
+            ):
                 fresh = id_step(last)
             self._last, self._millis = fresh, millis
         return fresh

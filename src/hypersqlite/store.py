@@ -43,7 +43,7 @@ from hypersqlite.catalog import immediate, quote
 from hypersqlite.errors import ScopeError, TransactionError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where, resolve
-from hypersqlite.ids import datetime_text, new_id
+from hypersqlite.ids import datetime_text
 from hypersqlite.model import MINT, ColumnInfo, ModelInfo, info_of
 from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import And, Pred, row_sql
@@ -423,7 +423,7 @@ class Store:
         for row in batch:
             values = dict(zip(info.columns, msgspec.structs.astuple(row), strict=True))
             if not info.hyper and info.minted and values[info.key] == MINT:
-                values[info.key] = new_id(self.engine.clock())  # an ordinary table's minted key
+                values[info.key] = self.engine.new_id()  # an ordinary table's minted key, in order
             values = self._prepare(model, values)
             stored = {c.name: encode(c, values[c.name]) for c in cols}
             if info.hyper and values['id'] == MINT:
@@ -490,7 +490,7 @@ class Store:
             else:
                 raise ScopeError(f'{column.qualname}={values[name]!r} is out of scope ({scope})')
         if info.hyper and values[info.key] == MINT and info.key in columns(scope):
-            values[info.key] = new_id(self.engine.clock())  # minted here, to check the scope
+            values[info.key] = self.engine.new_id()  # minted here, to check the scope, in order
         if not holds(scope, values):
             raise ScopeError(f'{model.__name__} row is out of scope ({scope})')
         return values

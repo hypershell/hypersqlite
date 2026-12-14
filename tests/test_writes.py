@@ -171,6 +171,22 @@ def test_a_hyper_row_never_gives_its_id(world: World) -> None:
     ) == [near]
 
 
+def test_a_scope_on_the_key_mints_through_the_minter(world: World) -> None:
+    """A store or role whose scope reads the key mints a row's id before the scope is checked:
+    through the engine's minter, so ids minted in one millisecond still come out in order."""
+    db = world.db
+    db.roles = Roles(
+        recent=Role({Task: See(where=Task.id.since('3h'), insert={Task.owner, Task.status})})
+    )
+    stores: list[Any] = [
+        db.scoped(Task.id.since('3h')),
+        db.as_role('recent', Who(iss='tasks', sub='ada')),
+    ]
+    for store in stores:  # the clock stands still: every id in one millisecond
+        made = [store.insert(Task, {'owner': 'ada', 'status': 'q'}).id for _ in range(50)]
+        assert made == sorted(made)
+
+
 # ---------------------------------------------------------------- set_many and the deletes
 
 

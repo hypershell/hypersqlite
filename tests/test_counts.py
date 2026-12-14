@@ -133,7 +133,8 @@ def test_a_chunk_under_a_write_is_counted_by_its_recorded_bounds(world: World, n
     assert whole == {t.id for t in role.all(Task.where())}
 
 
-def test_a_chunk_under_a_write_keeps_its_route(world: World) -> None:
+@pytest.mark.parametrize('name', ['owner', 'since'])
+def test_a_chunk_under_a_write_keeps_its_route(world: World, name: str) -> None:
     """A role's route is picked from the counted chunks: one under a write outside the window
     does not move it."""
     from hypersqlite.planner import counted_refs
@@ -143,7 +144,7 @@ def test_a_chunk_under_a_write_keeps_its_route(world: World) -> None:
         pytest.skip('test mode keeps every chunk')
     site = world.db.engine.site
     sealed = [ref for ref in site.plan('task', None).chunks if ref.state == 'sealed']
-    role = view(world, 'owner')
+    role = view(world, name)
     store = role._store
     query = Task.where(Task.id >= uuid.UUID(bytes=sealed[-1].key_min or b''))
     pred = store.plan(role._check(query)).predicate

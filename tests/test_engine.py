@@ -6,7 +6,7 @@ and bounds tightened when a rewritten chunk's replica is built."""
 
 import threading
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import START, Clock, insert, tracking
@@ -63,6 +63,29 @@ def test_minter_stays_in_order_after_a_carry(clock: Clock) -> None:
     mint._last = full  # the last id took every random bit of the clock's millisecond
     a, b = mint(), mint()
     assert full < a < b
+
+
+def test_minter_steps_past_a_carried_id_at_the_next_millisecond(clock: Clock) -> None:
+    mint = IdMinter(clock)
+    mint()
+    clock.now += timedelta(milliseconds=1)
+    top = uuid.UUID(int=id_floor(clock()).int | (0xFFF << 64) | ((1 << 62) - 1))
+    mint._last = top  # carried into the clock's next millisecond, every random bit taken
+    assert mint() > top
+
+
+def test_minter_reads_the_clock_under_its_lock() -> None:
+    """A draw read before the lock could land after an id minted at a later millisecond, and
+    reset the millisecond the next draw is compared with."""
+    held: list[bool] = []
+
+    def clock() -> datetime:
+        held.append(mint._lock.locked())
+        return datetime(2026, 3, 2, 8, 0, tzinfo=UTC)
+
+    mint = IdMinter(clock)
+    mint(), mint()
+    assert held == [True, True]
 
 
 def test_minter_is_monotonic_across_threads(clock: Clock) -> None:

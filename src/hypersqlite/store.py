@@ -379,7 +379,8 @@ class Store:
         `insert(Task, {...})` (or any Struct with the fields named) builds the row: a column left
         out takes the scope's equality on it, else the model's default. A key left as MINT (a
         Hyper row's id, or an ordinary table's `Key[UUID] = MINT`) gets one minted, and the row
-        comes back with it. Many rows: `insert_many`.
+        comes back with it. A Hyper row's id is always minted: a row that gives one raises
+        TypeError, and a batch with one such row is refused whole. Many rows: `insert_many`.
         """
         if isinstance(row, type):
             return self._insert([self._build(row, _one(row, data))])[0]
@@ -411,6 +412,11 @@ class Store:
             raise TypeError('insert_many() takes rows of one model per call')
         self._writing(model)
         info = info_of(model)
+        if info.hyper and any(row.id != MINT for row in batch):  # before anything is written
+            raise TypeError(
+                f'{model.__name__} is a hyper table: its id is always minted, so a row cannot '
+                'give one (leave id out)'
+            )
         cols = list(info.columns.values())
         mappings = []
         out = []

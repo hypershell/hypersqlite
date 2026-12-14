@@ -9,8 +9,8 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import closing
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -20,7 +20,7 @@ from world import HOSTS, Host, Task, World, build, oracle_insert
 from hypersqlite import MINT, count
 from hypersqlite import sum as total_of
 from hypersqlite.chunk import chunk_uri
-from hypersqlite.errors import IdRangeError, ScopeError
+from hypersqlite.errors import ScopeError
 from hypersqlite.ids import new_id
 from hypersqlite.roles import Role, Roles, See, Who
 
@@ -70,9 +70,10 @@ def test_insert_many_is_one_transaction_and_keeps_order(world: World) -> None:
     )
     assert [b.owner for b in built] == ['grace', 'alan']
     oracle_insert(world.oracle, built)
-    far = new_id(datetime(2001, 1, 1, tzinfo=UTC))  # far outside the id tolerance: refused
-    with pytest.raises(IdRangeError):
-        db.insert_many([Task(owner='ada', status='queued'), Task(id=far, owner='ada', status='x')])
+    with pytest.raises(TypeError, match='its id is always minted'):
+        db.insert_many(
+            [Task(owner='ada', status='queued'), Task(id=new_id(), owner='ada', status='x')]
+        )
     assert len(db.all(Task.where())) == before + 5 == _count(world, 'task')  # nothing kept
     with pytest.raises(TypeError, match='one row: insert'):
         db.insert_many(Task(owner='ada', status='queued'))  # type: ignore[call-overload]
@@ -109,6 +110,65 @@ def test_insert_many_on_a_scoped_store_a_role_and_awaited(world: World) -> None:
         assert one.owner == 'alan' and len(many) == 2
 
     asyncio.run(awaited())
+
+
+def test_a_hyper_row_never_gives_its_id(world: World) -> None:
+    """The store, a scoped store, a role and the awaitable store refuse a given id on a hyper
+    row before anything is written, and a batch with one whole; the engine keeps its tolerance."""
+    db = world.db
+    db.roles = Roles(
+        owner=Role({Task: See(where=lambda who: Task.owner == who.sub, insert={Task.status})}),
+        # a scope on the key alone may be granted the key: the store refuses it all the same
+        recent=Role(
+            {Task: See(where=Task.id.since('3h'), insert={Task.id, Task.owner, Task.status})}
+        ),
+    )
+    taken = db.all(Task.where().limit(1))[0].id
+    offered = [new_id(world.clock()), taken]  # a fresh id, and one a row already holds
+    before = _count(world, 'task')
+    stores: list[Any] = [db, db.scoped(Task.owner == 'ada')]
+    for store in stores:
+        for key in offered:
+            with pytest.raises(TypeError, match='its id is always minted'):
+                store.insert(Task(id=key, owner='ada', status='queued'))
+            with pytest.raises(TypeError, match='its id is always minted'):
+                store.insert(Task, {'id': key, 'owner': 'ada', 'status': 'queued'})
+            with pytest.raises(TypeError, match='its id is always minted'):
+                store.insert_many(
+                    Task,
+                    [{'owner': 'ada', 'status': 'q'}, {'id': key, 'owner': 'ada', 'status': 'q'}],
+                )
+    view = db.as_role('owner', Who(iss='tasks', sub='ada'))
+    for key in offered:
+        with pytest.raises(ScopeError, match='may not give Task.id'):
+            view.insert(Task, {'id': key, 'status': 'queued'})
+    granted = db.as_role('recent', Who(iss='tasks', sub='ada'))
+    for key in offered:
+        with pytest.raises(TypeError, match='its id is always minted'):
+            granted.insert(Task, {'id': key, 'owner': 'ada', 'status': 'queued'})
+        with pytest.raises(TypeError, match='its id is always minted'):
+            granted.insert_many(
+                Task,
+                [{'owner': 'ada', 'status': 'q'}, {'id': key, 'owner': 'ada', 'status': 'q'}],
+            )
+
+    async def awaited() -> None:
+        for key in offered:
+            with pytest.raises(TypeError, match='its id is always minted'):
+                await db.aio.insert(Task(id=key, owner='ada', status='queued'))
+            with pytest.raises(TypeError, match='its id is always minted'):
+                await db.aio.insert_many(
+                    [Task(owner='ada', status='q'), Task(id=key, owner='ada', status='q')]
+                )
+
+    asyncio.run(awaited())
+    assert _count(world, 'task') == before and len(db.all(Task.where())) == before  # nothing kept
+    assert [t.id for t in db.all(Task.where(Task.id == taken))] == [taken]  # still one row
+    # the engine below keeps its tolerance: the store hands it ids it minted itself
+    near = new_id(world.clock())
+    assert db.engine.table('task').insert(
+        [{'id': near, 'owner': 'ada', 'status': 'q', 'args': ''}]
+    ) == [near]
 
 
 # ---------------------------------------------------------------- set_many and the deletes

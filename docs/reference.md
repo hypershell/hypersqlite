@@ -253,7 +253,8 @@ with`). `sync` is the store beneath.
 maps each model to a `See(columns=None, where=None, update=(), insert=(), delete=False)`. `Budget(chunks=None,
 rows=None, bytes=None)` bounds a query's kept chunks, rows and bytes; for a role whose scope reads
 a column other than the key they are counted on the query's time window, the bounds on the key
-widened to whole milliseconds. `Who(iss, sub, claims={})` is a verified
+widened to whole milliseconds, and for a scope on the key alone a chunk the scope cuts is
+counted by its bounds on the key alone. An aggregate's route follows the same count. `Who(iss, sub, claims={})` is a verified
 identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `insert_many`,
 `set`, `set_many`, `set_where`, `delete`, `delete_many`, `delete_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
 projection Struct). For a role with a row scope, `plan()` returns a `RolePlan` (in `hypersqlite.roles`):

@@ -100,8 +100,9 @@ projection of the model: a Struct named `TaskView`, with only the columns the ro
 the role reads every column, its rows are the model itself.
 
 **Budgets** bound what one query may keep: `Budget(chunks=, rows=, bytes=)`, each optional. For
-a role with no scope, or a scope on the key alone, the bound is counted on the chunks that the
-scope and the condition keep, whatever the route. For a role whose scope reads any other column
+a role with no scope, the bound is counted on the chunks that the condition keeps, whatever the
+route. For a scope on the key alone, likewise, except that a chunk the scope cuts is counted by
+its bounds on the key alone (below). For a role whose scope reads any other column
 (`Task.owner == who.sub`), it is counted on the query's time window: the chunks that its
 conditions on the key keep, the scope's included, widened to whole milliseconds. No other
 condition enters that count, so a narrow query (`status=failed`) can be refused where its own
@@ -152,9 +153,18 @@ What such a role can still learn:
 - for an ordinary table, its whole row count, which a budget on it counts, and the size of
   index.db, which its `bytes=` counts (every ordinary table's and the membership table's).
 
-A role whose scope reads only the key keeps the exact count. Through it, it can learn the bounds
-of a `Stat` column over a chunk that straddles its scope's edge, hidden rows included, and
-roughly how many hidden rows that chunk holds.
+A role whose scope reads only the key (`Task.id.since('90d')`) keeps the exact count, but for
+the chunks its scope cuts: a chunk with rows on both sides of one of the scope's bounds (or, for
+a scope that is not one interval, any chunk it does not keep whole) is counted, and routed, by
+its bounds on the key alone, never by its `Stat` bounds, which cover rows the role cannot see.
+Every chunk the scope keeps whole is counted exactly. What such a role can still learn:
+
+- how many rows and bytes a chunk its scope cuts holds, hidden ones included, from the `rows=`
+  and `bytes=` budgets;
+- that a query counts a cut chunk the exact count would drop;
+- whether the chunk at its scope's edge holds any row past the bound, from whether `Stat`
+  pruning applies to it;
+- and, as for every role, timing, and how many chunks a query keeps.
 
 ## In-process: `db.as_role`
 

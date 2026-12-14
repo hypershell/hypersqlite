@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 __all__ = [
     'new_id',
     'id_after',
+    'id_step',
     'IdMinter',
     'id_floor',
     'id_time',
@@ -66,25 +67,46 @@ def id_after(value: IdLike) -> uuid.UUID:
     return _join(millis, random)
 
 
+STEP_BITS = 48  # the unknown bits between an id the minter steps and the one before it
+
+
+def id_step(value: IdLike) -> uuid.UUID:
+    """A UUIDv7 after a value by a random step of 1 to 2**STEP_BITS, carrying into the time.
+
+    Neighbours minted in one millisecond are then STEP_BITS unknown bits apart: a caller holding
+    one id cannot name the id minted before or after it. `id_after` gives the very next id.
+    """
+    millis, random = _split(as_uuid(value))
+    random += 1 + secrets.randbits(STEP_BITS)
+    if random >> RANDOM_BITS:
+        millis, random = millis + 1, random & ((1 << RANDOM_BITS) - 1)
+    return _join(millis, random)
+
+
 class IdMinter:
     """UUIDv7 keys at a clock, increasing across calls within a millisecond (thread-safe).
 
     Two ids minted in the same millisecond of the clock come out in order, as stdlib uuid7()
-    does. A clock that moves back (an injected clock in a test) is followed, not overridden.
+    does: a fresh draw not above the last id is replaced by one a random step above it
+    (`id_step`), never the very next id. A clock that moves back (an injected clock in a test)
+    is followed, not overridden.
     """
 
     def __init__(self, clock: Callable[[], datetime]) -> None:
         self.clock = clock
         self._last: uuid.UUID | None = None
+        self._millis: int | None = None  # the clock's millisecond at the last id
         self._lock = threading.Lock()
 
     def __call__(self) -> uuid.UUID:
         fresh = new_id(self.clock())
+        millis = _split(fresh)[0]
         with self._lock:
             last = self._last
-            if last is not None and _split(fresh)[0] == _split(last)[0] and fresh.int <= last.int:
-                fresh = id_after(last)
-            self._last = fresh
+            # the same millisecond of the clock: the last id may have carried past it
+            if last is not None and millis == self._millis and fresh.int <= last.int:
+                fresh = id_step(last)
+            self._last, self._millis = fresh, millis
         return fresh
 
 

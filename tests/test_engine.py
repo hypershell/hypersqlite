@@ -12,7 +12,7 @@ import pytest
 from conftest import START, Clock, insert, tracking
 
 from hypersqlite.errors import IdRangeError
-from hypersqlite.ids import IdMinter, id_after, id_floor, id_time, new_id
+from hypersqlite.ids import STEP_BITS, IdMinter, id_after, id_floor, id_step, id_time, new_id
 from hypersqlite.site import Site
 
 # ---------------------------------------------------------------- ids
@@ -32,6 +32,37 @@ def test_minter_is_monotonic_within_a_millisecond(clock: Clock) -> None:
     ids = [mint() for _ in range(2000)]  # all in one millisecond of the stopped clock
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
     assert id_time(ids[0]) == clock()  # the clock stands on a whole millisecond
+
+
+def test_id_step_is_a_random_step_carrying_into_the_time() -> None:
+    base = new_id()
+    steps = {id_step(base).int - base.int for _ in range(64)}
+    assert len(steps) == 64 and all(1 <= step <= 1 << STEP_BITS for step in steps)
+    assert STEP_BITS >= 32
+    after = id_step(base)
+    assert after.version == 7 and after.variant == uuid.RFC_4122
+    full = uuid.UUID(int=id_floor(id_time(base)).int | (0xFFF << 64) | ((1 << 62) - 1))
+    carried = id_step(full)
+    assert carried > full and id_time(carried) == id_time(base) + timedelta(milliseconds=1)
+
+
+def test_minted_neighbours_are_a_random_step_apart(clock: Clock) -> None:
+    """Ids minted in one millisecond: none is the very next id of the one before it, so a
+    caller holding one cannot name its neighbour."""
+    mint = IdMinter(clock)
+    ids = [mint() for _ in range(2000)]  # all in one millisecond of the stopped clock
+    gaps = [b.int - a.int for a, b in zip(ids, ids[1:], strict=False)]
+    assert min(gaps) > 1 << 16
+    assert id_after(ids[0]) not in ids
+
+
+def test_minter_stays_in_order_after_a_carry(clock: Clock) -> None:
+    mint = IdMinter(clock)
+    mint()
+    full = uuid.UUID(int=id_floor(clock()).int | (0xFFF << 64) | ((1 << 62) - 1))
+    mint._last = full  # the last id took every random bit of the clock's millisecond
+    a, b = mint(), mint()
+    assert full < a < b
 
 
 def test_minter_is_monotonic_across_threads(clock: Clock) -> None:

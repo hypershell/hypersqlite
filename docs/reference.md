@@ -169,11 +169,12 @@ and `complete` (nothing failed). A delete in a sealed chunk recounts its rows an
 replica stale until maintenance rebuilds it; an open chunk's count is read live, and recorded
 when it seals.
 
-`RoleReport` is what a role with a row scope on the model gets from `set_many`, `set_where`,
+`RoleReport` is what a role with a row scope on the model (its own, or the scoped store's it was
+made from) gets from `set_many`, `set_where`,
 `delete_many` and `delete_where` instead: `rows`, `missing` and `complete` as above, and
 `failed` as `{position: error type}`, the position counted from 0 in the order the writes
 commit (on an ordinary table, 0). It has no chunk ids and no error text. The store, a scoped
-store and a role with no row scope on the model get `WriteReport`.
+store and a role with no row scope on the model, from an unscoped store, get `WriteReport`.
 
 ### Transactions
 

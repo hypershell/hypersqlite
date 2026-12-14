@@ -100,7 +100,7 @@ calling thread, and the first failure stops the call: the chunks before it stay 
 the report says which. Assignments are constants, so running the same call again changes only
 what is still to change (E17). A key with no row is listed in `missing`, not raised. 64 keys
 through `set_many` cost a twelfth to an eighteenth of 64 `set` calls (E22). A role with a row
-scope gets a `RoleReport` instead: the same `rows`, `missing` and `complete`, a failure keyed by
+scope on the model gets a `RoleReport` instead: the same `rows`, `missing` and `complete`, a failure keyed by
 its position with the error's type alone, and no chunk ids ([server.md](server.md)).
 
 `Ref` holds a key but emits no `REFERENCES`: a delete leaves the rows that point to it, and a

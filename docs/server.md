@@ -143,12 +143,16 @@ A role with any row scope gets a `RolePlan` from `plan()`: the query, its predic
 chunks its budget counts, with no chunk ids, files, bounds, route, or count of rows or bytes,
 since a chunk at the edge of its scope holds rows it cannot see. `explain()` shows the same.
 
-Its bulk writes (`set_where`, `set_many`, `delete_many`, `delete_where`) return a `RoleReport`:
+On a model where it has a row scope (its own, or that of the scoped store it was made from), its
+bulk writes (`set_where`, `set_many`, `delete_many`, `delete_where`) return a `RoleReport`:
 `rows`, `missing` and `complete`, as a `WriteReport` gives them, and `failed`, which keys a
 failure by its position (from 0, in the order the writes commit) and gives only the error's
 type. It names no chunk: a chunk that rotates on size is named after the largest key in the
 chunk before it, which can be a row the role cannot see, and an error's text can name a chunk or
-its file. A failure's position says how many chunks holding the role's rows committed before it.
+its file. A failure's position says how many chunks were written before it: for `set_where` and
+`delete_where`, chunks holding rows the query matches in scope; for `set_many` and
+`delete_many`, chunks holding the keys given. On a model it sees with no row scope, a role gets
+`WriteReport`.
 
 What such a role can still learn:
 
@@ -195,7 +199,8 @@ view.set(Task, key, owner='grace')  # ScopeError: owner is not a column the role
 `set_many` and `delete_many` list it in the report's `missing`. The budget counts `set_where`
 and `delete_where` as it counts their query, and `set_many` and `delete_many` as the query for
 their keys; `get`, `set` and `delete`, by one key, are not counted. For a role
-with a row scope, `plan()` returns a `RolePlan` and the bulk writes a `RoleReport` (above). It has
+with a row scope on the model, `plan()` returns a `RolePlan` and the bulk writes a `RoleReport`
+(above). It has
 no hatch, because raw SQL could read a hidden column. The caller vouches for `who` and for its
 holding the role: `as_role` does not read the membership table, and the Server checks both.
 

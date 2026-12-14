@@ -30,8 +30,9 @@
 - A hidden column leaves the caller's grammar: no condition, order, group or aggregate on it,
   and rows come back as the role's projection of the model (a Struct with only what it reads).
 - A budget refuses, before it runs, a plan that keeps more chunks, rows or bytes than allowed.
-- A role with a row scope gets a bulk write's report as a `RoleReport`: rows, missing keys and a
-  failure by its position, with no chunk id, since a chunk's id can tell a key it cannot see.
+- A role with a row scope on a model (its own, or the store's it was made from) gets a bulk
+  write's report on that model as a `RoleReport`: rows, missing keys and a failure by its
+  position, with no chunk id, since a chunk's id can tell a key it cannot see.
 """
 
 from __future__ import annotations

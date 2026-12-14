@@ -36,6 +36,7 @@ ROLES = Roles(
             Host: See(where=Host.rack == 'r1', update={Host.cores}, delete=True),
         }
     ),
+    recent=Role({Task: See(where=Task.id.since('3h'), update={Task.duration}, delete=True)}),
     open=Role(
         {
             Task: See(update={Task.duration}, delete=True),
@@ -44,7 +45,7 @@ ROLES = Roles(
     ),
 )
 
-Call = Callable[[RoleStore, list[Any]], Any]
+Call = Callable[[RoleStore | Store, list[Any]], Any]
 CALLS: dict[str, Call] = {
     'set_where': lambda r, ks: r.set_where(Task.where(Task.status == 'completed'), duration=2.5),
     'set_many': lambda r, ks: r.set_many(Task, {k: {'duration': 2.5} for k in ks}),
@@ -125,6 +126,21 @@ def test_a_row_scoped_role_gets_a_report_with_no_chunk(world: World, name: str) 
 
 
 @pytest.mark.parametrize('name', CALLS)
+def test_a_scope_on_the_key_alone_is_a_row_scope(world: World, name: str) -> None:
+    report = CALLS[name](view(world, 'recent'), given(world))
+    names_no_chunk(world, report)
+    assert report.complete and report.rows > 0
+
+
+@pytest.mark.parametrize('name', CALLS)
+def test_a_role_made_from_a_scoped_store_has_its_row_scope(world: World, name: str) -> None:
+    store = world.db.scoped(Task.owner == ME)
+    report = CALLS[name](store.as_role('open', Who(iss=ISSUER, sub=ME)), given(world))
+    names_no_chunk(world, report)
+    assert type(CALLS[name](store, given(world))) is WriteReport  # the scoped store itself
+
+
+@pytest.mark.parametrize('name', CALLS)
 def test_a_failure_is_keyed_by_its_position_and_names_no_chunk(
     world: World, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -173,5 +189,9 @@ def test_an_ordinary_table_failure_is_at_position_zero(
 
     monkeypatch.setattr(Store, '_ordinary', locked)
     report = HOST_CALLS[name](view(world, 'keeper'), keys)
+    names_no_chunk(world, report)
+    assert report.failed == {0: 'OperationalError'} and report.rows == 0
+    with view(world, 'keeper').transaction() as tx:  # inside a block, the same
+        report = HOST_CALLS[name](tx, keys)
     names_no_chunk(world, report)
     assert report.failed == {0: 'OperationalError'} and report.rows == 0

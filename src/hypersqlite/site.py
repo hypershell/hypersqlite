@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import uuid
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -1210,6 +1210,24 @@ class Site:
             index.execute('COMMIT')
         chunks = [self._ref(table, row) for row in rows]
         return Plan(self, table, info.key, predicate, prune, sql, params, chunks)
+
+    def recorded(
+        self, table: str, predicate: Pred | None, ids: Sequence[uuid.UUID]
+    ) -> set[uuid.UUID]:
+        """Of these sealed chunks, those whose recorded bounds on the key a predicate's
+        conditions on the key may match, as a clean chunk's are judged. A chunk under a write
+        still holds the bounds its last write cycle recorded, and the guarded writes of the
+        typed surface never add a row or change a key, so they still cover its keys."""
+        if not ids:
+            return set()
+        info = self.info(table)
+        where, params = bounds_sql(predicate, [info.key]) if predicate is not None else ('1', [])
+        marks = ', '.join('?' * len(ids))
+        found = self.index.execute(
+            f'SELECT id FROM {quote(info.name)} WHERE id IN ({marks}) AND ({where})',
+            [*(i.bytes for i in ids), *params],
+        )
+        return {as_uuid(row[0]) for row in found}
 
     def walk(
         self, table: str, predicate: Pred | None = None, *, prune: bool = True

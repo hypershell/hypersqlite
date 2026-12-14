@@ -12,7 +12,6 @@ an aggregate takes comes from the same window, since DuckDB's float sums round u
 
 import math
 import random
-import re
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -31,7 +30,6 @@ from hypersqlite.expr import sum as total
 from hypersqlite.predicate import keeps_all, window
 from hypersqlite.roles import (
     Budget,
-    BudgetError,
     Role,
     RolePlan,
     Roles,
@@ -76,12 +74,10 @@ def view(world: World, name: str) -> RoleStore:
 
 
 def kept(view: RoleStore, query: Any) -> int:
-    """What the budget counts for a query (every refusal names it; 0 when nothing is kept)."""
-    try:
-        view.all(query)
-    except BudgetError as error:
-        return int(re.search(r'keeps ([\d,]+)', str(error)).group(1).replace(',', ''))  # type: ignore[union-attr]
-    return 0
+    """What the budget counts for a query, in the unit of the role's budget (read in process:
+    a refusal names no count to a role with a row scope)."""
+    name = next(n for n in KINDS if getattr(view.role.budget, n) is not None)
+    return view._counted(view._check(query)).value(name)
 
 
 def _owner(world: World, key: uuid.UUID) -> str:

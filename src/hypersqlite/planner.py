@@ -387,22 +387,45 @@ def counted_refs(
     the bounds on the key keep, widened to whole milliseconds. A scope on the key alone
     (`store.edged`): the chunks the plan keeps, and every chunk the scope cuts (rows on both
     sides of its bounds) that the bounds on the key keep, since a cut chunk's Stat bounds cover
-    rows the role cannot see. Any other store: the plan's chunks (`refs`, else planned)."""
+    rows the role cannot see. Any other store: the plan's chunks (`refs`, else planned).
+
+    For either kind of role, a sealed chunk under a write is judged by the bounds on the key it
+    recorded (`Site.recorded`), as it would be if clean: every plan keeps such a chunk, and
+    counting it wherever it lies would show where another caller writes. The plan that runs
+    still keeps it."""
     if model in store.windowed:
-        return list(_engine_plan(store, minfo, window(pred, minfo.key)).chunks)
+        bounds = window(pred, minfo.key)
+        return _recorded(store, minfo, bounds, _engine_plan(store, minfo, bounds).chunks)
     found = list(refs) if refs is not None else list(_engine_plan(store, minfo, pred).chunks)
     if model not in store.edged:
         return found
     scope = store._scope_of(model)
-    kept = {ref.id for ref in found}
+    kept = {ref.id for ref in found if not _written(ref)}
+    keyed = _key_only(pred, minfo.key)
     return [
         ref
-        for ref in _engine_plan(store, minfo, _key_only(pred, minfo.key)).chunks
+        for ref in _recorded(store, minfo, keyed, _engine_plan(store, minfo, keyed).chunks)
         if ref.id in kept
+        or _written(ref)  # kept by its recorded bounds on the key alone
         or ref.key_min is None
         or ref.key_max is None  # a live chunk: no bounds recorded, always kept
         or not keeps_all(scope, minfo.key, ref.key_min, ref.key_max)
     ]
+
+
+def _written(ref: Any) -> bool:
+    """A sealed chunk under a write: its plan entry carries no bounds, its tracking row does."""
+    return ref.state == 'sealed' and bool(ref.dirty)
+
+
+def _recorded(store: Store, minfo: ModelInfo, pred: Pred | None, refs: Sequence[Any]) -> list:
+    """The chunks of a plan on the key alone, with each one under a write kept only if the
+    bounds on the key it recorded may match `pred`."""
+    written = [ref.id for ref in refs if _written(ref)]
+    if not written or store.engine.test_mode:  # test mode prunes nothing, so nor does this
+        return list(refs)
+    kept = store.engine.site.recorded(minfo.table, pred, written)
+    return [ref for ref in refs if not _written(ref) or ref.id in kept]
 
 
 def _key_only(pred: Pred | None, key: str) -> Pred | None:

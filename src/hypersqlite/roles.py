@@ -396,7 +396,9 @@ class RoleStore:
         role counts the chunks the scope and condition keep. Either way whatever the route: a
         newest-first search counts every chunk it may walk. Rows are the recorded rows of sealed
         chunks and a count of live ones; bytes are the chunk files' sizes. An ordinary table is
-        one chunk, its rows the table's.
+        one chunk and its rows, and no bytes: index.db holds every ordinary table, and its size
+        would show writes to the others. A chunk under a write is counted by its recorded bounds
+        on the key (`planner.counted_refs`).
         """
         from hypersqlite import planner
 
@@ -404,9 +406,7 @@ class RoleStore:
         store = self._store
         if not info.hyper:
             found = store.engine.site.index.execute(f'SELECT count(*) FROM "{info.table}"')
-            path = store.engine.site.path / 'index.db'
-            size = path.stat().st_size if path.exists() else 0
-            return Counted(1, found.fetchone()[0], size)
+            return Counted(1, found.fetchone()[0], 0)
         pred = planner._scoped(store, query)
         refs = planner.counted_refs(store, query.model, info, pred)
         return Counted(
@@ -416,11 +416,15 @@ class RoleStore:
         )
 
     def _budget(self, query: Query[Any]) -> None:
-        """Refuse, before it runs, a query that keeps more than the role's budget (`_counted`)."""
+        """Refuse, before it runs, a query that keeps more than the role's budget (`_counted`).
+
+        For a role with a row scope on the model, the refusal names the budget and its limit and
+        no count: a count of rows or bytes moves with rows the role cannot see."""
         budget = self.role.budget
         if budget == Budget():
             return
         counted = self._counted(query)
+        scoped = self._store._scope_of(query.model) is not None
         for name, bound in (
             ('chunks', budget.chunks),
             ('rows', budget.rows),
@@ -429,10 +433,15 @@ class RoleStore:
             if bound is None:
                 continue
             kept = counted.value(name)
-            if kept > bound:
+            if kept <= bound:
+                continue
+            if scoped:
                 raise BudgetError(
-                    f'the query keeps {kept:,} {name}; role {self.name!r} allows {bound:,}'
+                    f'the query is over the {name} budget of role {self.name!r} ({bound:,})'
                 )
+            raise BudgetError(
+                f'the query keeps {kept:,} {name}; role {self.name!r} allows {bound:,}'
+            )
 
     def _windowed(self, model: type) -> bool:
         """Whether the scope on a model reads a column other than the key: a scope that hides
@@ -456,7 +465,7 @@ class RoleStore:
             checked,
             planned.operator,
             planned.predicate,
-            self._counted(checked),
+            self._counted(checked).chunks,
             planned.run,
             windowed=self._windowed(checked.model),
         )
@@ -635,25 +644,23 @@ class Counted:
 @dataclass
 class RolePlan:
     """A plan as a role with a row scope sees it: the query, its condition with the scope's,
-    and the chunks its budget counts (the time window, when the scope reads a column other than
-    the key). No chunk id, file, bound or route, which cover rows the role cannot see. `run()`
-    runs it; `explain()` shows it."""
+    and how many chunks its budget counts (the time window, when the scope reads a column other
+    than the key). No chunk id, file, bound, route, or count of rows or bytes, which cover rows
+    the role cannot see. `run()` runs it; `explain()` shows it."""
 
     query: Query[Any]
     operator: str
     predicate: Pred | None
-    counted: Counted = field(repr=False)
+    chunks: int
     run: Callable[[], list[Any]] = field(repr=False)
     windowed: bool = False
 
     def explain(self) -> str:
         # no total: the chunks wholly outside a scope on the key would show in it
         if self.windowed:
-            counted = (
-                f'window: {self.counted.chunks} chunks, by the bounds on the key to the millisecond'
-            )
+            counted = f'window: {self.chunks} chunks, by the bounds on the key to the millisecond'
         else:
-            counted = f'chunks: {self.counted.chunks} kept'
+            counted = f'chunks: {self.chunks} kept'
         return '\n'.join(
             [
                 f'query: {self.operator} on {self.query.model.__name__}',

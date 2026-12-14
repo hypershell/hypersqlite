@@ -169,6 +169,12 @@ and `complete` (nothing failed). A delete in a sealed chunk recounts its rows an
 replica stale until maintenance rebuilds it; an open chunk's count is read live, and recorded
 when it seals.
 
+`RoleReport` is what a role with a row scope on the model gets from `set_many`, `set_where`,
+`delete_many` and `delete_where` instead: `rows`, `missing` and `complete` as above, and
+`failed` as `{position: error type}`, the position counted from 0 in the order the writes
+commit (on an ordinary table, 0). It has no chunk ids and no error text. The store, a scoped
+store and a role with no row scope on the model get `WriteReport`.
+
 ### Transactions
 
 | In a block `tx` | Does |
@@ -261,7 +267,8 @@ identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, 
 `set`, `set_many`, `set_where`, `delete`, `delete_many`, `delete_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
 projection Struct). For a role with a row scope, `plan()` returns a `RolePlan` (in `hypersqlite.roles`):
 `query`, `operator`, `predicate`, `chunks` (how many its budget counts), `windowed`, `run()` and
-`explain()`, with no chunk ids, files, bounds, route, or count of rows or bytes. What a role can and cannot learn is in [server.md](server.md). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
+`explain()`, with no chunk ids, files, bounds, route, or count of rows or bytes; its bulk writes
+return a `RoleReport` (above). What a role can and cannot learn is in [server.md](server.md). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
 the handler markers. All of it is in [server.md](server.md).
 
 ## Errors

@@ -107,9 +107,15 @@ its bounds on the key alone (below). For a role whose scope reads any other colu
 conditions on the key keep, the scope's included, widened to whole milliseconds. No other
 condition enters that count, so a narrow query (`status=failed`) can be refused where its own
 chunks would pass. The plan that runs still prunes on every condition. A search that reads
-newest first counts every chunk it may walk, so narrow it with `since=`. A query over the budget
-is refused before it runs, with `BudgetError` (a `ScopeError`), or 403 over HTTP. A `get` by key
-reads one chunk and is not counted.
+newest first counts every chunk it may walk, so narrow it with `since=`. For a role with a row
+scope, a chunk under a write is counted by the bounds on the key it recorded, not wherever it
+lies. `bytes=` counts the size of a hyper table's chunk files. An ordinary table counts
+as one chunk and its rows, and no bytes, so a `bytes=` budget never refuses a query on one alone.
+A query over the budget is refused before it runs, with `BudgetError` (a `ScopeError`), or 403
+over HTTP. For a role with a row scope on the model, the refusal names the budget and its limit,
+not the count: `the query is over the rows budget of role 'owner' (100,000)`. A role with no row
+scope on it reads the count: `the query keeps 120,000 rows; role 'reader' allows 100,000`. A
+`get` by key reads one chunk and is not counted.
 
 **Identity.** `Who(iss=, sub=, claims=)` is a verified identity: its issuer, its subject, and the
 token's other claims.
@@ -121,37 +127,35 @@ over every row in it, the rows a role's scope hides included. Whatever follows t
 exactly could tell a role about rows it cannot see. So for a role whose scope reads a column other
 than the key:
 
-- **Its budget counts the time window** (above). Whether a query is refused, and the count a
-  refusal names, change only at a whole millisecond of the key, never at a hidden row's key or
-  at a value in it.
+- **Its budget counts the time window** (above). Whether a query is refused changes only at a
+  whole millisecond of the key, never at a hidden row's key or at a value in it. A refusal names
+  the budget and its limit, never a count.
 - **The route follows the same window.** An aggregate goes to SQLite, to DuckDB whole or to a
   split by the rule above applied to the window's chunks, so the route, and the last bits of a
   float sum (the routes agree within 1e-9, not to the bit), do not move at a hidden key. Each part
   still reads only the chunks every condition keeps. A query that names its engine gets it.
 - **It never gives a key.** Its inserts are keyed by the library, so an insert never meets a row
-  it cannot see: no 409.
+  it cannot see: no 409. No caller gives a hyper row's id at all.
 - A hidden row is missing to `get`, `set` and every query: 404 over HTTP, as for a row that is not
   there.
 
-A role with any row scope gets a `RolePlan` from `plan()`: the query, its predicate and the
-chunks its budget counts, with no chunk ids, files, bounds or route, since a chunk at the edge
-of its scope holds rows it cannot see. `explain()` shows the same.
+A role with any row scope gets a `RolePlan` from `plan()`: the query, its predicate and how many
+chunks its budget counts, with no chunk ids, files, bounds, route, or count of rows or bytes,
+since a chunk at the edge of its scope holds rows it cannot see. `explain()` shows the same.
 
 What such a role can still learn:
 
 - the millisecond of a chunk's first and last row, where its time window's count changes;
-- how many rows a time window holds in all, hidden ones included, from the `rows=` budget. The
-  count is exact, a live chunk's too, so watching it shows other callers' inserts as they land;
-  the `bytes=` budget gives the window's size on disk the same way;
+- by moving its window, where a window's total passes its limit: a refusal names no count, but
+  the bound at which a query starts to be refused says where the window's rows, hidden ones
+  included, or its size on disk cross the `rows=` or `bytes=` budget;
 - that a narrow query is refused where an exact count would pass it;
 - from an aggregate, the window's row count (it sets the route) and whether the window's
   replicas are fresh; DuckDB may run where the plan keeps only a few chunks, costing a few
   milliseconds;
-- that a chunk outside the window was written since it was sealed: a chunk with changes not yet
-  sealed again is always kept, so it is counted wherever it is;
 - how long a query takes, which depends on every row it reads;
-- for an ordinary table, its whole row count, which a budget on it counts, and the size of
-  index.db, which its `bytes=` counts (every ordinary table's and the membership table's).
+- for an ordinary table, whether its whole row count, hidden rows included, passes a `rows=`
+  budget on it.
 
 A role whose scope reads only the key (`Task.id.since('90d')`) keeps the exact count, but for
 the chunks its scope cuts: a chunk with rows on both sides of one of the scope's bounds (or, for
@@ -159,7 +163,7 @@ a scope that is not one interval, any chunk it does not keep whole) is counted, 
 its bounds on the key alone, never by its `Stat` bounds, which cover rows the role cannot see.
 Every chunk the scope keeps whole is counted exactly. What such a role can still learn:
 
-- how many rows and bytes a chunk its scope cuts holds, hidden ones included, from the `rows=`
+- whether the rows and bytes of a chunk its scope cuts, hidden ones included, pass the `rows=`
   and `bytes=` budgets;
 - that a query counts a cut chunk the exact count would drop;
 - whether the chunk at its scope's edge holds any row past the bound, from whether `Stat`
@@ -228,11 +232,12 @@ JSON, or MessagePack on request.
   issuer).
 - **403:** no membership, a role not held, a model the role does not see, a write the role
   may not make (a column it reads but may not give or set), a value outside its scope, or a
-  budget exceeded. A budget's 403 names the count it refused. For a role whose scope reads a
-  column other than the key, that is the time window's count.
-- **409:** an insert whose key is taken (`conflict: a row with this key exists`). Only a role
-  that may give the key meets one: one with no scope, or a scope on the key alone, which hides
-  no row with a key it may give. A role whose scope reads any other column has its keys minted.
+  budget exceeded. A budget's 403 names the budget and its limit; for a role with no row scope
+  on the model, it names the count it refused too.
+- **409:** an insert into an ordinary table whose key is taken (`conflict: a row with this key
+  exists`). Only a role that may give the key meets one: one with no scope, or a scope on the
+  key alone, which hides no row with a key it may give. A role whose scope reads any other
+  column has its keys minted, and a hyper row's id is always minted.
 - **400:** a filter, body or `X-Role` the grammar refuses, or a role that must be named. A body
   names only columns the role reads, and on POST those it may give: any other column, a hyper
   model's key included, is an unknown field, as a column that does not exist is.

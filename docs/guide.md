@@ -58,8 +58,13 @@ refuses `= None` or `= ''` on a marked field, which is why the three helpers exi
 
 Class keywords carry the hyper policy in CmdKit's string forms: `rotate=` (a schedule or a
 size), `grace=` (how long a closing chunk waits before it seals), `columnar_after=` (build a
-replica once a chunk's newest row is this old) and `id_tolerance=` (how far from now a supplied
-id may be). `table=` names the table (default: the class name, lower case).
+replica once a chunk's newest row is this old) and `id_tolerance=` (how far from now an id
+given to the engine's `table.insert` or `table.batch()` may be). `table=` names the table
+(default: the class name, lower case).
+
+A hyper table's `id` is always minted. `insert` and `insert_many` refuse a row that gives one,
+with `TypeError`, before anything is written: a key is unique only within its chunk, so an id
+given twice could land twice. The engine below still takes an id within `id_tolerance` of now.
 
 ## Writing
 

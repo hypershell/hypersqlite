@@ -35,7 +35,7 @@ as the instants do; conditions bind their values the same way), each optionally 
 | `rotate='@hourly'` or `rotate='64M'` | a schedule or a size (required on a `Hyper`) |
 | `grace='60s'` | how long a closing chunk waits before it seals |
 | `columnar_after='2h'` | build a Parquet replica once a chunk's newest row is this old |
-| `id_tolerance='5m'` | how far from now a supplied id is accepted |
+| `id_tolerance='5m'` | how far from now an id given to the engine's `table.insert` or `table.batch()` may lie; the typed `insert` always mints a hyper row's id |
 
 msgspec's own class keywords (`frozen=`, `rename=`, ...) pass through.
 
@@ -145,8 +145,8 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.first(query)` | `R \| None`; reading stops at the first row |
 | `db.plan(query)` | a `Planned`: `route` (`sqlite`, `duckdb` or `split`), `schedule`, `fragments` (the SQLite chunks), `duck_chunks` (a split's fresh replicas), `predicate`, `routed` (why it went to DuckDB), `explain()` |
 | `db.explain(query)` | the route, the schedule, the predicate and the chunks kept |
-| `db.insert(row)`, `db.insert(Model, data)` | one row: the row back, a MINT key minted; `data` is a mapping or a Struct, and a column left out takes the scope's equality, else the model's default. A sequence is a TypeError that names `insert_many` |
-| `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]` |
+| `db.insert(row)`, `db.insert(Model, data)` | one row: the row back, a MINT key minted; `data` is a mapping or a Struct, and a column left out takes the scope's equality, else the model's default. A sequence is a TypeError that names `insert_many`. A hyper row's id is always minted: a row that gives one is a TypeError, and nothing is written |
+| `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]`. A batch with one hyper row that gives its id is refused whole |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
 | `db.set_many(Model, {key: values, ...})` | a `WriteReport`; `values` is a mapping or a list of `.to()` assignments. Every row is checked and every key found before the first write; one transaction on an ordinary table, one per chunk on a hyper table, in order, stopping at the first failure |
 | `db.set_where(query, *assigns, **values)` | a `WriteReport`: one transaction per chunk with a row to set, in order (a chunk with none is not touched); stops at the first failure |
@@ -254,21 +254,23 @@ maps each model to a `See(columns=None, where=None, update=(), insert=(), delete
 rows=None, bytes=None)` bounds a query's kept chunks, rows and bytes; for a role whose scope reads
 a column other than the key they are counted on the query's time window, the bounds on the key
 widened to whole milliseconds, and for a scope on the key alone a chunk the scope cuts is
-counted by its bounds on the key alone. An aggregate's route follows the same count. `Who(iss, sub, claims={})` is a verified
+counted by its bounds on the key alone. For either, a chunk under a write is counted by the
+bounds on the key it recorded. An aggregate's route follows the same count. `bytes=` counts a
+hyper table's chunk files; an ordinary table counts one chunk, its rows, and no bytes. `Who(iss, sub, claims={})` is a verified
 identity. A `RoleStore` has `all`, `first`, `get`, `plan`, `explain`, `insert`, `insert_many`,
 `set`, `set_many`, `set_where`, `delete`, `delete_many`, `delete_where`, `transaction()`, `schema()`, `see(Model)`, `readable(Model)` and `row_type(Model)` (the role's
 projection Struct). For a role with a row scope, `plan()` returns a `RolePlan` (in `hypersqlite.roles`):
-`query`, `operator`, `predicate`, `windowed`, `run()` and `explain()`, with no chunk ids, files,
-bounds or route. What a role can and cannot learn is in [server.md](server.md). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
+`query`, `operator`, `predicate`, `chunks` (how many its budget counts), `windowed`, `run()` and
+`explain()`, with no chunk ids, files, bounds, route, or count of rows or bytes. What a role can and cannot learn is in [server.md](server.md). `hypersqlite.server` holds `router`, `Server`, `Auth`, `sign`, `make_key` and
 the handler markers. All of it is in [server.md](server.md).
 
 ## Errors
 
 | Error | When |
 |---|---|
-| `TypeError` | a value of the wrong type, an `into` that does not fit, `and` between conditions, a write to a key, a column the model lacks |
+| `TypeError` | a value of the wrong type, an `into` that does not fit, `and` between conditions, a write to a key, an id given for a hyper row, a column the model lacks |
 | `ValueError` | a negative limit, a quantile outside 0..1, a whole-query aggregate forced onto SQLite |
 | `ScopeError` | a write that would leave a row outside a scoped store's scope; a scoped hatch without `scoped_duck_rows`, or past it; a join to a scoped model; a hidden column, a model or write a role does not have (a `HyperError` and a `PermissionError`) |
 | `TransactionError` | a hyper write, a DuckDB read or a nested block inside `transaction()`; through the store, from the thread or task holding a block, anything that would wait on its lock; a call on a block that has ended or that SQLite ended (a `HyperError`) |
-| `BudgetError` | a query that keeps more chunks, rows or bytes than its role's budget, refused before it runs (a `ScopeError`) |
+| `BudgetError` | a query that keeps more chunks, rows or bytes than its role's budget, refused before it runs (a `ScopeError`); for a role with a row scope on the model it names the budget and its limit, not the count |
 | `HyperError`, `IdRangeError`, `NotExactError`, `PlanMismatchError` | from the engine: see its [reference](engine-reference.md) |

@@ -340,12 +340,12 @@ def test_set_where_reports_and_touches_only_chunks_with_its_rows(tmp_path: Path)
             before = {r.id: site._chunk_row('task', r.id) for r in site.plan('task').chunks}
             role = db.as_role('owner', Who(iss=ISSUER, sub=ME))
             found = role.set_where(Task.where(Task.status == 'zzz-secret'), duration=2.0)
-            reports.append((found.rows, len(found.chunks), found.failed))
+            reports.append((found.rows, found.failed))  # a role's report names no chunk
             after = {r.id: site._chunk_row('task', r.id) for r in site.plan('task').chunks}
             versions.append(before == after)
         finally:
             db.close()
-    assert reports[0] == reports[1] == (0, 0, {})  # no row of its own: nothing, either way
+    assert reports[0] == reports[1] == (0, {})  # no row of its own: nothing, either way
     assert versions == [True, True]  # no chunk written, so no replica goes stale
 
 

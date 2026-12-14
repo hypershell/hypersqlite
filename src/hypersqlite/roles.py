@@ -30,6 +30,8 @@
 - A hidden column leaves the caller's grammar: no condition, order, group or aggregate on it,
   and rows come back as the role's projection of the model (a Struct with only what it reads).
 - A budget refuses, before it runs, a plan that keeps more chunks, rows or bytes than allowed.
+- A role with a row scope gets a bulk write's report as a `RoleReport`: rows, missing keys and a
+  failure by its position, with no chunk id, since a chunk's id can tell a key it cannot see.
 """
 
 from __future__ import annotations
@@ -67,6 +69,7 @@ __all__ = [
     'Members',
     'RoleStore',
     'RolePlan',
+    'RoleReport',
     'projection',
 ]
 
@@ -564,15 +567,19 @@ class RoleStore:
         row = self._store.set(model, key, *assigns, **values)
         return None if row is None else self._project(model, row)
 
-    def set_where(self, query: Query[Any], *assigns: Assign, **values: Any) -> WriteReport:
+    def set_where(
+        self, query: Query[Any], *assigns: Assign, **values: Any
+    ) -> WriteReport | RoleReport:
+        """Set columns on every row in scope a plain `where()` query matches; the budget counts
+        the query. Under a row scope the report is a `RoleReport`."""
         self._updates(query.model, assigns, values)
         checked = self._check(query)
         self._budget(checked)
-        return self._store.set_where(query, *assigns, **values)
+        return self._narrowed(query.model, self._store.set_where(query, *assigns, **values))
 
     def set_many(
         self, model: type, changes: Mapping[Any, Mapping[str, Any] | Sequence[Assign]]
-    ) -> WriteReport:
+    ) -> WriteReport | RoleReport:
         """Set each row's own columns, by key, as `set` checks each; the budget counts the
         query for those keys. A key the scope hides is `missing`, as a key with no row."""
         for values in changes.values():
@@ -581,7 +588,7 @@ class RoleStore:
             elif isinstance(values, Sequence) and not isinstance(values, str):
                 self._updates(model, [a for a in values if isinstance(a, Assign)], {})
         self._budget_keys(model, list(changes))
-        return self._store.set_many(model, changes)
+        return self._narrowed(model, self._store.set_many(model, changes))
 
     def delete(self, model: type, key: Any) -> bool:
         """Delete one row in scope, where the role's See grants deletes; False for a key with
@@ -589,19 +596,31 @@ class RoleStore:
         self._may_delete(model)
         return self._store.delete(model, key)
 
-    def delete_many(self, model: type, keys: Iterable[Any]) -> WriteReport:
+    def delete_many(self, model: type, keys: Iterable[Any]) -> WriteReport | RoleReport:
         """Delete the rows in scope with these keys; the budget counts the query for them."""
         self._may_delete(model)
         given = list(keys)
         self._budget_keys(model, given)
-        return self._store.delete_many(model, given)
+        return self._narrowed(model, self._store.delete_many(model, given))
 
-    def delete_where(self, query: Query[Any], *, all: bool = False) -> WriteReport:
+    def delete_where(self, query: Query[Any], *, all: bool = False) -> WriteReport | RoleReport:
         """Delete the rows in scope a plain `where()` query matches; counted as `set_where`."""
         self._may_delete(query.model)
         checked = self._check(query)
         self._budget(checked)
-        return self._store.delete_where(query, all=all)
+        return self._narrowed(query.model, self._store.delete_where(query, all=all))
+
+    def _narrowed(self, model: type, report: WriteReport) -> WriteReport | RoleReport:
+        """A bulk write's report as this role may see it: the store's own with no row scope on
+        the model; under one, a `RoleReport` with no chunk id. A size-rotated chunk is named
+        after the largest key before it, which may be a row the scope hides, and a failure's
+        text can name its chunk or file, so only the error's type is kept."""
+        if self._store._scope_of(model) is None:
+            return report
+        failed = {
+            len(report.chunks): text.partition(':')[0] for text in report.failed.values()
+        }  # the first failure stops the call: the chunks committed before it are its position
+        return RoleReport(rows=report.rows, failed=failed, missing=list(report.missing))
 
     def _may_delete(self, model: type) -> None:
         if not self.see(model).delete:
@@ -626,6 +645,22 @@ class RoleStore:
             view = copy.copy(self)
             view._store = inner
             yield view
+
+
+@dataclass
+class RoleReport:
+    """What a bulk write did, as a role with a row scope sees it: the rows changed or deleted,
+    the keys given that had no row (or whose row the scope hides), and the write that failed, by
+    its position (from 0, in the order the writes commit; position n says n committed before
+    it) with the error's type. No chunk id: one can tell a key the role cannot see."""
+
+    rows: int = 0
+    failed: dict[int, str] = field(default_factory=dict)
+    missing: list[Any] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return not self.failed
 
 
 @dataclass

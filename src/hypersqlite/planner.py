@@ -56,7 +56,7 @@ from hypersqlite.errors import NotExactError, ScopeError, TransactionError
 from hypersqlite.execute import Executor, Fragment
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
-from hypersqlite.predicate import And, Pred, row_sql, window
+from hypersqlite.predicate import And, Pred, keeps_all, row_sql, window
 from hypersqlite.query import Query
 
 if TYPE_CHECKING:
@@ -365,13 +365,56 @@ def _chunks(
 def _route_refs(
     store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, refs: Sequence[Any]
 ) -> Sequence[Any]:
-    """The chunks the routing rule is applied to: the plan's, or for a role whose scope hides
-    rows (`store.windowed`) the chunks its time window keeps, as its budget counts them. The
-    plan's would move the route, and DuckDB's float sums with it, at a key the role cannot see.
-    """
-    if query.model not in store.windowed or not refs or refs[0] is None:
+    """The chunks the routing rule is applied to: the plan's, or for a role with a row scope
+    the chunks its budget counts (`counted_refs`). The plan's would move the route, and
+    DuckDB's float sums with it, at a key or value the role cannot see."""
+    if not refs or refs[0] is None:
         return refs
-    return list(_engine_plan(store, minfo, window(pred, minfo.key)).chunks)
+    if query.model not in store.windowed and query.model not in store.edged:
+        return refs
+    return counted_refs(store, query.model, minfo, pred, refs)
+
+
+def counted_refs(
+    store: Store,
+    model: type,
+    minfo: ModelInfo,
+    pred: Pred | None,
+    refs: Sequence[Any] | None = None,
+) -> list[Any]:
+    """The chunks a role's budget counts, and its route follows, for a hyper model's query
+    (`pred`, the scope's included). A scope on another column (`store.windowed`): the chunks
+    the bounds on the key keep, widened to whole milliseconds. A scope on the key alone
+    (`store.edged`): the chunks the plan keeps, and every chunk the scope cuts (rows on both
+    sides of its bounds) that the bounds on the key keep, since a cut chunk's Stat bounds cover
+    rows the role cannot see. Any other store: the plan's chunks (`refs`, else planned)."""
+    if model in store.windowed:
+        return list(_engine_plan(store, minfo, window(pred, minfo.key)).chunks)
+    found = list(refs) if refs is not None else list(_engine_plan(store, minfo, pred).chunks)
+    if model not in store.edged:
+        return found
+    scope = store._scope_of(model)
+    kept = {ref.id for ref in found}
+    return [
+        ref
+        for ref in _engine_plan(store, minfo, _key_only(pred, minfo.key)).chunks
+        if ref.id in kept
+        or ref.key_min is None
+        or ref.key_max is None  # a live chunk: no bounds recorded, always kept
+        or not keeps_all(scope, minfo.key, ref.key_min, ref.key_max)
+    ]
+
+
+def _key_only(pred: Pred | None, key: str) -> Pred | None:
+    """A condition's top-level comparisons on the key, and nothing else (None: no such one)."""
+    from hypersqlite.predicate import Atom, _conjuncts, normalize
+
+    if pred is None:
+        return None
+    parts = [p for p in _conjuncts(normalize(pred)) if isinstance(p, Atom) and p.column == key]
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else And(tuple(parts))
 
 
 def _routed(store: Store, query: Query[Any], refs: Sequence[Any]) -> str:

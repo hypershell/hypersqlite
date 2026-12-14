@@ -29,6 +29,7 @@ __all__ = [
     'prune_sql',
     'key_range',
     'window',
+    'keeps_all',
     'bounds_sql',
     'row_sql',
     'duckdb_filter',
@@ -336,6 +337,40 @@ def window(pred: Pred | None, key: str) -> Pred | None:
     if not parts:
         return None
     return parts[0] if len(parts) == 1 else And(tuple(parts))
+
+
+def keeps_all(pred: Pred | None, key: str, low: bytes, high: bytes) -> bool:
+    """Whether a condition on the key keeps every key from `low` to `high` (a chunk's recorded
+    first and last key, both inclusive). Only a top-level AND of comparisons on the key is
+    judged; anything else (an OR, a NOT, another column) is not known to, so False.
+    """
+    if pred is None:
+        return True
+    for item in _conjuncts(normalize(pred)):
+        if not isinstance(item, Atom) or item.column != key:
+            return False
+        try:
+            values = [as_blob(value) for value in item.values]
+        except TypeError, ValueError:
+            return False
+        match item.op:
+            case '>=':
+                kept = low >= values[0]
+            case '>':
+                kept = low > values[0]
+            case '<=':
+                kept = high <= values[0]
+            case '<':
+                kept = high < values[0]
+            case 'between':
+                kept = low >= values[0] and high <= values[1]
+            case '=' | 'in':
+                kept = low == high and low in values
+            case _:
+                return False
+        if not kept:
+            return False
+    return True
 
 
 def duckdb_key(value: Any) -> Any:

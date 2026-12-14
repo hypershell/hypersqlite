@@ -48,7 +48,7 @@ import msgspec
 from hypersqlite.errors import ScopeError
 from hypersqlite.expr import Agg, Assign, Column, Where
 from hypersqlite.model import ColumnInfo, info_of
-from hypersqlite.predicate import Pred, window
+from hypersqlite.predicate import Pred
 from hypersqlite.query import Query
 from hypersqlite.scope import columns as pred_columns
 from hypersqlite.scope import equalities
@@ -314,6 +314,10 @@ class RoleStore:
         self._store = store.scoped(*conditions)  # private: its rows are not projected
         # a scope that hides rows: the route of an aggregate comes from the time window too
         self._store.windowed = frozenset(m for m in role.models if self._windowed(m))
+        # a scope on the key alone: a chunk it cuts is counted, and routed, by the key alone
+        self._store.edged = frozenset(
+            m for m in role.models if self._store._scope_of(m) is not None and not self._windowed(m)
+        )
 
     # -- what the role sees
 
@@ -404,10 +408,7 @@ class RoleStore:
             size = path.stat().st_size if path.exists() else 0
             return Counted(1, found.fetchone()[0], size)
         pred = planner._scoped(store, query)
-        if self._windowed(query.model):
-            pred = window(pred, info.key)
-        found_plan = planner._engine_plan(store, info, pred)
-        refs = found_plan.chunks
+        refs = planner.counted_refs(store, query.model, info, pred)
         return Counted(
             len(refs),
             rows=lambda: sum(r.rows if r.rows is not None else _live_rows(r.path) for r in refs),

@@ -105,6 +105,7 @@ class Store:
     duck_rows_per_chunk: int
     scoped_duck_rows: int | None
     windowed: frozenset[type]  # models whose aggregate route the time window decides (roles)
+    edged: frozenset[type]  # models whose role scope is on the key alone (roles)
     roles: Roles | None
 
     def __init__(
@@ -150,6 +151,7 @@ class Store:
         self.models = []
         self.scope = ()
         self.windowed = frozenset()
+        self.edged = frozenset()
         self._owner = True
         self._block = None
         try:

@@ -28,7 +28,7 @@ from world import HOSTS, Clock, Host, Task, World, build
 
 from hypersqlite.expr import count
 from hypersqlite.expr import sum as total
-from hypersqlite.predicate import window
+from hypersqlite.predicate import keeps_all, window
 from hypersqlite.roles import (
     Budget,
     BudgetError,
@@ -403,3 +403,154 @@ def test_a_model_the_role_does_not_see_is_403_whatever_the_key(world: World) -> 
         head = _token('hosts')
         for key in (str(some), 'not-a-key'):
             assert client.get(f'/task/{key}', headers=head).status_code == 403
+
+
+# -- a scope on the key alone: a chunk it cuts is judged by the key alone
+
+
+def test_keeps_all_is_judged_on_the_chunk() -> None:
+    a, b = uuid.UUID(int=10 << 80), uuid.UUID(int=20 << 80)
+    low, high = uuid.UUID(int=12 << 80).bytes, uuid.UUID(int=18 << 80).bytes
+    holds = {
+        Task.id >= a: True,
+        Task.id > uuid.UUID(bytes=low): False,  # the chunk's first key is not kept
+        Task.id <= b: True,
+        Task.id < uuid.UUID(bytes=high): False,
+        (Task.id >= a) & (Task.id <= b): True,
+        Task.id >= uuid.UUID(int=15 << 80): False,  # the scope cuts the chunk
+        (Task.id < a) | (Task.id > b): False,  # not one interval: not judged
+        ~(Task.id < a): True,  # a NOT that normalizes to a comparison
+        Task.status == 'x': False,
+    }
+    for condition, want in holds.items():
+        assert keeps_all(condition.pred, 'id', low, high) is want, condition
+    assert keeps_all(None, 'id', low, high)
+
+
+def _middle(world: World, ref: Any) -> uuid.UUID:
+    low, high = uuid.UUID(bytes=ref.key_min), uuid.UUID(bytes=ref.key_max)
+    keys = sorted(t.id for t in world.db.all(Task.where((Task.id >= low) & (Task.id <= high))))
+    return keys[len(keys) // 2]
+
+
+def test_a_cut_chunk_counts_no_stat_bound(world: World) -> None:
+    """At every chunk a key-only scope cuts, no Stat condition moves the count or explain()."""
+    if world.db.engine.test_mode:
+        pytest.skip('test mode keeps every chunk')
+    world.clock.advance(minutes=30)
+    refs = [r for r in world.db.engine.site.plan('task').chunks if r.key_min is not None]
+    a, b = _middle(world, refs[1]), _middle(world, refs[4])
+    now = world.clock()
+    scopes = [
+        Task.id.since('3h'),
+        Task.id <= a,
+        Task.id > a,
+        Task.id.window(now - timedelta(hours=5, minutes=50), now - timedelta(hours=2, minutes=10)),
+        (Task.id < a) | (Task.id > b),
+    ]
+    cuts = 0
+    for scope in scopes:
+        counted = {
+            kind: RoleStore(
+                world.db,
+                kind,
+                Role({Task: See(where=scope)}, budget=Budget(**{kind: 0})),
+                Who(iss=ISSUER, sub=ME),
+            )
+            for kind in KINDS
+        }
+        free = RoleStore(world.db, 'free', Role({Task: See(where=scope)}), Who(iss=ISSUER, sub=ME))
+        pred = free._store._scope_of(Task)
+        for ref in refs:
+            if keeps_all(pred, 'id', ref.key_min or b'', ref.key_max or b''):
+                continue
+            low, high = uuid.UUID(bytes=ref.key_min), uuid.UUID(bytes=ref.key_max)
+            rows = world.db.all(Task.where((Task.id >= low) & (Task.id <= high)))
+            if len(free.all(Task.where((Task.id >= low) & (Task.id <= high)))) in (0, len(rows)):
+                continue  # not cut: wholly hidden or wholly shown
+            cuts += 1
+            bound = (Task.id >= low) & (Task.id <= high)
+            for column in (Task.status, Task.owner):
+                values = sorted({getattr(r, column.info.name) for r in rows})
+                sweep = sorted({v for x in values for v in (x, x[:-1], x + 'z')} | {'', '~'})
+                for make in (
+                    lambda v, c=column: c > v,
+                    lambda v, c=column: c < v,
+                    lambda v, c=column: c == v,
+                ):
+                    for role in counted.values():
+                        assert len({kept(role, Task.where(make(v) & bound)) for v in sweep}) == 1
+                    shown = {
+                        free.explain(Task.where(make(v) & bound)).splitlines()[-1] for v in sweep
+                    }
+                    assert len(shown) == 1, shown
+    assert cuts >= len(scopes)
+
+
+def test_the_route_at_a_cut_chunk(tmp_path: Path) -> None:
+    """One hidden row in a chunk the scope cuts holds a status no visible row has. Conditions
+    either side of it keep the same visible rows, and on one worker give the same aggregate to
+    the last bit at every routing bar; from the plan's own chunks they would not."""
+    made = build(tmp_path, hours=8, per_hour=40, seed=6)
+    try:
+        if made.db.engine.test_mode:
+            pytest.skip('test mode keeps every chunk')
+        db = made.db
+        db.executor.workers = 1
+        refs = [r for r in db.engine.site.plan('task').chunks if r.key_min is not None]
+        cut = refs[2]
+        low, high = uuid.UUID(bytes=cut.key_min), uuid.UUID(bytes=cut.key_max)
+        inside = sorted(t.id for t in db.all(Task.where((Task.id >= low) & (Task.id <= high))))
+        start = inside[len(inside) // 2]  # the scope begins mid-chunk
+        for k in inside:
+            db.set(Task, k, status='completed', duration=0.0)
+        db.set(Task, inside[0], status='pending')  # hidden, and no visible row has it
+        later = [r for r in refs if (r.key_min or b'') > (cut.key_max or b'')]
+        duck = duckdb.connect()
+        duck.execute('SET threads = 1')
+        rng = random.Random(1)
+        choices = [1.0, -1.0, 1e100, -1e100, 1e16, -1e16, 0.1, 3.3, 2.0**53]
+        while True:
+            values = [rng.choice(choices) * rng.random() for _ in later]
+            summed = duck.execute('SELECT fsum(x) FROM (SELECT unnest(?) AS x)', [values])
+            if summed.fetchone()[0] != math.fsum(values):  # type: ignore[index]
+                break
+        for ref, value in zip(later, values, strict=True):
+            span = (Task.id >= uuid.UUID(bytes=ref.key_min)) & (
+                Task.id <= uuid.UUID(bytes=ref.key_max)
+            )
+            for i, row in enumerate(db.all(Task.where(span))):
+                db.set(
+                    Task,
+                    row.id,
+                    status='queued' if i == 0 else 'completed',
+                    duration=value if i == 0 else 0.0,
+                )
+        made.clock.advance(hours=1)
+        db.engine.maintain()
+        db.duck(t'SELECT count(*) FROM {Task}')
+        role = RoleStore(
+            db, 'from', Role({Task: See(where=Task.id >= start)}), Who(iss=ISSUER, sub=ME)
+        )
+        moved = []
+        for bar in range(0, 600, 10):
+            role._store.duck_rows, role._store.duck_rows_per_chunk = bar, 0
+            for edged in (True, False):
+                role._store.edged = frozenset({Task}) if edged else frozenset()
+                answers = {
+                    tuple(
+                        sorted(
+                            role.all(
+                                Task.where(Task.status > v).agg(n=count(), s=total(Task.duration))
+                            )[0].items()
+                        )
+                    )
+                    for v in ('o', 'pe', 'pending', 'pz')
+                }
+                if edged:
+                    assert len(answers) == 1, (bar, answers)
+                else:
+                    moved.append(len(answers) > 1)
+        assert any(moved)  # judged by its Stat bounds, the cut chunk moved the sum
+    finally:
+        made.close()

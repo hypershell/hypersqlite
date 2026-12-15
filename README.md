@@ -61,24 +61,36 @@ Server (`hypersqlite[server]`).
 
 ## Documentation
 
-- [docs/guide.md](docs/guide.md) is the user guide: models, writing, reading, how a query runs,
-  the rules that keep answers the same on every route, scoped stores, the DuckDB hatch and
-  the awaitable store.
-- [docs/reference.md](docs/reference.md) covers every public name, its arguments and what it
-  raises.
-- [docs/server.md](docs/server.md) covers roles and the Server: a service in one file
-  ([examples/tasks.py](examples/tasks.py)), the generated routes, tokens and the commands.
-- [docs/layout.md](docs/layout.md) describes the files on disk and the guarantees the library
-  keeps between them.
-- [docs/engine-guide.md](docs/engine-guide.md) and [docs/engine-reference.md](docs/engine-reference.md)
-  describe the engine beneath the typed surface, `hypersqlite.tables`, and the `db` commands.
-- [examples/](examples/) holds worked examples: nine scenarios on the typed surface, a task
-  service in one file, and a task queue, an event stream and operations on the engine. Each checks its answers against a plain
-  SQLite database.
-- [experiments/](experiments/) holds the measurements behind the design (E1 to E21), each with
-  its script.
-- [interfaces/](interfaces/) holds the interface proposals and prototypes that preceded the
+- [docs/guide.md][guide] is the user guide: models, writing, reading, how a query runs, the rules
+  that keep answers the same on every route, scoped stores, the DuckDB hatch and the awaitable
+  store.
+- [docs/reference.md][reference] covers every public name, its arguments and what it raises.
+- [docs/server.md][server] covers roles and the Server: a service in one file
+  ([examples/tasks.py][tasks]), the generated routes, tokens and the commands.
+- [docs/layout.md][layout] describes the files on disk and the guarantees the library keeps
+  between them.
+- [docs/engine-guide.md][engine-guide] and [docs/engine-reference.md][engine-reference] describe
+  the engine beneath the typed surface, `hypersqlite.tables`, and the `db` commands.
+- [examples/][examples] holds worked examples: nine scenarios on the typed surface, a task
+  service in one file, and a task queue, an event stream and operations on the engine. Each
+  checks its answers against a plain SQLite database.
+- [experiments/][experiments] holds the measurements behind the design (E1 to E23), each with its
+  script.
+- [interfaces/][interfaces] holds the interface proposals and prototypes that preceded the
   library, kept as the record of the choice.
+- [CHANGELOG.md][changelog] lists what each release holds.
+
+[guide]: https://github.com/hypershell/hypersqlite/blob/main/docs/guide.md
+[reference]: https://github.com/hypershell/hypersqlite/blob/main/docs/reference.md
+[server]: https://github.com/hypershell/hypersqlite/blob/main/docs/server.md
+[tasks]: https://github.com/hypershell/hypersqlite/blob/main/examples/tasks.py
+[layout]: https://github.com/hypershell/hypersqlite/blob/main/docs/layout.md
+[engine-guide]: https://github.com/hypershell/hypersqlite/blob/main/docs/engine-guide.md
+[engine-reference]: https://github.com/hypershell/hypersqlite/blob/main/docs/engine-reference.md
+[examples]: https://github.com/hypershell/hypersqlite/tree/main/examples
+[experiments]: https://github.com/hypershell/hypersqlite/tree/main/experiments
+[interfaces]: https://github.com/hypershell/hypersqlite/tree/main/interfaces
+[changelog]: https://github.com/hypershell/hypersqlite/blob/main/CHANGELOG.md
 
 ## Requirements
 

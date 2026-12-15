@@ -1,0 +1,45 @@
+# Lint and test on every push to main and every pull request. Nothing here builds, tags,
+# releases or publishes, and the workflow reads the repository's contents only.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Install the locked dependencies (Python from .python-version)
+        run: uv sync --locked
+      - name: Ruff
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      # The library never installs a DuckDB extension itself. Installing the sqlite extension
+      # into a directory here lets the tests convert replicas through it, as well as by streaming.
+      - name: Install DuckDB's sqlite extension
+        run: |
+          directory="$RUNNER_TEMP/duckdb-extensions"
+          uv run python -c 'import sys, duckdb; duckdb.connect(config={"extension_directory": sys.argv[1]}).install_extension("sqlite")' "$directory"
+          echo "HYPERSQLITE_DUCKDB_EXTENSIONS=$directory" >> "$GITHUB_ENV"
+      - name: Tests
+        run: uv run pytest -q -rs

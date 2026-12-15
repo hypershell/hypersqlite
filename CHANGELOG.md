@@ -4,7 +4,7 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Until 1.0, an alpha's interfaces may change.
 
-## Unreleased
+## 0.1.0a1 - 2026-12-15
 
 The first working release. Everything below is new since `0.0.0a0`.
 

@@ -87,7 +87,8 @@ db.delete_where(Task.where(Task.status == 'lost'))
 ```
 
 Inserts go to the active chunk. `set` and `delete` find the row's chunk by key: a lookup that
-stays flat as chunks grow (E20). A write to a sealed chunk runs the engine's update cycle, so
+stays flat as chunks grow (E20). A row whose chunk `drop_before` removes while the call runs
+counts as no row: `delete` answers False, as `set` answers None. A write to a sealed chunk runs the engine's update cycle, so
 plans keep that chunk until the write is done and its bounds are copied back. A delete there
 also recounts the chunk's rows, and leaves its replica stale until maintenance rebuilds it. The
 store never reads a stale replica, so a deleted row never comes back through one (the engine's

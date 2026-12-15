@@ -162,5 +162,5 @@ def test_a_bulk_delete_still_reports_the_failure(
     key = oldest(world)
     with dropped_mid_call(world, key, where, monkeypatch):
         report = world.db.delete_many(Task, [key])
-    assert not report.complete and report.rows == 0
-    assert [type(e) for e in report.failed.values()] == [str]
+    assert not report.complete and report.rows == 0 and report.missing == []
+    assert [text.split(':')[0] for text in report.failed.values()] == ['KeyError']

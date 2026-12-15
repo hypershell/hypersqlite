@@ -640,8 +640,18 @@ class Store:
     def delete(self, model: type, key: Any) -> bool:
         """Delete the row with this key, and say whether a row went. A key with no row, or one
         the scope hides, is not an error. On a hyper table the key finds its chunk, and the
-        delete runs there as an ordinary one (a sealed chunk under a claim, as `set` writes)."""
-        report = self._keyed(model, [key], self._deleter(model), recount=True, raises=True)
+        delete runs there as an ordinary one (a sealed chunk under a claim, as `set` writes). A
+        row whose chunk `drop_before` removes while the call runs is no row: False, as `set`
+        answers None."""
+        try:
+            report = self._keyed(model, [key], self._deleter(model), recount=True, raises=True)
+        except KeyError:
+            # the row's chunk left the index between the find and the write: only drop_before
+            # does that, and only to a chunk whose rows are all past its cutoff, so the row is
+            # gone. Any other KeyError, with the row still there, is raised as it was.
+            if not info_of(model).hyper or self.get(model, key) is not None:
+                raise
+            return False
         return report.rows == 1
 
     def delete_many(self, model: type, keys: Iterable[Any]) -> WriteReport:

@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to HyperSQLite are listed here, newest first. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[PEP 440](https://peps.python.org/pep-0440/). Until 1.0, an alpha's interfaces may change.
+
+## Unreleased
+
+The first working release. Everything below is new since `0.0.0a0`.
+
+### The typed surface
+
+- **Models.** A msgspec model class is the table, the row and the wire type at once. `Table` is an
+  ordinary table in `index.db`; `Hyper` is a hyper table, chunked by time on its uuid7 key, with
+  `rotate` (by time or size), `grace` and `columnar_after`. Columns are declared as `Key`,
+  `Stat` (bounds recorded per sealed chunk, so conditions on it prune chunks), `Col`, `Indexed`
+  and `Ref`, with `NULL`, `MINT` and `default`.
+- **Store.** `Store(path, *models)` opens or creates a store: a directory with `index.db` and the
+  chunk files. A hyper row's id is always minted, in order, under a lock.
+- **Writing.** `insert` and `insert_many`; `set`, `set_where` and `set_many`; `delete`,
+  `delete_many` and `delete_where`. The bulk calls return a `WriteReport` with the rows written,
+  the chunks touched and what failed. `transaction()` makes one block of ordinary-table writes,
+  all or nothing.
+- **Reading.** `get` reads one row by key. `all` and `first` take typed queries built from the
+  model's columns: `where` (with conditions such as `Task.id.since('1h')`), `newest`, `page`,
+  `group`, `agg` (`count`, `sum`, `avg`, `min`, `max`, `median`, `quantile`,
+  `count_distinct`) and `into` a model of your own. `explain` shows the plan.
+- **The planner.** It decides which chunks to read from their recorded bounds, what to run on
+  each and how to combine the parts. Large aggregates go to DuckDB over the Parquet replicas of
+  fresh sealed chunks and to SQLite for every other chunk (the split plan), with DuckDB's
+  threads capped. Every route gives the same answer.
+- **Scoped stores.** `db.scoped(condition)` narrows a store for one caller: reads are filtered,
+  writes are checked and inserts are stamped.
+- **The hatch.** `db.duck(t'...')` runs DuckDB SQL written as a t-string, with models and queries
+  as relations and values bound.
+- **Awaiting.** `hypersqlite.aio.Store` has the same names, awaited.
+- **Ids.** `id_time` and `id_floor` read and make uuid7 bounds; the minter steps past the last id
+  by a random amount.
+- **Test mode.** `HYPERSQLITE_TEST_MODE=1`, or `Store(path, test_mode=True)`, turns pruning off,
+  so a suite that passes both ways shows that pruning never drops a row.
+
+### Roles and the Server
+
+- **Roles.** `Role`, `Roles`, `See` and `Budget` say what an identity may read and change, with
+  row scopes, grants for writes and deletes, and budgets on the chunks, rows and bytes a plan may
+  keep. `db.as_role` gives a narrowed store in-process. A role whose scope hides rows never
+  chooses a key, counts its budget over its own time window, gets a narrowed plan and route, and
+  gets a `RoleReport` from a bulk write, which names no chunk.
+- **The Server** (`hypersqlite[server]`). Generated routes for each model over authenticated
+  HTTP, built on Litestar, with identity tokens signed by the application's key.
+  `DELETE /{table}/{key}` deletes one row.
+- **Commands.** `serve`, `role` and `token`, for a CmdKit application.
+
+### The engine
+
+- **Chunks.** Each hyper table keeps its rows in time-ordered SQLite chunk files named by a
+  uuid7, tracked in `index.db` with per-column bounds for each sealed chunk. Chunks rotate by
+  time or size, seal after grace and keep their `.db` file as the source of truth.
+- **Replicas.** Sealed chunks get Parquet replicas that DuckDB reads, converted through DuckDB's
+  sqlite extension when an extension directory is set (`HYPERSQLITE_DUCKDB_EXTENSIONS`) and by
+  streaming rows otherwise. The library never installs or autoloads an extension.
+- **Maintenance.** `db.maintain()` rotates, seals, builds due replicas and collects files under a
+  lease, so one process at a time does it. `drop_before` drops old rows; `check` and
+  `check(repair=True)` find and clear stale claims and wrong bounds; `rebuild_index` restores
+  lost registrations.
+- **The `db` command.** `info`, `chunks`, `check`, `maintain`, `rotate`, `seal`, `warm`, `gc`,
+  `drop` and `rebuild`, for a CmdKit application.
+- **`hypersqlite.tables`.** The engine beneath the typed surface, with its own guide and
+  reference.
+
+### Known limits
+
+- One host, on a local filesystem: SQLite's WAL mode needs shared memory.
+- A key is unique within a chunk, not across chunks.
+- Which columns carry stats, and a hyper table's indexes, are fixed when the table is made hyper.
+- Importing history with old ids is not supported.
+
+## 0.0.0a0
+
+- Reserves the name on PyPI. An empty package.

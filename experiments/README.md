@@ -46,5 +46,6 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e21_routing.py` | With DuckDB's threads capped at the store's maximum, where do SQLite partials and DuckDB cross, and what are the routing rule's numbers? What would a split plan gain on a window that reaches the live chunk, and what does the split as built do? | `E21_SIZES`, `E21_RUNS` |
 | `e22_write_grid.py` | What do `set_many` and the block save over one-row calls? What does a delete in a sealed chunk cost against a set? | `E22_SIZES`, `E22_RUNS`, `E22_CALLS` |
 | `e23_scoped_routing.py` | For a role whose scope hides rows, the aggregate's route comes from the time window: on E21's points where DuckDB won, does it still win under an owner scope keeping 1% or 10% of the rows, with the scope column indexed and not? | `E23_POINTS`, `E23_RUNS` |
+| `e24_backup_copies.py` | For a backup: are two backup-API copies of one chunk version the same bytes? Which zstd level? What does a naive restore of a chunk sealed during the copy do? | `E24_ROWS`, `E24_LEVELS` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

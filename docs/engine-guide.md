@@ -239,10 +239,13 @@ $ pipeline db check --repair
 $ pipeline db warm alert                    # build the replicas columnar_after makes due
 $ pipeline db drop alert --before 2026-01-01 --yes
 $ pipeline db rebuild alert
+$ pipeline db backup                        # one backup to backup.target
 ```
 
 The site directory is the application's `database.path` setting, by default `db` in the program's
-lib directory.
+lib directory. `db backup`, `db backups`, `db verify`, `db restore` and `db probe` back the site up
+to `backup.target` and restore it from there ([guide](guide.md#backup-and-restore),
+[layout](layout.md#a-backup-target)).
 
 ### Retention
 

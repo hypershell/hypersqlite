@@ -47,6 +47,7 @@ from cmdkit.exit import ExitStatus, Failure
 from cmdkit.options import Options, argument, option, setting
 from cmdkit.types import DateTime, TimeDelta
 
+from hypersqlite.backup import BackupError, Directory, Target, backups, probe, restore, verify
 from hypersqlite.ids import id_floor, id_time
 from hypersqlite.model import info_of
 from hypersqlite.tables import Store, describe
@@ -62,6 +63,7 @@ __all__ = [
     'DatabaseCommand',
     'DbCommand',
     'ServerSettings',
+    'BackupSettings',
     'ServeCommand',
     'RoleCommand',
     'TokenCommand',
@@ -454,6 +456,207 @@ class DbChunks(Application, Database):
         print(f'{name}: {len(refs)} chunks')
 
 
+class BackupSettings(Options, section='backup'):
+    """
+    Backup.
+
+    Where ``db backup`` puts the site's backups: ``backup.target`` is a directory, or
+    ``s3://bucket/prefix`` on an S3-compatible store at ``backup.endpoint``, with static keys
+    (``backup.access_key`` and ``backup.secret_key``, or ``<PREFIX>_BACKUP_ACCESS_KEY`` and
+    ``<PREFIX>_BACKUP_SECRET_KEY`` in the environment). A backup needs put, get, head and list
+    on the target, and never deletes.
+    """
+
+    @setting
+    def backup_target(self, target: str = '') -> str:
+        """A directory, or s3://bucket/prefix."""
+        return target
+
+    @setting
+    def backup_endpoint(self, address: str = '') -> str:
+        """The S3-compatible store's address (https://..., or http:// for a local server)."""
+        return address
+
+    @setting
+    def backup_region(self, region: str = 'us-east-1') -> str:
+        """The region requests are signed for."""
+        return region
+
+    @setting
+    def backup_access_key(self, key: str = '') -> str:
+        """The S3 access key id."""
+        return key
+
+    @setting
+    def backup_secret_key(self, key: str = '') -> str:
+        """The S3 secret key (best kept in the environment)."""
+        return key
+
+    @setting
+    def backup_replicas(self, chosen: bool = True) -> bool:
+        """Put each sealed chunk's fresh Parquet replica in the backup too."""
+        return chosen
+
+    def backup_to(self) -> Target:
+        """The target these settings name."""
+        given = self.backup_target
+        if not given:
+            raise Failure(
+                'set backup.target: a directory, or s3://bucket/prefix', ExitStatus.CONFIG
+            )
+        if given.startswith('s3://'):
+            raise Failure('S3 targets are not built yet', ExitStatus.CONFIG)
+        return Directory(given)
+
+
+def _failed(error: BackupError | OSError) -> Failure:
+    return Failure(
+        str(error), ExitStatus.DATA if isinstance(error, BackupError) else ExitStatus.IO_ERROR
+    )
+
+
+def _size(count: float) -> str:
+    for unit in ('B', 'KiB', 'MiB', 'GiB'):
+        if count < 1024 or unit == 'GiB':
+            return f'{count:.0f} {unit}' if unit == 'B' else f'{count:.1f} {unit}'
+        count /= 1024
+    return f'{count:.1f} TiB'
+
+
+class DbBackup(Application, Database, BackupSettings):
+    """
+    Back up the site to backup.target.
+
+    Sealed chunks the last backup already holds are named again, not copied; the rest go up
+    compressed, with this backup's copy of index.db, then its manifest, last. Status 75 while
+    another backup of this site is running.
+    """
+
+    name = 'backup'
+
+    def run(self) -> int:
+        target = self.backup_to()
+        try:
+            report = self.store.backup(target, replicas=self.backup_replicas)
+        except (BackupError, OSError) as error:
+            raise _failed(error) from error
+        if report is None:
+            print('another backup of this site is running')
+            return ExitStatus.TEMPORARY
+        print(
+            f'backup {report.name}: {report.shared} sealed chunks ({report.reused} named again '
+            f'from {report.parent or "no parent"}, {report.found} already there), {report.live} '
+            f'live, {report.replicas} replicas; {report.uploaded} objects, '
+            f'{_size(report.written)} written in {report.seconds:.1f}s'
+        )
+        return ExitStatus.SUCCESS
+
+
+class DbBackups(Application, BackupSettings):
+    """List the backups in backup.target, newest first."""
+
+    name = 'backups'
+
+    def run(self) -> None:
+        try:
+            found = backups(self.backup_to())
+        except (BackupError, OSError) as error:
+            raise _failed(error) from error
+        for item in found:
+            print(item.name)
+        if not found:
+            print('no backups')
+
+
+class DbVerify(Application, BackupSettings):
+    """
+    Check a backup in backup.target (default: the newest) against its manifest.
+
+    Every object must be there at its size; with --full every byte is read and checked.
+    Exits with status 65 if anything is missing or wrong.
+    """
+
+    name = 'verify'
+
+    @argument
+    def backup(self, name: str | None = None) -> str | None:
+        """The backup to check (default: the newest)."""
+        ...
+
+    @option
+    def full(self, chosen: bool = False) -> bool:
+        """Read every object and check its checksum."""
+        ...
+
+    def run(self) -> int:
+        try:
+            report = verify(self.backup_to(), self.backup, full=self.full)
+        except (BackupError, OSError) as error:
+            raise _failed(error) from error
+        for label, keys in (
+            ('missing', report.missing),
+            ('wrong size', report.wrong_size),
+            ('wrong checksum', report.wrong_checksum),
+        ):
+            for key in keys:
+                print(f'{report.name}: {label}: {key}')
+        how = 'read and checked' if report.full else 'present at their sizes'
+        if report.ok:
+            print(f'{report.name}: ok, {report.objects} objects {how}')
+            return ExitStatus.SUCCESS
+        return ExitStatus.DATA
+
+
+class DbRestore(Application, Database, BackupSettings):
+    """
+    Restore a backup from backup.target (default: the newest) into database.path.
+
+    database.path must hold no site: a missing folder, or an empty one. The site appears only
+    when it is whole and every table checks clean. The site is not opened first.
+    """
+
+    name = 'restore'
+
+    @argument
+    def backup(self, name: str | None = None) -> str | None:
+        """The backup to restore (default: the newest)."""
+        ...
+
+    def run(self) -> None:
+        try:
+            report = restore(self.backup_to(), self.database_path, self.backup)
+        except (BackupError, OSError) as error:
+            raise _failed(error) from error
+        print(
+            f'restored {report.name} into {report.path}: {report.chunks} chunks ({report.live} '
+            f'live), {report.replicas} replicas, {_size(report.bytes)} read in '
+            f'{report.seconds:.1f}s'
+        )
+
+
+class DbProbe(Application, BackupSettings):
+    """
+    Check backup.target before first use: put, head, list and get must work.
+
+    Writes one small object under probe/ and deletes it if delete is allowed (a backup never
+    deletes, so a target that refuses it is fine). Exits with status 69 if a needed call fails.
+    """
+
+    name = 'probe'
+
+    def run(self) -> int:
+        report = probe(self.backup_to())
+        for step in ('put', 'head', 'list', 'get', 'delete'):
+            done = getattr(report, step)
+            why = report.errors.get(step, '')
+            if step == 'delete':
+                state = 'allowed' if done else 'not allowed (a backup never deletes)'
+            else:
+                state = 'ok' if done else 'FAILED'
+            print(f'{step}: {state}{f" ({why})" if why and not done else ""}')
+        return ExitStatus.SUCCESS if report.ok else ExitStatus.UNAVAILABLE
+
+
 class DatabaseCommand(ApplicationGroup):
     """
     Look after the application's database.
@@ -462,6 +665,9 @@ class DatabaseCommand(ApplicationGroup):
     application's models, which name tables here as well as their table names do.
     ``maintain``, ``seal`` and ``warm`` take the site's maintenance lease, so no two of them
     run at once; ``rotate``, ``gc``, ``drop``, ``rebuild`` and ``check --repair`` do not.
+    ``backup``, ``backups``, ``verify``, ``restore`` and ``probe`` use ``backup.target``;
+    ``backup`` takes the site's backup lease, and ``restore`` goes only into an empty
+    ``database.path``.
     """
 
     name = 'db'
@@ -476,6 +682,11 @@ class DatabaseCommand(ApplicationGroup):
         DbGc,
         DbDrop,
         DbRebuild,
+        DbBackup,
+        DbBackups,
+        DbVerify,
+        DbRestore,
+        DbProbe,
     )
 
 

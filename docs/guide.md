@@ -375,3 +375,76 @@ process at a time does it. Run it from a timer, or the `db maintain` command fro
 
 One host: many processes may share a store, with many readers and one writer at a time per
 chunk, on a local filesystem.
+
+## Backup and restore
+
+A backup copies a store to a second place, a directory or a bucket on an S3-compatible store,
+and a restore makes a new store from one.
+
+```python
+from hypersqlite.backup import backups, restore, verify
+
+report = db.backup('/mnt/backups/tasks')  # a directory, by its path
+for item in backups('/mnt/backups/tasks'):  # newest first
+    print(item.name)  # its UTC time: 2026-12-15T18-00-00Z
+verify('/mnt/backups/tasks')  # the newest: every object there at its size
+verify('/mnt/backups/tasks', full=True)  # every byte read and checked
+restore('/mnt/backups/tasks', 'data/restored')  # the newest, into an empty folder
+```
+
+**Backups are incremental.** A sealed chunk is stored once, under a name made of its id, its
+version and a hash of its content, and every later backup that holds it names that one object
+again without copying it. Each backup also stores its own copy of `index.db`, which holds your
+ordinary tables and the chunks' bookkeeping, and copies of the chunks still being written. So
+every backup is complete by itself, and a restore needs only that one. Each run pays for a whole
+`index.db`, compressed, plus whatever changed since the last backup.
+
+**A backup runs when you call it:** `db.backup(target)`, or `db backup` from cron. Maintenance
+never starts one, and nothing runs on a schedule. One backup of a store runs at a time, under a
+lease: another answers None (`db backup` exits with status 75). While one runs, the files that
+maintenance would delete wait for it. `db.backup(target, replicas=False)` leaves the sealed
+chunks' Parquet replicas out; a restore then builds them again when a session needs them.
+
+**What a restore gives back.** A backup's first step is a copy of `index.db`, and that moment
+is the backup's point in time:
+
+- every row of your ordinary tables as it stood at that moment;
+- every row of a hyper table written before it;
+- possibly some rows of a hyper table written after it, up to the moment that row's chunk was
+  copied, a moment later. Rows written after that are not in the backup.
+
+A restore goes only into an empty folder: one that does not exist yet, an empty one, or a fresh
+volume holding only `lost+found`. It downloads into a hidden folder inside it, checks every
+object against the backup's manifest, and makes the store the library's own: no process of the
+old store holds anything in it. It checks every table, and only then does the store appear,
+`index.db` last. Until then there is no store at that path, and a restore that fails leaves the
+folder as it found it.
+
+**The commands and settings.** `DatabaseCommand` has `backup`, `backups`, `verify`, `restore`
+and `probe`, which read the `backup` settings:
+
+```console
+$ tasks db probe                   # check the target before first use
+$ tasks db backup                  # one backup to backup.target
+$ tasks db backups                 # list them, newest first
+$ tasks db verify [NAME] [--full]  # the newest, or the one named
+$ tasks db restore [NAME]          # into database.path, which must hold no store
+```
+
+```toml
+[backup]
+target = "/mnt/backups/tasks"      # a directory
+replicas = true
+```
+
+**For operators.**
+
+- A backup needs to put, get, head and list objects in the target. It never deletes, so a
+  target that refuses deletes is fine; `db probe` says which calls work.
+- Objects under `chunks/` are shared by many backups. Never give them an expiry by age.
+- Nothing prunes old backups yet. A backup's own folder, `backups/NAME/`, is used by that backup
+  alone; an object under `chunks/` may be named by any backup.
+- A run that fails leaves objects under its own `backups/NAME/` with no `manifest.json`. That
+  is not a backup: nothing reads it and `backups()` does not list it.
+
+The layout of a target, and the rules a backup keeps, are in [layout.md](layout.md).

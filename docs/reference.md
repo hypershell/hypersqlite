@@ -160,6 +160,7 @@ holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
 | `db.as_role(name, who)` | a `RoleStore`: the store as role `name` sees it for identity `who` ([server.md](server.md)); ScopeError for an unknown role |
 | `db.members` | the membership table: `add(iss, sub, role)`, `drop(iss, sub, role=None)`, `of(iss, sub)`, `all()` |
 | `db.maintain(keep_lease=False)` | one maintenance pass (None: another process holds the lease) |
+| `db.backup(target, *, replicas=True)` | one backup to a directory (by its path) or a `hypersqlite.backup.Target`: a `BackupReport`, or None while another backup runs; a scoped store raises ScopeError ([guide](guide.md#backup-and-restore), [engine reference](engine-reference.md#backup-hypersqlitebackup)) |
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |
 

@@ -25,6 +25,7 @@ SQLite partials (a split); DuckDB's threads, replica builds included, are capped
 from __future__ import annotations
 
 import copy
+import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -52,6 +53,7 @@ from hypersqlite.scope import columns, equalities, holds
 
 if TYPE_CHECKING:
     from hypersqlite.aio import Store as AsyncStore
+    from hypersqlite.backup import BackupReport, Target
     from hypersqlite.roles import Members, Roles, RoleStore, Who
 
 __all__ = ['Store', 'WriteReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
@@ -920,6 +922,20 @@ class Store:
         self._not_a_block('maintain()')
         self._not_holding('maintain()')
         return self.engine.maintain(keep_lease=keep_lease)
+
+    def backup(
+        self, target: Target | str | os.PathLike[str], *, replicas: bool = True
+    ) -> BackupReport | None:
+        """One backup of the site to a target: a directory by its path, or a
+        `hypersqlite.backup.Target` such as `S3` (see hypersqlite.backup). Sealed, clean chunks
+        the last backup holds are named again, not copied. None while another backup of this
+        site holds its lease. `replicas=False` leaves the Parquet replicas out. A scoped store
+        refuses: a backup holds every row."""
+        self._not_a_block('backup()')
+        self._not_holding('backup()')
+        if self.scope:
+            raise ScopeError('a scoped store does not back up: a backup holds every row')
+        return self.engine.backup(target, replicas=replicas)
 
     # -- lifetime
 

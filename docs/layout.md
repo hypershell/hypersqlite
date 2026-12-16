@@ -26,7 +26,8 @@ The application's ordinary tables, plus:
 | `<table>` | The tracking table, named after the hyper table. One row per chunk (described below). A partial unique index allows exactly one `active` row. Other indexes find the live chunks, the dirty ones, and the chunks that can hold a key (E20). |
 | `_deferred` | Files to delete once their grace has passed: superseded replicas and dropped chunks. |
 | `_claim` | One row per write context holding a closing or sealed chunk: table, chunk, host, process id, start time. |
-| `_lease` | Named leases (`maintain`): owner and expiry. |
+| `_lease` | Named leases (`maintain`, and `backup` while a backup runs): owner and expiry. |
+| `_backup` | Backup bookkeeping: `parent`, the name and manifest id of the backup this site made, or was restored from, last. |
 
 A tracking row has these columns:
 
@@ -119,7 +120,83 @@ version and the registration.
   the lease after each table. The single steps (`rotate_due`, `seal_due`, `warm_due`, `gc`) do not
   take the lease. Writers and readers never need it. A pass renews the lease between chunks, and
   a process that finds it held elsewhere reads that without taking the write lock.
+- A backup runs under its own lease, `backup`, renewed before each copy and each object, so one
+  backup of a site runs at a time. `gc` deletes nothing while that lease is live (below).
 - Ruled, not yet built (2026-12-12): automatic maintenance triggered by inserts. `_lease` gains a
   column for the next due time, written when a pass ends and read by every process before it
   tries for the lease, so at most one pass runs per interval. It relies on
   SQLite's file locking, so on a network filesystem it is turned off and one maintainer runs.
+
+## A backup target
+
+A backup goes to a second target: a directory, or a prefix in a bucket on an S3-compatible store.
+The layout is the same in both:
+
+```text
+target/
+  chunks/task/019b8d3a-….v3-9f2c1a7e5b0d4c11.db.zst   a sealed chunk at version 3, stored once
+  chunks/task/019b8d3a-….v3-41d0c2b8e6a9f702.pq       its replica, unchanged (optional)
+  backups/2026-12-15T18-00-00Z/
+    index.db.zst                                    this backup's copy of index.db
+    live/task/019b9f10-….db.zst                     chunks under a write, for this backup only
+    manifest.json                                   written last: every object, its size, checksum
+```
+
+- **A shared object,** `chunks/{table}/{chunk}.v{version}-{hash}.db.zst`, is one chunk at one
+  version: a copy made with SQLite's backup API, compressed with zstd at level 3. `{hash}` is the
+  first 16 hex digits of the copy's sha256. Two copies of one chunk version are the same bytes
+  (E24), so the name follows from the content, and two lines of a site that reach one version with
+  different rows (after a restore from an older backup) get two names. A replica,
+  `chunks/{table}/{chunk}.v{version}-{hash}.pq`, is the local file uploaded unchanged, its hash
+  taken over the file.
+- **A backup,** `backups/{stamp}/`, is named for its UTC time, to the second. A run takes the
+  first second, from now on, under which the target holds nothing.
+- **`index.db.zst`** is the backup's copy of `index.db`, taken first, with the backup API. It is the
+  only copy of the ordinary tables, and it decides what the backup holds.
+- **`live/{table}/{chunk}.db.zst`** holds every chunk the index copy records that is not stored as
+  a shared object: active, closing, sealed with `dirty > 0`, and sealed but written between the
+  index copy and the chunk's own copy. It belongs to that backup alone. An active chunk that has
+  no file yet (no row has reached it) has no object.
+- **`manifest.json`** lists every object the backup needs: for each, its key, its size in the
+  target, and the sha256 and length of its content (decompressed, for a `.zst`). It names the
+  index copy, each table's chunks with their state, version and objects, and its parent. A backup
+  exists once its manifest does.
+
+The rules a backup keeps:
+
+1. **Passive and write-once.** A backup never rewrites or deletes an object; a key that exists
+   is never written again. A shared object found already in the target (put by an earlier run
+   that died, or by a backup the site no longer counts as its parent) is named, not uploaded.
+2. **The manifest is last.** It is put only after every object it names has been found in the
+   target, by listing, at its size. A run that dies leaves objects under its own stamp with no
+   manifest: nothing reads them, and every earlier backup restores as before.
+3. **The index copy decides.** A chunk the copy records as sealed, with `dirty = 0`, at version
+   `v`, is copied; if its tracking row still says exactly that after the copy, the copy is
+   version `v` and goes under `chunks/`. Otherwise it goes under the backup's `live/`. The live
+   and dirty chunks are copied straight after the index, before anything is uploaded, so the
+   rows a restore may hold beyond the index copy span as short a time as the engine allows.
+4. **Reuse goes through the parent.** A chunk the parent backup's manifest names at the same
+   version is named again without being copied. The parent is the backup this site made, or
+   was restored from, last, kept in `_backup` with its manifest's id; a manifest that is gone, or
+   has another id, is no parent, and the run copies and hashes every sealed chunk instead.
+   Objects are never matched by their `{chunk}.v{version}-` prefix alone.
+5. **Every file the index copy names stays until it is copied.** `gc` deletes nothing while the
+   `backup` lease is live. It reads the lease and its list in one transaction, so a list read
+   before a backup began holds only files unregistered before that backup's index copy.
+6. **No transaction across the network.** A copy holds a read transaction on one file while it
+   copies; nothing holds an `index.db` transaction while it talks to the target.
+
+A restore downloads every object into a hidden folder inside the target folder and checks each
+one against the manifest before using it. Then it makes the site the engine's own:
+
+- It deletes every `_claim`, `_lease` and `_deferred` row, whatever host wrote it.
+- Every chunk from `live/` gets `dirty = 0`. A sealed one gets its bounds recomputed from its
+  rows, a new version, and no replica. An active or closing one whose file was sealed after the
+  index copy is unsealed, so the file agrees with its row (E24); maintenance seals it again.
+- Every shared chunk keeps its version, so the next backup names its object again, and its
+  `replica` column says whether its replica was restored.
+- Every chunk file is in WAL mode with incremental auto-vacuum, and a sealed one has its
+  triggers; `_backup` names the restored backup as the parent.
+
+`check` must then be clean on every table. Only then do the table folders move into place, and
+`index.db` last, linked so that it never replaces a site made meanwhile.

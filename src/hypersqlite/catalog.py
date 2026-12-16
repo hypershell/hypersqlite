@@ -68,6 +68,11 @@ LIBRARY_TABLES = (
         host TEXT NOT NULL,
         pid INTEGER NOT NULL,
         started TEXT NOT NULL)""",
+    # Backup bookkeeping (hypersqlite.backup): 'parent', the backup this site made, or was
+    # restored from, last, by name and manifest id.
+    """CREATE TABLE IF NOT EXISTS "_backup" (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL) STRICT""",
     # Who holds which of the application's roles: (issuer, subject, role). The roles themselves
     # are code; this is the membership the Server checks and the role command manages.
     """CREATE TABLE IF NOT EXISTS "_member" (

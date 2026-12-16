@@ -20,11 +20,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import os
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from string.templatelib import Template
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, overload
 
 import msgspec
 
@@ -35,6 +36,9 @@ from hypersqlite.planner import Planned
 from hypersqlite.query import Query
 from hypersqlite.store import Store as SyncStore
 from hypersqlite.store import WriteReport
+
+if TYPE_CHECKING:
+    from hypersqlite.backup import BackupReport, Target
 
 __all__ = ['Store']
 
@@ -178,6 +182,11 @@ class Store:
 
     async def maintain(self, *, keep_lease: bool = False) -> dict[str, Any] | None:
         return await self._run(self.sync.maintain, keep_lease=keep_lease)
+
+    async def backup(
+        self, target: Target | str | os.PathLike[str], *, replicas: bool = True
+    ) -> BackupReport | None:
+        return await self._run(self.sync.backup, target, replicas=replicas)
 
     async def close(self) -> None:
         await self._run(self.sync.close)

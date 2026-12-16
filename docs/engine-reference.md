@@ -44,7 +44,8 @@ A `Store` is a context manager. `close()` closes its connections.
 | `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on. The lease is renewed between chunks within a step and after each table; if another process took it over, the pass stops and the report has `'lease_lost': True`. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
 | `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. A lease held elsewhere is reported without taking `index.db`'s write lock. |
 | `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table. |
-| `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. |
+| `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. Deletes nothing while a backup of the site runs. |
+| `store.backup(target, *, replicas=True) -> BackupReport \| None` | One backup of the site to `target`: a directory by its path, or a `hypersqlite.backup.Target`. Runs under the `backup` lease; `None` while another backup holds it. `replicas=False` leaves the Parquet replicas out. See [Backup](#backup-hypersqlitebackup). |
 | `store.duckdb(*sources, live=True, tables=()) -> DuckSession` | One DuckDB session over several plans or tables, a view each. Ordinary tables in `sources` or `tables` are copied in. |
 | `store.info() -> list[dict]` | `Table.info()` for every table. `describe(info)` renders it as text. |
 | `store.test_mode` | Whether plans prune. |
@@ -244,6 +245,11 @@ status 75 if another process holds it.
 | `db gc` | Collect deferred files. | 0 |
 | `db drop TABLE --before TIME [--yes]` | Without `--yes`, say how many chunks may hold older rows. With it, run `drop_before`. | 0 |
 | `db rebuild TABLE` | `rebuild_index`. | 0 |
+| `db backup` | One backup to `backup.target`. | 75 if another backup holds the lease, 65 if the run fails |
+| `db backups` | The backups in `backup.target`, newest first. | 0 |
+| `db verify [NAME] [--full]` | `verify`: one line per object missing or wrong, or `ok`. | 65 if anything is missing or wrong |
+| `db restore [NAME]` | `restore` into `database.path`, which must hold no site; the site is not opened first. | 65 if it cannot |
+| `db probe` | `probe`: one line per call. | 69 if put, head, list or get fails |
 
 Unknown or non-hyper table names exit with status 2. When the application's class declares
 `models`, a model's name may stand for its table, and the site opens with the typed store, which
@@ -255,6 +261,7 @@ creates the models' tables. `ServeCommand`, `RoleCommand` and `TokenCommand` are
 | Mixin | Gives |
 |---|---|
 | `Database` | The settings `database.path` and `database.timeout`, and `self.store`, opened on first use and closed when the command ends. With `models` on the application's class, `self.db` is the typed store over them (with its `roles`), and `self.store` is its engine. `Database.database_clock` is a class attribute that tests set to inject a clock. |
+| `BackupSettings` | The settings `backup.target` (a directory), `backup.replicas` (default true), and for an S3 target `backup.endpoint`, `backup.region`, `backup.access_key` and `backup.secret_key` (`<PREFIX>_BACKUP_ACCESS_KEY` and `<PREFIX>_BACKUP_SECRET_KEY` in the environment). `self.backup_to()` is the target they name. |
 | `MaintainedDatabase` | Everything in `Database`, plus `--no-maintain` and `database.maintain_every` (default 60 s). `self.maintain()` runs a maintenance pass under the lease at most once per interval and returns what it did, or `None`. Call it from the command's own loop. A kept lease is given back when the command ends. |
 
 ```python
@@ -269,6 +276,24 @@ class Serve(Application, MaintainedDatabase):
             tasks.insert(batch)
             self.maintain()
 ```
+
+## Backup (`hypersqlite.backup`)
+
+Backup and restore to a second target. The layout and its rules are in [layout.md](layout.md).
+
+| Name | Behaviour |
+|---|---|
+| `backups(target) -> list[Backup]` | The backups with a manifest, newest first. `Backup.name` is the stamp; `Backup.time` its UTC time. |
+| `verify(target, name=None, *, full=False) -> VerifyReport` | Checks one backup (default: the newest) against its manifest: every object present at its size, and with `full` every object read and its content's sha256 compared. `VerifyReport` has `name`, `objects`, `missing`, `wrong_size`, `wrong_checksum` and `ok`. |
+| `restore(target, path, name=None) -> RestoreReport` | Restores the newest backup, or the named one, into `path`, which must not exist, be empty, or hold only `lost+found`. Raises `BackupError` for a path holding a site or anything else, a missing backup, or an object missing or failing its checksum; the path is then left as it was. `RestoreReport` has `name`, `path`, `chunks`, `live`, `replicas`, `bytes` (read) and `seconds`. |
+| `probe(target) -> ProbeReport` | Puts one small object under `probe/`, then heads, lists and gets it, and deletes it if it may. `ProbeReport` has `put`, `head`, `list`, `get`, `delete`, `errors` (by call) and `ok` (all but delete worked). |
+| `Target` | The protocol backup and restore talk to: `put(key, source)`, `get(key, into)`, `head(key) -> int \| None`, `list(prefix)` (keys and sizes) and `delete(key)`. `put` is all or nothing; `get` of a missing key raises `FileNotFoundError`. |
+| `Directory(path)` | A target in a directory: one file per key, put through a hidden file that is flushed and renamed into place. |
+| `BackupReport` | What one backup did: `name`, `parent`, `shared` (sealed chunks under `chunks/`), `reused` (of those, named again from the parent), `found` (copied and hashed, already in the target), `uploaded`, `live`, `replicas`, `written` (bytes put), `index_bytes`, `requests` (calls to the target), `gap` (seconds from the index copy to the last live copy) and `seconds`. |
+| `BackupError` | A backup, verify or restore that cannot go on. A subclass of `HyperError`. |
+
+`db.backup` on the typed store and its awaitable twin are the same call. A scoped store
+refuses it with `ScopeError`, and no role reaches it.
 
 ## Ruled, not yet built (2026-12-12)
 

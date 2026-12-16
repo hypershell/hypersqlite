@@ -62,8 +62,8 @@ Server (`hypersqlite[server]`).
 ## Documentation
 
 - [docs/guide.md][guide] is the user guide: models, writing, reading, how a query runs, the rules
-  that keep answers the same on every route, scoped stores, the DuckDB hatch and the awaitable
-  store.
+  that keep answers the same on every route, scoped stores, the DuckDB hatch, the awaitable
+  store, and backup and restore.
 - [docs/reference.md][reference] covers every public name, its arguments and what it raises.
 - [docs/server.md][server] covers roles and the Server: a service in one file
   ([examples/tasks.py][tasks]), the generated routes, tokens and the commands.
@@ -74,7 +74,7 @@ Server (`hypersqlite[server]`).
 - [examples/][examples] holds worked examples: nine scenarios on the typed surface, a task
   service in one file, and a task queue, an event stream and operations on the engine. Each
   checks its answers against a plain SQLite database.
-- [experiments/][experiments] holds the measurements behind the design (E1 to E23), each with its
+- [experiments/][experiments] holds the measurements behind the design (E1 to E24), each with its
   script.
 - [interfaces/][interfaces] holds the interface proposals and prototypes that preceded the
   library, kept as the record of the choice.

@@ -89,6 +89,7 @@ INDEX = 'index.db'
 RETRIES = 10
 ID_TOLERANCE = 300.0  # seconds: the default for how far from now an inserted id may lie
 LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
+BACKUP_LEASE = 'backup'  # held by a running backup (hypersqlite.backup); gc waits
 GUARD = 'hypersqlite: key refused by the write guard'
 CACHE_SIZE = 32
 HOST = socket.gethostname()
@@ -1747,16 +1748,35 @@ class Site:
         return sorted(added)
 
     def gc(self, table: str | None = None) -> list[Path]:
-        """Delete deferred files whose time has passed."""
-        now = format_time(self.clock())
+        """Delete deferred files whose time has passed; none while a backup runs.
+
+        A running backup holds the `backup` lease, and its copy of index.db may still name a
+        file deferred after that copy was taken, so gc holds off until the lease is given back
+        or lapses. The lease and the list are read in one transaction: a list read before the
+        lease was taken holds only files unregistered before any index copy under it.
+        """
+        clock = self.clock()
+        now = format_time(clock)
         query = 'SELECT path FROM "_deferred" WHERE after <= ?'
         params: list[Any] = [now]
         if table is not None:
             prefix = f'{table}/'
             query += ' AND substr(path, 1, ?) = ?'
             params += [len(prefix), prefix]
+        self.index.execute('BEGIN')
+        try:
+            lease = self.index.execute(
+                'SELECT expires FROM "_lease" WHERE name = ?', (BACKUP_LEASE,)
+            ).fetchone()
+            due = (
+                []
+                if lease is not None and parse_time(lease[0]) > clock
+                else self.index.execute(query, params).fetchall()
+            )
+        finally:
+            self.index.execute('COMMIT')
         removed = []
-        for (relative,) in self.index.execute(query, params).fetchall():
+        for (relative,) in due:
             self._beat()
             path = self.path / relative
             self._chunks.discard(path)

@@ -4,6 +4,29 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Until 1.0, an alpha's interfaces may change.
 
+## Unreleased
+
+### Added
+
+- **Backup and restore** (`hypersqlite.backup`). `db.backup(target)` copies a store to a
+  second target, a directory, under a lease of its own. Backups are incremental and passive: a
+  sealed chunk is stored once, named by its id, its version and a hash of its content, and later
+  backups name it again; each backup adds its own copy of `index.db`, the chunks still being
+  written, and a manifest written last. Nothing in the target is ever rewritten or deleted.
+  `backups`, `verify` (sizes, or every byte with `full=True`), `restore` (into an empty folder
+  only; the store appears only when it is whole and checks clean) and `probe`. `Target` is the
+  protocol an application's own target implements; `Directory` is the one built in.
+- **Commands:** `db backup`, `db backups`, `db verify`, `db restore` and `db probe`, with the
+  `backup` settings (`BackupSettings`).
+- **E24:** copies of one chunk version are the same bytes; the zstd level; a chunk sealed during
+  a backup.
+
+### Changed
+
+- `gc` deletes nothing while a backup of the store runs.
+- `index.db` gains a `_backup` table for the backup this store made, or was restored from,
+  last. An existing store gets it when it next opens; nothing is needed by hand.
+
 ## 0.1.0a1 - 2026-12-15
 
 The first working release. Everything below is new since `0.0.0a0`.

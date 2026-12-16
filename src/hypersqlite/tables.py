@@ -32,6 +32,7 @@ from typing import Any
 
 from cmdkit.logging import Rotation
 
+from hypersqlite.backup import BackupReport, Target, run_backup
 from hypersqlite.catalog import connect, immediate, quote, table_columns
 from hypersqlite.chunk import chunk_uri
 from hypersqlite.duck import DuckSession
@@ -44,7 +45,7 @@ from hypersqlite.site import Plan as EnginePlan
 __all__ = ['Store', 'Table', 'Column', 'Columns', 'Plan', 'Chunk', 'Policy', 'describe', 'render']
 
 INDEX = 'index.db'
-LIBRARY_TABLES = frozenset({'_hyper', '_deferred', '_lease', '_claim', '_member'})
+LIBRARY_TABLES = frozenset({'_hyper', '_deferred', '_lease', '_claim', '_member', '_backup'})
 _WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _DDL_ON_TABLE = {  # action -> position of the table name among the authorizer's arguments
     sqlite3.SQLITE_DROP_TABLE: 1,
@@ -803,8 +804,18 @@ class Store:
         return self.site.maintain(keep_lease=keep_lease)
 
     def gc(self) -> list[Path]:
-        """Delete files queued for deletion whose grace period has passed."""
+        """Delete files queued for deletion whose grace period has passed (none while a backup
+        runs)."""
         return self.site.gc()
+
+    def backup(
+        self, target: Target | str | os.PathLike[str], *, replicas: bool = True
+    ) -> BackupReport | None:
+        """One backup of the site to a target: a directory by its path, or a
+        `hypersqlite.backup.Target` such as `S3`. It runs under the site's backup lease and
+        answers None while another backup of this site holds it. With `replicas=False` the
+        sealed chunks' Parquet replicas are left out."""
+        return run_backup(self.site, target, replicas=replicas)
 
     def check(self, *, repair: bool = False) -> dict[str, CheckReport]:
         """check() for every hyper table."""

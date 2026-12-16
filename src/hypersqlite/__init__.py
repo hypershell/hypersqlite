@@ -45,7 +45,19 @@ from hypersqlite.expr import (
     sum,
 )
 from hypersqlite.ids import id_floor, id_time
-from hypersqlite.model import MINT, NULL, Col, Hyper, Indexed, Key, Ref, Stat, Table, default
+from hypersqlite.model import (
+    MINT,
+    NULL,
+    Col,
+    Hyper,
+    Indexed,
+    Key,
+    Mapped,
+    Ref,
+    Stat,
+    Table,
+    default,
+)
 from hypersqlite.planner import Planned
 from hypersqlite.query import Page, Query
 from hypersqlite.roles import Budget, BudgetError, Role, RoleReport, Roles, See, Who
@@ -54,7 +66,8 @@ from hypersqlite.store import Store, WriteReport
 __version__ = '0.1.0a1'
 
 __all__ = [
-    'Store', 'Table', 'Hyper', 'Key', 'Stat', 'Col', 'Indexed', 'Ref', 'MINT', 'NULL', 'default',
+    'Store', 'Table', 'Hyper', 'Key', 'Stat', 'Col', 'Indexed', 'Mapped', 'Ref', 'MINT', 'NULL',
+    'default',
     'Query', 'Page', 'Column', 'Where', 'Planned', 'WriteReport',
     'count', 'sum', 'avg', 'min', 'max', 'median', 'count_distinct', 'quantile',
     'id_floor', 'id_time',

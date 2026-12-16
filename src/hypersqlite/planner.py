@@ -21,6 +21,11 @@
    | join to an ordinary table | join, index.db attached | concatenate | in order, calling thread |
    | median, count_distinct, quantile | none | none | whole query in DuckDB |
 
+   A read of rows (first, all, newest) whose condition holds a Mapped column equal to one value,
+   alone or under AND, on a store with no scope on the model, reads through the column's map
+   (hypersqlite.maps): the chunks the map names and the ones it cannot vouch for, in the same
+   order as without it. Every other query, and every write by condition, plans as above.
+
 4. Route: SQLite fragments on the chunk files, or the whole query in DuckDB over the chunks'
    Parquet replicas (`engine='duckdb'` forces it, for the oracle). Median, count_distinct and
    quantile always run in DuckDB. A distributive aggregate splits: the sealed chunks it keeps
@@ -49,14 +54,15 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from hypersqlite import maps
 from hypersqlite.catalog import quote
 from hypersqlite.chunk import chunk_path
 from hypersqlite.duck import DuckSession, exact_filter
 from hypersqlite.errors import NotExactError, ScopeError, TransactionError
-from hypersqlite.execute import Executor, Fragment
+from hypersqlite.execute import Executor, Fragment, StandIn
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
-from hypersqlite.predicate import And, Pred, keeps_all, row_sql, window
+from hypersqlite.predicate import And, Atom, Pred, _sqlite_value, keeps_all, row_sql, window
 from hypersqlite.query import Query
 
 if TYPE_CHECKING:
@@ -336,8 +342,11 @@ def _sort_key(positions: list[tuple[int, bool]]) -> Callable[[tuple], tuple]:
     return key
 
 
-def plan(store: Store, query: Query[Any], *, engine: str | None = None) -> Planned:
-    """Plan a query on a store (its scope and clock), without running it."""
+def plan(
+    store: Store, query: Query[Any], *, engine: str | None = None, maps: bool = True
+) -> Planned:
+    """Plan a query on a store (its scope and clock), without running it. `maps=False`: never
+    through a map (a write by condition)."""
     minfo = info_of(query.model)
     pred = _scoped(store, query)
     whole = query.is_aggregate and not query.distributive
@@ -346,7 +355,30 @@ def plan(store: Store, query: Query[Any], *, engine: str | None = None) -> Plann
         raise ValueError('median, count_distinct and quantile run in DuckDB only')
     if route == 'duckdb':
         return _plan_duck(store, query, minfo, pred)
-    return _plan_sqlite(store, query, minfo, pred, route=engine is None)
+    mapped = _mapped(store, query, minfo, pred) if maps else None
+    return _plan_sqlite(store, query, minfo, pred, route=engine is None, mapped=mapped)
+
+
+def _mapped(
+    store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None
+) -> tuple[maps.MapInfo, Any] | None:
+    """The map a read of rows goes through, and the value it asks for, or None.
+
+    A read of rows (no aggregate, no join) of a hyper model the store does not scope, whose
+    condition holds a mapped column equal to one value at its top level (alone, or under AND).
+    """
+    if not minfo.hyper or pred is None or query.is_aggregate or query.joined is not None:
+        return None
+    if any(scope.models == {query.model} for scope in store.scope):
+        return None  # a row scope (a role's, or scoped()): read as without a map
+    from hypersqlite.predicate import _conjuncts, normalize
+
+    for item in _conjuncts(normalize(pred)):
+        if isinstance(item, Atom) and item.op == '=' and len(item.values) == 1:
+            found = store._map_for(minfo.table, item.column)
+            if found is not None:
+                return found, _sqlite_value(item.values[0])
+    return None
 
 
 def _engine_plan(store: Store, minfo: ModelInfo, pred: Pred | None) -> SitePlan:
@@ -520,14 +552,27 @@ def _agg_converters(query: Query[Any]) -> list[tuple[str, Callable[[Any], Any]]]
 
 
 def _plan_sqlite(
-    store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, *, route: bool = True
+    store: Store,
+    query: Query[Any],
+    minfo: ModelInfo,
+    pred: Pred | None,
+    *,
+    route: bool = True,
+    mapped: tuple[maps.MapInfo, Any] | None = None,
 ) -> Planned:
     index = store.engine.path / 'index.db'
     planned: dict[str, Any] = {}
 
     def chunk_refs() -> list[Any]:  # planned when a schedule needs every chunk kept
         if 'refs' not in planned:
-            planned['refs'], planned['considered'], planned['engine'] = _chunks(store, minfo, pred)
+            if mapped is not None:  # a read of rows through a map: the chunks it keeps, by id
+                planned['refs'] = maps.chunks(store.engine.site, store.executor, *mapped)
+                planned['considered'] = lambda: _chunks(store, minfo, None)[1]()
+                planned['engine'] = None
+            else:
+                planned['refs'], planned['considered'], planned['engine'] = _chunks(
+                    store, minfo, pred
+                )
         return planned['refs']
 
     def considered() -> int:
@@ -703,16 +748,26 @@ def _plan_sqlite(
         def run_newest() -> list[Any]:
             from operator import itemgetter
 
-            walked = (
-                fragment(ref, sql, b.params) for ref in site.walk(minfo.table, pred, prune=prune)
-            )
-            return decode(ex.newest(walked, query.limit_ or 0, key=itemgetter(key_pos)))  # type: ignore[arg-type]
+            if mapped is not None:
+                walked: Any = (
+                    item if isinstance(item, StandIn) else fragment(item, sql, b.params)
+                    for item in maps.walk(site, ex, *mapped)
+                )
+            else:
+                walked = (
+                    fragment(ref, sql, b.params)
+                    for ref in site.walk(minfo.table, pred, prune=prune)
+                )
+            return decode(ex.newest(walked, query.limit_ or 0, key=itemgetter(key_pos)))
 
+        schedule = 'newest chunk first, stop early'
+        if mapped is not None:
+            schedule += f', through the map of {mapped[0].column}'
         return Planned(
-            query, 'newest', 'sqlite', 'newest chunk first, stop early', [], considered,
-            predicate=pred, run=run_newest,
+            query, 'newest', 'sqlite', schedule, [], considered, predicate=pred, run=run_newest,
         )  # fmt: skip
     frags = fragments(sql, b.params)
+    through = '' if mapped is None else f', through the map of {mapped[0].column}'
     if orders:
         positions = []
         for o in orders:
@@ -729,8 +784,8 @@ def _plan_sqlite(
             return decode(list(merged))
 
         return Planned(
-            query, 'rows, ordered', 'sqlite', 'in order, k-way merge', frags, considered,
-            predicate=pred, run=run_merge,
+            query, 'rows, ordered', 'sqlite', f'in order, k-way merge{through}', frags,
+            considered, predicate=pred, run=run_merge,
         )  # fmt: skip
 
     def run_rows() -> list[Any]:
@@ -739,8 +794,8 @@ def _plan_sqlite(
         return decode([row for part in ex.each(frags) for row in part])
 
     return Planned(
-        query, 'join' if query.joined else 'rows', 'sqlite', 'in order', frags, considered,
-        predicate=pred, run=run_rows,
+        query, 'join' if query.joined else 'rows', 'sqlite', f'in order{through}', frags,
+        considered, predicate=pred, run=run_rows,
     )  # fmt: skip
 
 

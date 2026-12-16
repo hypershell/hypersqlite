@@ -81,6 +81,14 @@ LIBRARY_TABLES = (
         role TEXT NOT NULL,
         added TEXT NOT NULL,
         PRIMARY KEY (iss, sub, role)) STRICT""",
+    # The maps (hypersqlite.maps): a hyper table of the library's own for a mapped column of a
+    # hyper table, and the column of the table's tracking rows that holds each chunk's mark.
+    """CREATE TABLE IF NOT EXISTS "_map" (
+        map TEXT PRIMARY KEY,
+        tbl TEXT NOT NULL,
+        col TEXT NOT NULL,
+        mark TEXT NOT NULL,
+        UNIQUE (tbl, col)) STRICT""",
 )
 
 # Declared type of a bound column, by the declared type of the STRICT source column.

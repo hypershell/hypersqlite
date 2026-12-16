@@ -32,7 +32,7 @@ from typing import Any
 from hypersqlite.chunk import chunk_uri
 from hypersqlite.ids import register_functions
 
-__all__ = ['Fragment', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS']
+__all__ = ['Fragment', 'StandIn', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS']
 
 type Decode = Callable[[list[tuple]], list[Any]]
 
@@ -54,6 +54,15 @@ class Fragment:
     reach: bytes | None = None  # from Site.walk: no fragment after this one holds a newer key
     rows: int | None = None  # the chunk's recorded rows, when sealed (None while live)
     decode: Decode | None = field(default=None, compare=False)  # rows to values; None: tuples
+
+
+@dataclass(frozen=True, slots=True)
+class StandIn:
+    """A part with no chunk and no file: a reach and nothing else. A map's read puts one before
+    each map chunk, with that map chunk's bound, so newest N stops on it without asking a map
+    chunk that can name nothing newer than the rows it holds. It opens no connection."""
+
+    reach: bytes
 
 
 def _close_all(entries: OrderedDict[Any, sqlite3.Connection]) -> None:
@@ -217,7 +226,7 @@ class Executor:
 
     def newest(
         self,
-        fragments: Iterable[Fragment],
+        fragments: Iterable[Fragment | StandIn],
         n: int,
         *,
         key: Callable[[Any], bytes] = itemgetter(0),
@@ -226,14 +235,20 @@ class Executor:
 
         `fragments` come in Site.walk order (live and dirty chunks, then sealed ones by reach
         descending), lazily: reading stops at the first fragment whose reach is at or before the
-        n-th key held, so the rest of the walk is never planned.
+        n-th key held, so the rest of the walk is never planned. A stand-in is a reach alone:
+        reading may stop on it, and it is never fetched, nor counted among the parts whose
+        connections are kept.
         """
         if n <= 0:
             return []
         best: list[tuple[bytes, int, Any]] = []
-        for i, fragment in enumerate(fragments):
+        i = -1
+        for fragment in fragments:
             if len(best) >= n and fragment.reach is not None and fragment.reach <= best[0][0]:
                 break  # no chunk from here on holds a key newer than the n-th row held
+            if isinstance(fragment, StandIn):
+                continue
+            i += 1
             if len(best) >= n and fragment.upper is not None and fragment.upper < best[0][0]:
                 continue  # nothing in this chunk is newer than the n-th row held
             for row in self.fetch(fragment, keep=self._keep(i)):

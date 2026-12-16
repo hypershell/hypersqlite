@@ -11,6 +11,7 @@
     class Task(Hyper, rotate='@hourly'):     # hyper: chunked by its uuid7 key, `id`
         owner: Stat[str]                     # bounds tracked, prunes chunks
         status: Stat[str, Indexed]           # bounds and an index
+        job: Mapped[UUID]                    # indexed, and mapped: a lookup reads its chunks
         host: Ref[Host | None] = NULL        # holds a Host key; what a join follows
         duration: Col[float | None] = NULL
 
@@ -21,8 +22,9 @@ time). To a type checker each marker is a descriptor: the class attribute is a t
 but a checker sees its value type on the class, so a column used in a query is marked (E13).
 
 Class keywords carry policy in CmdKit's string forms: `rotate='@hourly'` or `rotate='64M'`,
-`grace='60s'`, `columnar_after='2h'`, `id_tolerance='5m'`; `table='name'` overrides the table
-name (default: the class name, lower case).
+`grace='60s'`, `columnar_after='2h'`, `id_tolerance='5m'`, `map_rotate='64M'` (the rotation of
+the maps the table keeps); `table='name'` overrides the table name (default: the class name, lower
+case).
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from typing import (
 import msgspec
 
 from hypersqlite.expr import Column, KeyColumn, Where
+from hypersqlite.maps import MAP_PREFIX
 
 if TYPE_CHECKING:
     from hypersqlite.query import Query
@@ -58,6 +61,7 @@ __all__ = [
     'Stat',
     'Col',
     'Indexed',
+    'Mapped',
     'Ref',
     'MINT',
     'NULL',
@@ -87,7 +91,8 @@ SQL_TYPES: dict[type, str] = {
     bytes: 'BLOB',
     datetime: 'TEXT',
 }
-POLICY_KEYWORDS = ('table', 'rotate', 'grace', 'columnar_after', 'id_tolerance')
+POLICY_KEYWORDS = ('table', 'rotate', 'grace', 'columnar_after', 'id_tolerance', 'map_rotate')
+MAP_TYPES = (uuid.UUID, str, int, bytes)  # the types a Mapped column may hold
 
 
 # ---------------------------------------------------------------- markers at run time
@@ -113,12 +118,16 @@ class _IndexMark(_Marker):
     __slots__ = ()
 
 
+class _MapMark(_Marker):
+    __slots__ = ()
+
+
 @dataclass(frozen=True, slots=True)
 class _RefMark(_Marker):
     target: type
 
 
-KEY, STAT, COL, INDEX = _KeyMark(), _StatMark(), _ColMark(), _IndexMark()
+KEY, STAT, COL, INDEX, MAP = _KeyMark(), _StatMark(), _ColMark(), _IndexMark(), _MapMark()
 
 
 def _flags(params: tuple[Any, ...]) -> list[_Marker]:
@@ -126,8 +135,10 @@ def _flags(params: tuple[Any, ...]) -> list[_Marker]:
     for flag in params:
         if flag is Indexed:
             out.append(INDEX)
+        elif flag is Mapped:
+            out += [INDEX, MAP]
         else:
-            raise TypeError(f'unknown column flag {flag!r} (only Indexed)')
+            raise TypeError(f'unknown column flag {flag!r} (only Indexed or Mapped)')
     return out
 
 
@@ -160,6 +171,13 @@ if TYPE_CHECKING:
     class Indexed[T](_Field[T]):
         """A column with an index in every chunk, without bounds. Also a flag: Stat[T, Indexed]."""
 
+    class Mapped[T](_Field[T]):
+        """A hyper table's column indexed in every chunk, as Indexed, and mapped: the library
+        keeps, for each value, the sealed chunks that hold it, so a read of rows with this column
+        equal to one value reads only those chunks and the ones the map cannot vouch for. For a
+        value whose rows are spread over the table's time, such as a stable id with one row per
+        version. Also a flag: Stat[T, Mapped]."""
+
     class Ref[M](_Field[Any]):
         """The key of an ordinary table's row; a join follows it. Ref[Host | None] may be NULL.
 
@@ -186,6 +204,10 @@ else:
         def __class_getitem__(cls, item: Any) -> Any:
             return Annotated[item, INDEX]
 
+    class Mapped:
+        def __class_getitem__(cls, item: Any) -> Any:
+            return Annotated[item, INDEX, MAP]
+
     class Ref:
         def __class_getitem__(cls, item: Any) -> Any:
             targets = [arg for arg in typing.get_args(item) if arg is not type(None)] or [item]
@@ -208,6 +230,7 @@ class ColumnInfo:
     key: bool = False
     stats: bool = False
     indexed: bool = False
+    mapped: bool = False
     ref: type | None = None
     has_default: bool = False
 
@@ -265,6 +288,11 @@ class ModelInfo:
         return [c.name for c in self.columns.values() if c.stats and not c.key]
 
     @property
+    def mapped(self) -> list[str]:
+        """The columns the library keeps a map for."""
+        return [c.name for c in self.columns.values() if c.mapped]
+
+    @property
     def indexes(self) -> list[str]:
         return [c.name for c in self.columns.values() if c.indexed and not c.key]
 
@@ -308,9 +336,26 @@ def _column(model: type, name: str, hint: Any, has_default: bool) -> ColumnInfo:
         key=KEY in marks,
         stats=STAT in marks,
         indexed=INDEX in marks,
+        mapped=MAP in marks,
         ref=ref,
         has_default=has_default,
     )
+
+
+def _check_maps(name: str, info: ModelInfo) -> None:
+    """Refuse a Mapped column the library cannot keep a map for."""
+    for col in info.columns.values():
+        if not col.mapped:
+            continue
+        if not info.hyper:
+            raise TypeError(f"{name}.{col.name}: Mapped is for a Hyper model's columns")
+        if col.key:
+            raise TypeError(f'{name}.{col.name}: the key is not Mapped (its bounds prune)')
+        if col.python not in MAP_TYPES:
+            known = ', '.join(t.__name__ for t in MAP_TYPES)
+            raise TypeError(f'{name}.{col.name}: Mapped holds {known}, not {col.python.__name__}')
+    if 'map_rotate' in info.policy and not info.hyper:
+        raise TypeError(f'{name}: map_rotate= is for a Hyper model')
 
 
 def info_of(model: type) -> ModelInfo:
@@ -360,6 +405,7 @@ class _ModelMeta(msgspec.StructMeta):
         grace: str | None = None,
         columnar_after: str | None = None,
         id_tolerance: str | None = None,
+        map_rotate: str | int | None = None,
         **struct: Unpack[_StructOptions],
     ) -> _ModelMeta:
         struct.setdefault('kw_only', True)  # msgspec does not inherit it
@@ -372,6 +418,9 @@ class _ModelMeta(msgspec.StructMeta):
             rotate = inherited.get('rotate')
         if hyper and rotate is None:
             raise TypeError(f'{name}: a Hyper model needs rotate= (a size or a schedule)')
+        if hyper and map_rotate is None:
+            inherited = next((info_of(b).policy for b in bases if '__hsq__' in b.__dict__), {})
+            map_rotate = inherited.get('map_rotate')
         hints = typing.get_type_hints(cls, include_extras=True)
         fields, given = cls.__struct_fields__, cls.__struct_defaults__  # type: ignore[attr-defined]
         defaulted = {
@@ -386,7 +435,11 @@ class _ModelMeta(msgspec.StructMeta):
         policy = {
             key: value
             for key, value in dict(
-                rotate=rotate, grace=grace, columnar_after=columnar_after, id_tolerance=id_tolerance
+                rotate=rotate,
+                grace=grace,
+                columnar_after=columnar_after,
+                id_tolerance=id_tolerance,
+                map_rotate=map_rotate,
             ).items()
             if value is not None
         }
@@ -394,6 +447,9 @@ class _ModelMeta(msgspec.StructMeta):
         key = info.key_info
         if hyper and (key.python is not uuid.UUID or key.name != 'id'):
             raise TypeError(f'{name}: a Hyper model is keyed by `id: Key[UUID]`')
+        if info.table.startswith(MAP_PREFIX):
+            raise TypeError(f"{name}: table names starting {MAP_PREFIX!r} are the library's")
+        _check_maps(name, info)
         for col in columns.values():
             expr_type = KeyColumn if col.key and hyper else Column
             info.expressions[col.name] = expr_type(col)

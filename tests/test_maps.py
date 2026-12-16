@@ -1,0 +1,727 @@
+# SPDX-FileCopyrightText: 2026 HyperSQLite Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Maps: a Mapped column's map gives every read the same rows, in the same order, as the read
+without it, through each case that could make the map wrong (E28's thirteen), and what else a map
+must keep: its pass, its stand-ins, its rebuild, its backup, and what it leaves alone."""
+
+from __future__ import annotations
+
+import random
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hypersqlite import Col, Hyper, Indexed, Key, Mapped, Store, Table
+from hypersqlite import maps as maps_module
+from hypersqlite.chunk import chunk_path, chunk_uri
+from hypersqlite.execute import Executor, Fragment, StandIn
+
+START = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
+ALL = 1 << 40
+MAP = '_map_version_thing'
+
+
+class Version(Hyper, rotate='* * * * *', grace='1h'):
+    thing: Mapped[uuid.UUID | None]
+    body: Col[bytes]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class World:
+    """One store of versions under stable ids: one chunk a minute, sealed past grace, a quarter of
+    each chunk's versions from four hot things, one in sixteen with no thing."""
+
+    def __init__(self, path: Path, chunks: int = 48, rows: int = 8, seed: str = 'world') -> None:
+        self.path = path
+        self.clock = Clock()
+        self.db = Store(path, Version, clock=self.clock)
+        self.rng = random.Random(seed)
+        self.rows = rows
+        self.hot = [self.new() for _ in range(4)]
+        self.things: list[uuid.UUID] = list(self.hot)
+        self.minute = 0
+        self.grow(chunks)
+        self.seal()
+        self.due()
+
+    @property
+    def site(self) -> Any:
+        return self.db.engine.site
+
+    def new(self) -> uuid.UUID:
+        return uuid.UUID(int=self.rng.getrandbits(128))
+
+    def grow(self, chunks: int) -> None:
+        rng = self.rng
+        for _ in range(chunks):
+            self.clock.now = START + timedelta(minutes=self.minute, seconds=1)
+            self.minute += 1
+            rows = []
+            for j in range(self.rows):
+                if j < self.rows // 4:
+                    thing = rng.choice(self.hot)
+                elif rng.random() < 1 / 16:
+                    thing = None
+                elif rng.random() < 0.3:
+                    thing = rng.choice(self.things)
+                else:
+                    thing = self.new()
+                    self.things.append(thing)
+                rows.append(Version(thing=thing, body=rng.randbytes(8)))
+            self.db.insert_many(rows)
+        self.clock.now = START + timedelta(minutes=self.minute, seconds=1)
+
+    def seal(self) -> None:
+        self.clock.now += timedelta(hours=2)  # past grace
+        self.site.seal_due('version')
+        self.clock.now -= timedelta(hours=2)
+
+    def due(self, *, rotate: bool = True) -> list[uuid.UUID]:
+        """The pass, then the map rotated, so the next pass lands in a new map chunk."""
+        marked = self.site.map_due('version')
+        if rotate:
+            self.site.rotate(MAP)
+            self.site.seal_due(MAP)
+        return marked
+
+    def sample(self, extra: list[uuid.UUID] | tuple[uuid.UUID, ...] = ()) -> list[uuid.UUID]:
+        picks = random.Random(len(self.things)).sample(self.things, min(24, len(self.things)))
+        return list(dict.fromkeys([*self.hot, *extra, *picks]))
+
+    def wrong(self, things: list[uuid.UUID], db: Store | None = None) -> list[str]:
+        """Reads whose rows or order differ with the map on and off."""
+        return wrong(db or self.db, things)
+
+
+def reads(thing: uuid.UUID | None) -> list[Any]:
+    where = Version.where(Version.thing == thing)
+    return [where.newest(1), where.newest(5), where.newest(ALL), where, where.limit(3)]
+
+
+def wrong(db: Store, things: list[uuid.UUID]) -> list[str]:
+    out = []
+    for thing in things:
+        for query in reads(thing):
+            db.maps = False
+            want = db.all(query)
+            first_want = db.first(query)
+            db.maps = True
+            if db.all(query) != want or db.first(query) != first_want:
+                out.append(f'{thing} {query}')
+    return out
+
+
+def pairs(world: World) -> dict[tuple[bytes, bytes], int]:
+    """Every pair in the map, with how many times it is held."""
+    found: dict[tuple[bytes, bytes], int] = {}
+    for (chunk,) in world.site.index.execute(f'SELECT id FROM "{MAP}"').fetchall():
+        path = chunk_path(world.path, MAP, uuid.UUID(bytes=chunk))
+        if not path.exists():
+            continue
+        conn = sqlite3.connect(chunk_uri(path, 'ro'), uri=True)
+        try:
+            for key in conn.execute(f'SELECT value, chunk FROM "{MAP}"'):
+                found[key] = found.get(key, 0) + 1
+        finally:
+            conn.close()
+    return found
+
+
+def pending(world: World) -> list[tuple[bytes, int, bytes]]:
+    return world.site.index.execute(
+        f'SELECT id, version, id_max FROM version WHERE {maps_module.unmarked_where("thing_map")}'
+    ).fetchall()
+
+
+def distinct(world: World, chunk: bytes) -> list[bytes]:
+    path = chunk_path(world.path, 'version', uuid.UUID(bytes=chunk))
+    conn = sqlite3.connect(chunk_uri(path, 'ro'), uri=True)
+    try:
+        return [
+            r[0] for r in conn.execute('SELECT DISTINCT thing FROM version WHERE thing IS NOT NULL')
+        ]
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Any:
+    found = World(tmp_path / 'site')
+    yield found
+    found.db.close()
+
+
+# ---------------------------------------------------------------- the thirteen cases of E28
+
+
+def test_every_chunk_marked(world: World) -> None:
+    assert not pending(world)
+    assert world.wrong(world.sample()) == []
+    plan = world.db.explain(Version.where(Version.thing == world.hot[0]).newest(1))
+    assert 'through the map of thing' in plan
+
+
+def test_a_stop_between_the_pairs_and_the_mark(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.grow(6)
+    world.seal()
+
+    def stop(conn: Any) -> Any:
+        raise KeyboardInterrupt  # killed between the pairs and the mark
+
+    monkeypatch.setattr(maps_module, 'immediate', stop)
+    with pytest.raises(KeyboardInterrupt):
+        world.site.map_due('version')
+    monkeypatch.undo()
+    assert len(pending(world)) == 6
+    assert world.wrong(world.sample()) == []
+
+
+def test_a_stop_part_way_through_one_chunks_pairs(world: World) -> None:
+    world.grow(4)
+    world.seal()
+    chunk, _, top = pending(world)[0]
+    values = distinct(world, chunk)
+    writer = world.site.writer(MAP)
+    with writer.insert() as conn:  # half its values, as a run killed part way would leave
+        conn.executemany(
+            f'INSERT INTO "{MAP}" (id, value, chunk, top) VALUES (new_id(), ?, ?, ?)',
+            [(v, chunk, top) for v in values[: len(values) // 2]],
+        )
+    writer.close()
+    assert world.wrong(world.sample()) == []
+
+
+def test_the_pass_run_again(world: World) -> None:
+    world.grow(4)
+    world.seal()
+    chunk, _, top = pending(world)[0]
+    values = distinct(world, chunk)
+    writer = world.site.writer(MAP)
+    with writer.insert() as conn:
+        conn.executemany(
+            f'INSERT INTO "{MAP}" (id, value, chunk, top) VALUES (new_id(), ?, ?, ?)',
+            [(v, chunk, top) for v in values[:2]],
+        )
+    writer.close()
+    assert len(world.due()) == 4
+    assert not pending(world)
+    assert sum(n - 1 for n in pairs(world).values()) == 2  # the two written before the stop
+    assert world.wrong(world.sample()) == []
+
+
+def test_writes_into_sealed_chunks_before_and_after_the_next_pass(world: World) -> None:
+    db = world.db
+    rng = random.Random(7)
+    moved: list[uuid.UUID] = []
+    newcomer = world.new()
+    for _ in range(5):
+        victim = rng.choice(world.things[4:])
+        rows = db.all(Version.where(Version.thing == victim).newest(ALL))
+        if rows:
+            db.set(Version, rows[-1].id, thing=newcomer)
+            moved += [victim, newcomer]
+    hot_row = db.all(Version.where(Version.thing == world.hot[1]).newest(ALL))[-1]
+    db.set(Version, hot_row.id, thing=None)
+    gone = db.all(Version.where(Version.thing == world.hot[2]).newest(ALL))[-3]
+    db.delete(Version, gone.id)
+    assert pending(world)  # their marks are stale: read
+    assert world.wrong(world.sample(moved)) == []
+    world.due()
+    assert not pending(world)
+    assert world.wrong(world.sample(moved)) == []
+
+
+def test_drop_before_files_kept_for_grace_then_collected(world: World) -> None:
+    report = world.site.drop_before('version', START + timedelta(minutes=12))
+    assert report.dropped
+    for chunk in report.dropped:  # the file is still there, with its rows
+        assert chunk_path(world.path, 'version', chunk).exists()
+    assert world.wrong(world.sample()) == []
+    world.clock.now += timedelta(hours=2)
+    world.site.gc('version')
+    world.clock.now -= timedelta(hours=2)
+    for chunk in report.dropped:
+        assert not chunk_path(world.path, 'version', chunk).exists()
+    assert world.wrong(world.sample()) == []
+
+
+def test_tracking_rows_lost_then_rebuild_index(world: World) -> None:
+    site = world.site
+    lost = [
+        r[0]
+        for r in site.index.execute(
+            "SELECT id FROM version WHERE state = 'sealed' ORDER BY id LIMIT 10 OFFSET 20"
+        )
+    ]
+    marks = ', '.join('?' * len(lost))
+    site.index.execute(f'DELETE FROM version WHERE id IN ({marks})', lost)
+    added = site.rebuild_index('version')
+    assert len(added) == 10
+    assert {row[0] for row in pending(world)} == set(lost)  # registered again, unmarked
+    assert world.wrong(world.sample()) == []
+    world.due()
+    assert not pending(world)
+    assert world.wrong(world.sample()) == []
+
+
+def test_index_db_lost_starts_the_map_again(world: World) -> None:
+    before = pairs(world)
+    world.db.close()
+    for name in ('index.db', 'index.db-wal', 'index.db-shm'):
+        (world.path / name).unlink(missing_ok=True)
+    old = sorted(p.name for p in (world.path / MAP).glob('*.db'))
+    bare = Store(world.path, clock=world.clock)  # no models: rebuild before any is created
+    bare.engine.site.rebuild_index('version')
+    bare.close()
+    world.db = Store(world.path, Version, clock=world.clock)
+    assert world.site.maps('version')  # the map is registered again, and empty
+    assert pending(world)  # every chunk unmarked: read as without the map
+    assert world.wrong(world.sample()) == []
+    world.due()
+    assert not pending(world)
+    assert world.wrong(world.sample()) == []
+    after = pairs(world)
+    assert set(after) == set(before)  # the same pairs, once each: started again
+    assert all(n == 1 for n in after.values())
+    world.site.gc()
+    assert not any((world.path / MAP / name).exists() for name in old)
+
+
+def test_seals_writes_and_passes_while_another_thread_reads(tmp_path: Path) -> None:
+    world = World(tmp_path / 'site', chunks=24, seed='soak')
+    world.grow(24)  # closing, to seal while reads run
+    path, clock = world.path, world.clock
+    expected = {(t, i): world.db.all(q) for t in world.hot for i, q in enumerate(reads(t))}
+    world.db.close()
+    stop = threading.Event()
+    counts = {'reads': 0, 'wrong': 0, 'seals': 0, 'cycles': 0, 'passes': 0}
+    errors: list[str] = []
+
+    def writer() -> None:
+        try:
+            with Store(path, Version, clock=clock) as wdb:
+                site = wdb.engine.site
+                rng = random.Random(3)
+                closing = [
+                    r[0]
+                    for r in site.index.execute(
+                        "SELECT id FROM version WHERE state = 'closing' ORDER BY id"
+                    )
+                ]
+                while not stop.is_set():
+                    if closing:
+                        site.index.execute(
+                            "UPDATE version SET closing = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+                            (closing.pop(0),),
+                        )
+                        site.seal_due('version')
+                        counts['seals'] += 1
+                    sealed = site.index.execute(
+                        "SELECT id FROM version WHERE state = 'sealed' ORDER BY random() LIMIT 1"
+                    ).fetchone()
+                    rows = wdb.all(Version.where(Version.id >= uuid.UUID(bytes=sealed[0])).limit(1))
+                    if rows:  # a write cycle that changes nothing: the mark goes stale
+                        wdb.set(Version, rows[0].id, body=rows[0].body)
+                        counts['cycles'] += 1
+                    site.map_due('version')
+                    if rng.random() < 0.2:
+                        site.rotate(MAP)
+                        site.seal_due(MAP)
+                    counts['passes'] += 1
+        except Exception as error:  # noqa: BLE001
+            errors.append(f'writer: {error!r}')
+            stop.set()
+
+    def reader() -> None:
+        try:
+            with Store(path, Version, clock=clock) as rdb:
+                while not stop.is_set():
+                    for (thing, i), want in expected.items():
+                        counts['reads'] += 1
+                        if rdb.all(reads(thing)[i]) != want:
+                            counts['wrong'] += 1
+        except Exception as error:  # noqa: BLE001
+            errors.append(f'reader: {error!r}')
+            stop.set()
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+    for t in threads:
+        t.start()
+    time.sleep(3)
+    stop.set()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert counts['wrong'] == 0
+    assert counts['reads'] > 0 and counts['seals'] > 0 and counts['passes'] > 0
+
+
+# ---------------------------------------------------------------- the rules
+
+
+def test_pairs_are_synced_before_the_mark(world: World) -> None:
+    info = world.site.info(MAP)
+    (active,) = world.site.index.execute(
+        f'SELECT id FROM "{MAP}" WHERE state = \'active\''
+    ).fetchone()
+    world.grow(2)
+    world.seal()
+    world.due(rotate=False)
+    with world.site._chunk(info, uuid.UUID(bytes=active)) as conn:
+        assert conn.execute('PRAGMA synchronous').fetchone()[0] == 2  # FULL
+        assert conn.execute('PRAGMA fullfsync').fetchone()[0] == 1
+
+
+def test_the_mark_is_a_compare_and_set(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.grow(1)
+    world.seal()
+    (chunk, version, _) = pending(world)[0]
+    row = world.db.all(Version.where(Version.id >= uuid.UUID(bytes=chunk)).limit(1))[0]
+    real = maps_module.immediate
+
+    def written_first(conn: Any) -> Any:
+        world.db.set(Version, row.id, body=b'changed')  # a write cycle after the pairs were read
+        return real(conn)
+
+    monkeypatch.setattr(maps_module, 'immediate', written_first)
+    assert world.site.map_due('version') == []
+    monkeypatch.undo()
+    ((_, now, _),) = pending(world)
+    assert now == version + 1
+    assert world.site.map_due('version') == [uuid.UUID(bytes=chunk)]
+
+
+def test_the_maps_active_chunk_counts(tmp_path: Path) -> None:
+    world = World(tmp_path / 'site', chunks=12)
+    world.grow(4)
+    world.seal()
+    world.due(rotate=False)  # every pair in the map's active chunk
+    states = [r[0] for r in world.site.index.execute(f'SELECT state FROM "{MAP}"')]
+    assert 'active' in states
+    assert world.wrong(world.sample()) == []
+    world.db.close()
+
+
+def test_a_stand_in_stops_newest_n_before_a_map_chunk(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[uuid.UUID] = []
+    real = maps_module._ask
+
+    def counted(site: Any, executor: Any, m: Any, chunk: uuid.UUID, value: Any) -> Any:
+        asked.append(chunk)
+        return real(site, executor, m, chunk, value)
+
+    for _ in range(5):  # five more passes, each into a map chunk of its own
+        world.grow(2)
+        world.seal()
+        world.due()
+    monkeypatch.setattr(maps_module, '_ask', counted)
+    sealed = world.site.index.execute(
+        f'SELECT count(*) FROM "{MAP}" WHERE state = \'sealed\''
+    ).fetchone()[0]
+    assert sealed > 4
+    world.grow(1)  # the hot things' newest versions in the active chunk
+    rows = world.db.all(Version.where(Version.thing == world.hot[0]).newest(1))
+    assert rows
+    assert len(asked) <= 1  # only the map's active chunk, which has no bound to stop on
+    asked.clear()
+    world.db.all(Version.where(Version.thing == world.hot[0]).newest(ALL))
+    assert len(asked) == sealed + 1  # every version: every map chunk
+
+
+def test_a_stand_in_keeps_no_connection(tmp_path: Path) -> None:
+    def chunk(name: str) -> Fragment:
+        path = tmp_path / f'{name}.db'
+        conn = sqlite3.connect(path)
+        conn.execute('CREATE TABLE t (k BLOB)')
+        conn.execute('INSERT INTO t VALUES (?)', (name.encode() * 16,))
+        conn.commit()
+        conn.close()
+        return Fragment(uuid.uuid4(), path, 'SELECT k FROM t ORDER BY k DESC')
+
+    with Executor(connections=2) as ex:
+        a, b = chunk('b'), chunk('a')
+        rows = ex.newest([StandIn(b'\xff' * 16), a, StandIn(b'\xff' * 16), b], 5)
+        assert [r[0][:1] for r in rows] == [b'b', b'a']
+        assert ex.open_connections() == 2  # both kept: the stand-ins took no slot
+
+
+def test_a_read_with_the_map_off(world: World) -> None:
+    query = Version.where(Version.thing == world.hot[0]).newest(3)
+    world.db.maps = False
+    assert 'through the map' not in world.db.explain(query)
+    world.db.maps = True
+    assert 'through the map' in world.db.explain(query)
+    off = Store(world.path, Version, clock=world.clock, maps=False)
+    assert 'through the map' not in off.explain(query)
+    assert off.all(query) == world.db.all(query)
+    off.close()
+
+
+# ---------------------------------------------------------------- where the map prunes
+
+
+def test_where_the_map_prunes(world: World) -> None:
+    db = world.db
+    hot, other = world.hot[0], world.hot[1]
+    through = [
+        Version.where(Version.thing == hot),
+        Version.where(Version.thing == hot).newest(2),
+        Version.where((Version.thing == hot) & (Version.body != b'')).newest(2),
+        Version.where((Version.id.since('1d')) & (Version.thing == hot)),
+        Version.where(~(Version.thing != hot)).newest(1),  # normalized: thing = hot
+    ]
+    for query in through:
+        assert 'through the map' in db.explain(query), query
+    plain = [
+        Version.where(Version.thing.isin([hot, other])),
+        Version.where(Version.thing != hot),
+        Version.where(Version.thing == None),  # noqa: E711
+        Version.where((Version.thing == hot) | (Version.thing == other)),
+        Version.where(Version.thing == hot).agg(n=__import__('hypersqlite').count()),
+    ]
+    for query in plain:
+        assert 'through the map' not in db.explain(query), query
+    scoped = db.scoped(Version.body != b'')
+    assert 'through the map' not in scoped.explain(Version.where(Version.thing == hot))
+    for query in [*through, *plain[:4]]:
+        db.maps = False
+        want = db.all(query)
+        db.maps = True
+        assert db.all(query) == want
+
+
+def test_a_write_by_condition_reads_as_today(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[Any] = []
+    hot = world.hot[3]
+    count = len(world.db.all(Version.where(Version.thing == hot).newest(ALL)))
+    monkeypatch.setattr(maps_module, 'chunks', lambda *a: asked.append(a) or [])
+    monkeypatch.setattr(maps_module, 'walk', lambda *a: asked.append(a) or iter(()))
+    report = world.db.set_where(Version.where(Version.thing == hot), body=b'same')
+    assert report.rows == count and asked == []
+    report = world.db.delete_where(Version.where(Version.thing == hot))
+    assert report.rows == count and asked == []
+
+
+def test_a_role_with_a_row_scope_reads_as_today(world: World) -> None:
+    from hypersqlite import Role, Roles, See, Who
+
+    roles = Roles(
+        reader=Role({Version: See()}),
+        narrow=Role({Version: See(where=Version.body != b'')}),
+    )
+    db = Store(world.path, Version, clock=world.clock, roles=roles)
+    who = Who(iss='iss', sub='sub')
+    query = Version.where(Version.thing == world.hot[0]).newest(3)
+    assert 'through the map' in db.as_role('reader', who).explain(query)
+    assert 'through the map' not in db.as_role('narrow', who).explain(query)
+    assert db.as_role('narrow', who).all(query) == db.all(query)
+    db.close()
+
+
+# ---------------------------------------------------------------- what else must hold
+
+
+def test_nothing_shows_the_map(world: World) -> None:
+    engine = world.db.engine
+    assert MAP not in engine.tables()
+    assert all(item['table'] != MAP for item in engine.info())
+    with pytest.raises(KeyError):
+        engine.table(MAP)
+    for sql in (
+        f"INSERT INTO \"{MAP}\" (id, state, created) VALUES (x'00', 'active', '')",
+        f'DELETE FROM "{MAP}"',
+        f'DROP TABLE "{MAP}"',
+        'DELETE FROM "_map"',
+        'UPDATE version SET thing_map = NULL',
+    ):
+        with pytest.raises(sqlite3.DatabaseError, match='not authorized'):
+            engine.index.execute(sql)
+    with pytest.raises(TypeError, match='library'):
+
+        class Taken(Table, table='_map_version_thing'):
+            name: Key[str]
+
+
+def test_a_table_with_no_mapped_column_changes_in_nothing(tmp_path: Path) -> None:
+    class Plain(Hyper, rotate='* * * * *'):
+        thing: Indexed[uuid.UUID]
+
+    with Store(tmp_path / 'site', Plain) as db:
+        site = db.engine.site
+        assert site.maps() == []
+        columns = [r[1] for r in site.index.execute('PRAGMA table_info(plain)')]
+        assert not any(c.endswith('_map') for c in columns)
+        assert not [p for p in (tmp_path / 'site').iterdir() if p.name.startswith('_map')]
+        db.insert(Plain(thing=uuid.uuid4()))
+        assert 'through the map' not in db.explain(Plain.where(Plain.thing == uuid.uuid4()))
+        assert 'mapped' not in (db.maintain() or {})['plain']
+
+
+def test_a_store_without_the_map_table_opens(tmp_path: Path) -> None:
+    """index.db as the first release made it: no _map table."""
+
+    class Plain(Hyper, rotate='* * * * *'):
+        thing: Indexed[uuid.UUID]
+
+    path = tmp_path / 'site'
+    with Store(path, Plain) as db:
+        row = db.insert(Plain(thing=uuid.uuid4()))
+    conn = sqlite3.connect(path / 'index.db')
+    conn.execute('DROP TABLE "_map"')
+    conn.commit()
+    conn.close()
+    with Store(path, Plain) as db:
+        assert db.all(Plain.where(Plain.thing == row.thing)) == [row]
+        assert db.maintain() is not None
+
+
+def test_mapped_types(tmp_path: Path) -> None:
+    class Named(Hyper, rotate='* * * * *', grace='0s', map_rotate='1M'):
+        name: Mapped[str]
+        number: Mapped[int]
+        raw: Col[bytes, Mapped]
+
+    clock = Clock()
+    with Store(tmp_path / 'site', Named, clock=clock) as db:
+        site = db.engine.site
+        assert [m.column for m in site.maps('named')] == ['name', 'number', 'raw']
+        assert site.info('_map_named_name').rotation.size == 1 << 20
+        for minute in range(6):
+            clock.now = START + timedelta(minutes=minute, seconds=1)
+            db.insert_many([
+                Named(name=f'n{i % 3}', number=i % 4, raw=bytes([i % 2])) for i in range(6)
+            ])  # fmt: skip
+        clock.now += timedelta(minutes=1)
+        db.maintain()
+        db.maintain()
+        for query in (
+            Named.where(Named.name == 'n1'),
+            Named.where(Named.number == 2).newest(3),
+            Named.where(Named.raw == b'\x01').newest(ALL),
+        ):
+            assert 'through the map' in db.explain(query)
+            db.maps = False
+            want = db.all(query)
+            db.maps = True
+            assert db.all(query) == want and want
+    for bad in (float, datetime):
+        with pytest.raises(TypeError, match='Mapped holds'):
+            type('Bad', (Hyper,), {'__annotations__': {'x': Mapped[bad]}}, rotate='1M')
+    with pytest.raises(TypeError, match='Hyper'):
+
+        class Ordinary(Table):
+            key: Key[str]
+            name: Mapped[str]
+
+
+def test_a_model_that_gains_or_loses_the_marker(tmp_path: Path) -> None:
+    """The registration wins, as for every other difference between a model and its table: a
+    table made without a map gains none, and one made with a map keeps it."""
+    path = tmp_path / 'site'
+
+    class Before(Hyper, table='version', rotate='* * * * *'):
+        thing: Indexed[uuid.UUID | None]
+        body: Col[bytes]
+
+    with Store(path, Before) as db:
+        db.insert(Before(thing=uuid.uuid4(), body=b''))
+    with Store(path, Version) as db:
+        assert db.engine.site.maps() == []
+        assert 'through the map' not in db.explain(Version.where(Version.thing == uuid.uuid4()))
+    other = tmp_path / 'other'
+    with Store(other, Version) as db:
+        db.insert(Version(thing=uuid.uuid4(), body=b''))
+    with Store(other, Before) as db:
+        assert [m.column for m in db.engine.site.maps('version')] == ['thing']
+        assert 'through the map' in db.explain(Before.where(Before.thing == uuid.uuid4()))
+
+
+def test_check_covers_the_map(world: World) -> None:
+    reports = world.db.engine.check()
+    assert reports[MAP].ok and reports['version'].ok
+
+
+def test_backup_while_passes_run_restores_no_mark_without_its_pairs(tmp_path: Path) -> None:
+    from hypersqlite.backup import restore
+
+    world = World(tmp_path / 'site', chunks=24, seed='backup')
+    world.grow(24)
+    path, clock = world.path, world.clock
+    world.db.close()
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def passes() -> None:
+        try:
+            with Store(path, Version, clock=clock) as wdb:
+                site = wdb.engine.site
+                while not stop.is_set():
+                    found = site.index.execute(
+                        "SELECT id FROM version WHERE state = 'closing' ORDER BY id LIMIT 1"
+                    ).fetchone()
+                    if found is None:
+                        break
+                    site.index.execute(
+                        "UPDATE version SET closing = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+                        found,
+                    )
+                    site.seal_due('version')
+                    site.map_due('version')  # a pass for each seal, each into its own map chunk
+                    site.rotate(MAP)
+                    site.seal_due(MAP)
+                    time.sleep(0.01)
+        except Exception as error:  # noqa: BLE001
+            errors.append(repr(error))
+
+    thread = threading.Thread(target=passes)
+    thread.start()
+    target = tmp_path / 'backups'
+    try:
+        with Store(path, Version, clock=clock) as db:
+            for _ in range(3):
+                assert db.backup(target) is not None
+    finally:
+        stop.set()
+        thread.join()
+    assert errors == []
+    restored = tmp_path / 'restored'
+    restore(target, restored)
+    again = World.__new__(World)
+    again.path, again.clock = restored, clock
+    again.db = Store(restored, Version, clock=clock)
+    again.hot, again.things = world.hot, world.things
+    try:
+        held = pairs(again)
+        for chunk, version, mark in again.site.index.execute(
+            'SELECT id, version, thing_map FROM version WHERE thing_map IS NOT NULL'
+        ).fetchall():
+            if mark != version:
+                continue
+            for value in distinct(again, chunk):
+                assert (value, chunk) in held  # a mark is never restored without its pairs
+        assert again.wrong(again.sample()) == []
+        again.due()
+        assert again.wrong(again.sample()) == []
+        assert again.db.engine.check()[MAP].ok
+    finally:
+        again.db.close()
+    shutil.rmtree(restored)

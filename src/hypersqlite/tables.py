@@ -38,6 +38,7 @@ from hypersqlite.chunk import chunk_uri
 from hypersqlite.duck import DuckSession
 from hypersqlite.errors import PlanMismatchError
 from hypersqlite.ids import as_blob, as_uuid
+from hypersqlite.maps import MAP_PREFIX
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
 from hypersqlite.site import CheckReport, DropReport, Site
 from hypersqlite.site import Plan as EnginePlan
@@ -45,7 +46,9 @@ from hypersqlite.site import Plan as EnginePlan
 __all__ = ['Store', 'Table', 'Column', 'Columns', 'Plan', 'Chunk', 'Policy', 'describe', 'render']
 
 INDEX = 'index.db'
-LIBRARY_TABLES = frozenset({'_hyper', '_deferred', '_lease', '_claim', '_member', '_backup'})
+LIBRARY_TABLES = frozenset(
+    {'_hyper', '_deferred', '_lease', '_claim', '_member', '_backup', '_map'}
+)
 _WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _DDL_ON_TABLE = {  # action -> position of the table name among the authorizer's arguments
     sqlite3.SQLITE_DROP_TABLE: 1,
@@ -441,6 +444,7 @@ class Table:
         columnar_after: Duration | None = None,
         id_tolerance: Duration = '5m',
         grace: Duration = '60s',
+        maps: Mapping[str, Rotation | str | int] | None = None,
     ) -> Policy:
         """Make this STRICT table hyper: its rows move into the first chunk.
 
@@ -448,6 +452,8 @@ class Table:
         columns whose bounds sealed chunks record, so predicates on them prune; the key always
         has them. `columnar_after` builds a chunk's Parquet replica ahead of time once its
         newest row is that old. `id_tolerance` is how far from now an inserted id may lie.
+        `maps` names columns, each with an index of its own, to keep a map for, with the map's
+        rotation (hypersqlite.maps).
         """
         self.store.site.make_hyper(
             self.name,
@@ -456,6 +462,7 @@ class Table:
             grace=grace,
             columnar_after=columnar_after,
             id_tolerance=id_tolerance,
+            maps=maps,
         )
         self._columns = None
         policy = self.policy
@@ -730,7 +737,10 @@ class Store:
     # ------------------------------------------------------------ basics
 
     def table(self, name: str) -> Table:
-        """A handle on a table in index.db (KeyError if there is none)."""
+        """A handle on a table in index.db (KeyError if there is none, or for a map: only the
+        library writes a map, and it reads one only for a lookup by its column)."""
+        if name.startswith(MAP_PREFIX):
+            raise KeyError(f'no table {name!r}')
         with self._lock:
             if name not in self._tables:
                 table = Table(self, name)

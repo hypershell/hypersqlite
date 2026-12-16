@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import uuid
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -46,6 +46,7 @@ from hypersqlite.catalog import (
     open_index,
     quote,
     registration,
+    table_columns,
     tracking_ddl,
 )
 from hypersqlite.chunk import (
@@ -78,6 +79,20 @@ from hypersqlite.ids import (
     parse_time,
     register_functions,
 )
+from hypersqlite.maps import (
+    MAP_GRACE,
+    MAP_PREFIX,
+    MAP_ROTATE,
+    TOP,
+    MapInfo,
+    map_ddl,
+    map_due,
+    map_name,
+    map_of,
+    maps_of,
+    mark_ddl,
+    mark_name,
+)
 from hypersqlite.predicate import CANDIDATE, Col, Pred, bounds_sql, key_range, prune_sql, row_sql
 from hypersqlite.replica import convert, duckdb_connect, remove_database, snapshot
 
@@ -93,6 +108,13 @@ LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
 BACKUP_LEASE = 'backup'  # held by a running backup (hypersqlite.backup); gc waits
 GUARD = 'hypersqlite: key refused by the write guard'
 CACHE_SIZE = 32
+# A connection whose commits are on disk when they return: the WAL synced at every commit, with
+# F_FULLFSYNC on macOS (where a plain fsync leaves the drive's cache), checkpoints likewise.
+DURABLE = (
+    'PRAGMA synchronous = FULL',
+    'PRAGMA fullfsync = ON',
+    'PRAGMA checkpoint_fullfsync = ON',
+)
 HOST = socket.gethostname()
 
 type Clock = Callable[[], datetime]
@@ -170,6 +192,20 @@ class _Held:
 
     def close(self) -> None:
         self._finalizer()
+
+
+_INDEX_ON = re.compile(r'\bON\s+(?:"(?:[^"]|"")*"|\w+)\s*\(\s*("(?:[^"]|"")*"|\w+)', re.IGNORECASE)
+
+
+def _leads(create_index: str, column: str) -> bool:
+    """Whether a CREATE INDEX statement's first column is `column`."""
+    found = _INDEX_ON.search(create_index)
+    if found is None:
+        return False
+    name = found.group(1)
+    if name.startswith('"'):
+        name = name[1:-1].replace('""', '"')
+    return name == column
 
 
 def _belongs(meta: dict[str, Any], info: HyperInfo, chunk_id: uuid.UUID) -> bool:
@@ -431,6 +467,9 @@ class Writer:
         self.created: datetime | None = None
         self.deadline: datetime | None = None
         self._version: int | None = None
+        # Every commit synced to the platform's storage before it returns (a map's pairs, which
+        # must be safe on disk before the mark that vouches for them is set).
+        self.durable = False
 
     def close(self) -> None:
         self._finalizer()
@@ -547,6 +586,9 @@ class Writer:
                 self._rotate()
             assert self.info is not None
             with self._chunk() as conn:
+                if self.durable:  # set outside a transaction, as SQLite requires
+                    for pragma in DURABLE:
+                        conn.execute(pragma)
                 conn.execute('BEGIN IMMEDIATE')
                 if meta_state(conn) == 'sealed':  # sealed under us since we last looked
                     conn.execute('ROLLBACK')
@@ -763,16 +805,56 @@ class Site:
         grace: Duration = '60s',
         columnar_after: Duration | None = None,
         id_tolerance: Duration = ID_TOLERANCE,
+        maps: Mapping[str, Rotation | str | int] | None = None,
     ) -> HyperInfo:
         """Turn an ordinary STRICT table in index.db into a hyper table.
 
         Stats are opt-in: the key always carries them, other columns only when named.
         `columnar_after` builds a sealed chunk's replica ahead of time once its newest row is
         that old (None: replicas are built only when a session needs them). `id_tolerance` is
-        how far from now an inserted id may lie (default five minutes).
+        how far from now an inserted id may lie (default five minutes). `maps` names columns to
+        keep a map for (hypersqlite.maps), each with its map's rotation: each column needs an
+        index of its own, and the maps are made in the same transaction as the table.
         """
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', table):
             raise ValueError(f'hyper table names are letters, digits and _: {table!r}')
+        made: list[Path] = []
+        try:
+            with immediate(self.index):
+                info = self._make_hyper(
+                    table,
+                    rotation=rotation,
+                    stats=stats,
+                    key=key,
+                    grace=grace,
+                    columnar_after=columnar_after,
+                    id_tolerance=id_tolerance,
+                    made=made,
+                )
+                for column, map_rotation in (maps or {}).items():
+                    self._make_map(info, column, map_rotation, made)
+        except BaseException:  # nothing registered: leave no chunk file behind
+            for path in made:
+                remove_database(path)
+            raise
+        return info
+
+    def _make_hyper(
+        self,
+        table: str,
+        *,
+        rotation: Rotation | str | int,
+        stats: Iterable[str],
+        key: str,
+        grace: Duration,
+        columnar_after: Duration | None,
+        id_tolerance: Duration,
+        made: list[Path],
+        copy: bool = True,
+    ) -> HyperInfo:
+        """make_hyper's work, inside the caller's index transaction; the files it makes go in
+        `made`, for the caller to remove if the transaction does not commit. `copy=False`: a
+        table made in this transaction, so empty, and not yet visible to another connection."""
         rotation = rotation if isinstance(rotation, Rotation) else Rotation(rotation)
         idx = self.index
         name = quote(table)
@@ -833,48 +915,78 @@ class Site:
         folder.mkdir(exist_ok=True)
         final = chunk_path(self.path, table, chunk_id)
         temp = final.with_name(final.name + '.tmp')
-        # Hold the index write lock from the copy to the swap, so no row lands in between.
-        with immediate(idx):
-            try:
-                with closing(
-                    open_chunk(temp, info, chunk_id, busy_timeout=self.busy_timeout)
-                ) as conn:
-                    conn.execute('ATTACH DATABASE ? AS src', (str(self.path / INDEX),))
-                    # Plain BEGIN: IMMEDIATE would also lock src, which idx already holds.
-                    conn.execute('BEGIN')
-                    conn.execute(f'INSERT INTO main.{name} SELECT * FROM src.{name}')
-                    conn.execute('COMMIT')
-                    conn.execute('DETACH DATABASE src')
-                os.replace(temp, final)
-                idx.execute(
-                    'INSERT INTO "_hyper" (name, key, rotation, stats, grace, columnar_after, '
-                    'id_tolerance, schema_version, ddl, created) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                    (
-                        table,
-                        key,
-                        str(rotation),
-                        json.dumps(list(chosen)),
-                        info.grace,
-                        info.columnar_after,
-                        info.id_tolerance,
-                        SCHEMA_VERSION,
-                        json.dumps(list(info.ddl)),
-                        info.created,
-                    ),
-                )
-                idx.execute(f'DROP TABLE {name}')
-                for statement in tracking_ddl(table, key, chosen, types):
-                    idx.execute(statement)
-                idx.execute(
-                    f"INSERT INTO {name} (id, state, created) VALUES (?, 'active', ?)",
-                    (chunk_id.bytes, info.created),
-                )
-            except BaseException:  # nothing registered: leave no chunk file behind
-                remove_database(temp)
-                remove_database(final)
-                raise
+        # The index write lock is held from the copy to the swap, so no row lands in between.
+        made += [temp, final]
+        with closing(open_chunk(temp, info, chunk_id, busy_timeout=self.busy_timeout)) as conn:
+            if copy:
+                conn.execute('ATTACH DATABASE ? AS src', (str(self.path / INDEX),))
+                # Plain BEGIN: IMMEDIATE would also lock src, which idx already holds.
+                conn.execute('BEGIN')
+                conn.execute(f'INSERT INTO main.{name} SELECT * FROM src.{name}')
+                conn.execute('COMMIT')
+                conn.execute('DETACH DATABASE src')
+        os.replace(temp, final)
+        idx.execute(
+            'INSERT INTO "_hyper" (name, key, rotation, stats, grace, columnar_after, '
+            'id_tolerance, schema_version, ddl, created) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                table,
+                key,
+                str(rotation),
+                json.dumps(list(chosen)),
+                info.grace,
+                info.columnar_after,
+                info.id_tolerance,
+                SCHEMA_VERSION,
+                json.dumps(list(info.ddl)),
+                info.created,
+            ),
+        )
+        idx.execute(f'DROP TABLE {name}')
+        for statement in tracking_ddl(table, key, chosen, types):
+            idx.execute(statement)
+        idx.execute(
+            f"INSERT INTO {name} (id, state, created) VALUES (?, 'active', ?)",
+            (chunk_id.bytes, info.created),
+        )
         return info
+
+    def _make_map(
+        self, info: HyperInfo, column: str, rotation: Rotation | str | int, made: list[Path]
+    ) -> MapInfo:
+        """Inside the caller's index transaction: a map of one column of a hyper table (its own
+        hyper table, a row of _map, and the mark's column on the table's tracking rows)."""
+        found = {c.name: c for c in table_columns(info.ddl[0])}
+        if column not in found:
+            raise ValueError(f'no such column in {info.name!r}: {column!r}')
+        if column == info.key:
+            raise ValueError(f'the key of {info.name!r} is not mapped: its bounds prune')
+        if found[column].type not in ('BLOB', 'TEXT', 'INTEGER', 'INT'):
+            raise ValueError(f'{info.name}.{column} is {found[column].type}: not mapped')
+        if not any(_leads(statement, column) for statement in info.ddl[1:]):
+            raise ValueError(f'{info.name}.{column} needs an index of its own to be mapped')
+        m = MapInfo(map_name(info.name, column), info.name, column, mark_name(column))
+        for statement in map_ddl(m.map, found[column].type):
+            self.index.execute(statement)
+        self._make_hyper(
+            m.map,
+            rotation=rotation,
+            stats=[TOP],
+            key='id',
+            grace=MAP_GRACE,
+            columnar_after=None,
+            id_tolerance=ID_TOLERANCE,
+            made=made,
+            copy=False,
+        )
+        for statement in mark_ddl(self.index, info.name, m.mark):
+            self.index.execute(statement)
+        self.index.execute(
+            'INSERT INTO "_map" (map, tbl, col, mark) VALUES (?, ?, ?, ?)',
+            (m.map, m.table, m.column, m.mark),
+        )
+        return m
 
     def set_rotation(self, table: str, rotation: Rotation | str | int) -> None:
         """Change a hyper table's policy; it governs only when the next rotation happens."""
@@ -1511,7 +1623,8 @@ class Site:
         """One maintenance pass, under the `maintain` lease; None if another process holds it.
 
         Per hyper table: rotate what is due (an idle schedule table never rotates on the
-        insert path), seal what grace allows, and warm the replicas columnar_after makes due.
+        insert path), seal what grace allows, write the pairs of a table's maps for the chunks
+        sealed since (map_due), and warm the replicas columnar_after makes due.
         Then collect deferred files. Returns what it did per table, plus 'gc'. A step that
         fails (a chunk busy past the timeout, a file gone) is recorded under the table's
         'errors' and the pass goes on; the next pass tries again. The lease is renewed
@@ -1520,6 +1633,7 @@ class Site:
         reports 'lease_lost'.
         """
         steps = (('rotated', self.rotate_due), ('sealed', self.seal_due), ('warmed', self.warm_due))
+        mapped = (('mapped', self.map_due),)  # after the seal, for a table with maps
         with self.lease('maintain', keep=keep_lease) as held:
             if not held:
                 return None
@@ -1528,7 +1642,8 @@ class Site:
             try:
                 for table in self.hyper_tables() if tables is None else list(tables):
                     done: dict[str, Any] = {}
-                    for label, step in steps:
+                    has_maps = bool(maps_of(self.index, table))
+                    for label, step in (*steps[:2], *mapped, *steps[2:]) if has_maps else steps:
                         try:
                             done[label] = step(table)
                         except (sqlite3.Error, duckdb.Error, OSError, HyperError, KeyError) as e:
@@ -1546,6 +1661,15 @@ class Site:
             finally:
                 self._heartbeat = None
             return report
+
+    def map_due(self, table: str) -> list[uuid.UUID]:
+        """Write the pairs of every sealed, clean chunk of `table` its maps do not hold yet,
+        then mark it (hypersqlite.maps); returns the chunks marked."""
+        return map_due(self, table)
+
+    def maps(self, table: str | None = None) -> list[MapInfo]:
+        """The maps of a hyper table (or of every table)."""
+        return maps_of(self.index, table)
 
     # ---------------------------------------------------------------- retention
 
@@ -1644,10 +1768,68 @@ class Site:
         If no chunk is active at the end, a new one is registered. A re-registered chunk has
         no replica, and a version past any replica file found for it (those are queued for
         deletion). A file whose _meta names another registration of the table is left out.
+        A re-registered chunk has no mark, so its maps read it until their next pass writes its
+        pairs again. The table's maps are rebuilt with it, and a map whose folder is on disk
+        but which index.db does not register (index.db was lost, and every mark with it) starts
+        again (_restart_maps). A map is rebuilt through the table it maps.
         When any chunk is added, the store forgets its last backup, so the next backup names
         no object by version and copies every sealed chunk. Times the files do not record
         (closing, sealed) are set to now; created comes from the chunk id.
         """
+        if table.startswith(MAP_PREFIX) and map_of(self.index, table) is None:
+            raise KeyError(f'{table!r} is a map no table registers: rebuild the table it maps')
+        added = self._rebuild(table)
+        if not table.startswith(MAP_PREFIX):
+            for found in maps_of(self.index, table):
+                self._rebuild(found.map)
+            self._restart_maps(table)
+        return added
+
+    def _restart_maps(self, table: str) -> None:
+        """Start again each map of `table` whose folder is on disk but which index.db does
+        not register (index.db was lost): its marks went with it, so no pair in its files is
+        vouched for. Its files are queued for deletion, every mark is cleared, and the map is
+        made afresh; the next passes write each sealed chunk's pairs once."""
+        info = self.info(table)
+        for column in table_columns(info.ddl[0]):
+            name = map_name(table, column.name)
+            folder = self.path / name
+            if not folder.is_dir() or map_of(self.index, name) is not None:
+                continue
+            rotation = self._map_rotation(folder)
+            now = self.clock()
+            made: list[Path] = []
+            try:
+                with immediate(self.index):
+                    if self.index.execute(
+                        'SELECT 1 FROM "_hyper" WHERE name = ?', (name,)
+                    ).fetchone():
+                        raise HyperError(f'{name!r} is registered with no map: not restarted')
+                    for path in sorted(folder.iterdir()):
+                        if path.suffix in ('.db', '.parquet'):
+                            self._defer(f'{name}/{path.name}', now, 0.0)
+                    self._make_map(info, column.name, rotation, made)
+            except BaseException:
+                for path in made:
+                    remove_database(path)
+                raise
+
+    def _map_rotation(self, folder: Path) -> str:
+        """The rotation the newest chunk in a map's folder records, else the default."""
+        for path in sorted(folder.glob('*.db'), reverse=True):
+            try:
+                with closing(
+                    sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
+                ) as conn:
+                    meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
+            except sqlite3.DatabaseError:
+                continue
+            if 'registration' in meta:
+                return json.loads(meta['registration'])['rotation']
+        return MAP_ROTATE
+
+    def _rebuild(self, table: str) -> list[uuid.UUID]:
+        """rebuild_index for one hyper table."""
         try:
             info = self.info(table)
         except KeyError:

@@ -45,6 +45,7 @@ from hypersqlite.errors import ScopeError, TransactionError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where, resolve
 from hypersqlite.ids import datetime_text
+from hypersqlite.maps import MAP_ROTATE, MapInfo
 from hypersqlite.model import MINT, ColumnInfo, ModelInfo, info_of
 from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import And, Pred, row_sql
@@ -109,6 +110,7 @@ class Store:
     windowed: frozenset[type]  # models whose aggregate route the time window decides (roles)
     edged: frozenset[type]  # models whose role scope is on the key alone (roles)
     roles: Roles | None
+    maps: bool  # whether a read of rows by a mapped column reads through its map
 
     def __init__(
         self,
@@ -124,6 +126,7 @@ class Store:
         roles: Roles | None = None,
         busy_timeout: float = 30.0,
         test_mode: bool | None = None,
+        maps: bool = True,
     ) -> None:
         """Open (or create) the site at `path`, and create each model's table if missing.
 
@@ -139,6 +142,9 @@ class Store:
         seconds, to wait for a lock another process holds.
         `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off, so every chunk is read:
         a check that pruning never drops a row.
+        `maps=False` reads every query as if no column were Mapped (the maps are still kept by
+        maintenance): the same rows in the same order, without them. Set `store.maps` to
+        change it on an open store.
         """
         self.engine = tables.Store(
             path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode
@@ -150,6 +156,8 @@ class Store:
             raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')
         self.scoped_duck_rows = scoped_duck_rows
         self.roles = roles
+        self.maps = maps
+        self._maps: dict[str, dict[str, MapInfo]] = {}  # table -> column -> its map
         self.models = []
         self.scope = ()
         self.windowed = frozenset()
@@ -172,16 +180,27 @@ class Store:
         info = info_of(model)
         if model not in self.models:
             self.models.append(model)
-        if info.table in self.engine.tables():
-            return
-        for statement in info.ddl():
-            self.engine.index.execute(statement)
-        if info.hyper:
-            policy = info.policy
-            extra = {
-                k: policy[k] for k in ('grace', 'columnar_after', 'id_tolerance') if k in policy
-            }
-            self.engine.table(info.table).make_hyper(policy['rotate'], stats=info.stats, **extra)
+        if info.table not in self.engine.tables():
+            for statement in info.ddl():
+                self.engine.index.execute(statement)
+            if info.hyper:
+                policy = info.policy
+                extra = {
+                    k: policy[k] for k in ('grace', 'columnar_after', 'id_tolerance') if k in policy
+                }
+                rotation: str | int = policy.get('map_rotate', MAP_ROTATE)
+                self.engine.table(info.table).make_hyper(
+                    policy['rotate'],
+                    stats=info.stats,
+                    maps={column: rotation for column in info.mapped},
+                    **extra,
+                )
+        if info.hyper:  # the maps its registration has, whatever the model now says
+            found = {m.column: m for m in self.engine.site.maps(info.table)}
+            if found:
+                self._maps[info.table] = found
+            else:
+                self._maps.pop(info.table, None)
 
     # -- scope
 
@@ -235,13 +254,21 @@ class Store:
 
     def plan(self, query: Query[Any], *, engine: str | None = None) -> Planned:
         """The plan for a query, without running it (`engine='duckdb'` forces that route)."""
-        if self._block is not None:
-            return self._plan_in_block(query, engine)
-        if held(self._index_path()):
-            return self._sqlite_only(query, engine, 'while this thread or task holds a block, ')
-        return plan(self, query, engine=engine)
+        return self._plan(query, engine, maps=True)
 
-    def _sqlite_only(self, query: Query[Any], engine: str | None, where: str) -> Planned:
+    def _plan(self, query: Query[Any], engine: str | None, *, maps: bool) -> Planned:
+        """The plan; `maps=False` for a write by condition, which never reads through a map."""
+        if self._block is not None:
+            return self._plan_in_block(query, engine, maps)
+        if held(self._index_path()):
+            return self._sqlite_only(
+                query, engine, 'while this thread or task holds a block, ', maps
+            )
+        return plan(self, query, engine=engine, maps=maps)
+
+    def _sqlite_only(
+        self, query: Query[Any], engine: str | None, where: str, maps: bool = True
+    ) -> Planned:
         """A plan on SQLite alone: a DuckDB read may refresh a replica, which writes index.db,
         and the block holds its lock."""
         if engine == 'duckdb' or (query.is_aggregate and not query.distributive):
@@ -249,21 +276,27 @@ class Store:
                 f'{where}reads run on SQLite only: run DuckDB queries (median, '
                 "count_distinct, quantile, engine='duckdb') after the block closes"
             )
-        return plan(self, query, engine='sqlite')
+        return plan(self, query, engine='sqlite', maps=maps)
 
-    def _plan_in_block(self, query: Query[Any], engine: str | None) -> Planned:
+    def _plan_in_block(self, query: Query[Any], engine: str | None, maps: bool = True) -> Planned:
         """Inside a block every read runs on SQLite (see _sqlite_only). A hyper query joined
         to an ordinary table is refused: its ordinary side would be read as it was before the
         block's writes."""
         self._block.check()  # type: ignore[union-attr]
         if engine == 'duckdb' or (query.is_aggregate and not query.distributive):
-            return self._sqlite_only(query, engine, 'in a transaction, ')
+            return self._sqlite_only(query, engine, 'in a transaction, ', maps)
         if query.joined is not None and info_of(query.model).hyper:
             raise TransactionError(
                 'a join from a hyper table reads its ordinary side outside the transaction, '
                 "without the block's writes: run it outside the block"
             )
-        return plan(self, query, engine='sqlite')
+        return plan(self, query, engine='sqlite', maps=maps)
+
+    def _map_for(self, table: str, column: str) -> MapInfo | None:
+        """The map of a column a read of rows may use: the store's maps on, and pruning."""
+        if not self.maps or self.engine.test_mode:
+            return None
+        return self._maps.get(table, {}).get(column)
 
     def all[R](self, query: Query[R], *, engine: str | None = None) -> list[R]:
         """Every row the query yields, typed as its row type."""
@@ -558,7 +591,7 @@ class Store:
         self._writing(model)
         changes = self._assignments(model, assigns, values)
         self._check_set_where(model, changes)
-        planned = self.plan(query)
+        planned = self._plan(query, None, maps=False)
         where, wparams = row_sql(planned.predicate, key=info.key)
         sets = ', '.join(f'{quote(a.info.name)} = ?' for a in changes)
         name = quote(info.table)
@@ -677,7 +710,7 @@ class Store:
                 'delete_where() with no condition deletes every row: pass all=True to mean it'
             )
         self._writing(model)
-        planned = self.plan(query)
+        planned = self._plan(query, None, maps=False)
         where, wparams = row_sql(planned.predicate, key=info.key)
         name = quote(info.table)
         report = WriteReport()

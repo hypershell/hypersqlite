@@ -236,8 +236,17 @@ class DbCheck(Application, Database):
 
     def run(self) -> int:
         bad = 0
-        for name in self.hyper_tables(self.tables):
-            report = self.store.table(name).check(repair=self.repair)
+        site = self.store.site
+        checks = [
+            (label, table)
+            for name in self.hyper_tables(self.tables)
+            for label, table in [
+                (name, name),
+                *((f'{name} (map of {m.column})', m.map) for m in site.maps(name)),
+            ]
+        ]
+        for name, table in checks:
+            report = site.check(table, repair=self.repair)
             problems = [
                 *(f'chunk {c} {col}: {why}' for c, col, why in report.bad_bounds),
                 *(f'chunk {c} dirty' for c in report.dirty),
@@ -285,13 +294,15 @@ class DbMaintain(Application, Database):
             if report is None and not self.loop:
                 print('another process holds the maintenance lease')
                 return ExitStatus.TEMPORARY
+            labels = {m.map: f'{m.table} (map of {m.column})' for m in self.store.site.maps()}
             for name, done in (report or {}).items():
                 if name == 'gc':
                     print(f'collected {len(done)} files')
                 else:
+                    mapped = f', mapped {len(done["mapped"])}' if 'mapped' in done else ''
                     print(
-                        f'{name}: rotated {int(done["rotated"])}, sealed {len(done["sealed"])}, '
-                        f'warmed {len(done["warmed"])}'
+                        f'{labels.get(name, name)}: rotated {int(done["rotated"])}, '
+                        f'sealed {len(done["sealed"])}{mapped}, warmed {len(done["warmed"])}'
                     )
             if not self.loop:
                 return ExitStatus.SUCCESS

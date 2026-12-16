@@ -23,7 +23,9 @@ The pass (`map_due`, a step of maintain after the seal), for each such chunk: li
 values from the chunk's own index, commit them as pairs in the map's active chunk with the
 connection syncing every commit (synchronous FULL, and fullfsync where the platform has it), then
 set the mark by compare-and-set: only if the chunk is still sealed, clean and at the version the
-values were read from. So a mark is never set before its pairs are safe on disk.
+values were read from. So a mark is never set before its pairs are safe on disk. The pass takes
+the chunks in batches (up to 256 chunks or 10,000 pairs a commit), since a synced commit costs a
+few milliseconds where the sync reaches the drive.
 
 The read (`walk` for newest N, `chunks` for every other read of rows): in one read of index.db,
 the chunks the map cannot vouch for (active, closing, dirty, and sealed ones whose mark is not
@@ -81,7 +83,8 @@ MAP_ROTATE = '64M'  # a map's rotation unless its table sets one
 MAP_GRACE = '0s'  # only the maintenance pass writes a map, one writer under its lease
 TOP = 'top'
 _BATCH = 500  # chunk ids per tracking-table search
-_PAIRS = 10_000  # pairs per insert statement batch
+_PAIRS = 10_000  # a pass commits its pairs once this many are read (or _CHUNKS chunks)
+_CHUNKS = 256  # each commit is synced, which costs milliseconds where fsync reaches the disk
 
 
 @dataclass(frozen=True)
@@ -155,22 +158,23 @@ def map_of(index: sqlite3.Connection, name: str) -> MapInfo | None:
 # ---------------------------------------------------------------- the pass
 
 
-def map_due(site: Site, table: str) -> list[uuid.UUID]:
+def map_due(site: Site, table: str, *, limit: int | None = None) -> list[uuid.UUID]:
     """Write the pairs of every sealed, clean chunk of `table` whose mark is not its version,
     then mark it; returns the chunks marked. Pairs first, synced, then the mark by
     compare-and-set: a chunk written, dropped or reopened meanwhile is left unmarked, and the
-    next pass takes it again."""
+    next pass takes it again. `limit`: at most that many chunks for each map, oldest first."""
     marked: list[uuid.UUID] = []
     for found in maps_of(site.index, table):
-        marked += _map_one(site, found)
+        marked += _map_one(site, found, limit)
     return marked
 
 
-def _map_one(site: Site, m: MapInfo) -> list[uuid.UUID]:
+def _map_one(site: Site, m: MapInfo, limit: int | None = None) -> list[uuid.UUID]:
     name = quote(m.table)
     pending = site.index.execute(
         f'SELECT id, version, {quote(bound_columns(site.info(m.table).key)[1])} FROM {name} '
-        f'WHERE {unmarked_where(m.mark)} ORDER BY id'
+        f'WHERE {unmarked_where(m.mark)} ORDER BY id LIMIT ?',
+        (-1 if limit is None else limit,),
     ).fetchall()
     if not pending:
         return []
@@ -184,11 +188,25 @@ def _map_one(site: Site, m: MapInfo) -> list[uuid.UUID]:
     writer = site.writer(m.map)
     writer.durable = True
     done: list[uuid.UUID] = []
+    rows: list[tuple[Any, bytes, bytes]] = []
+    batch: list[tuple[bytes, int]] = []
+
+    def flush() -> None:
+        """One synced commit of the batch's pairs, then each chunk marked by compare-and-set."""
+        if rows:
+            with writer.insert() as conn:
+                conn.executemany(insert, rows)
+        with immediate(site.index):
+            for chunk_bytes, version in batch:
+                if site.index.execute(mark, (version, chunk_bytes, version)).rowcount:
+                    done.append(as_uuid(chunk_bytes))
+        rows.clear()
+        batch.clear()
+
     try:
         for chunk_bytes, version, top in pending:
             site._beat()
-            chunk_id = as_uuid(chunk_bytes)
-            path = chunk_path(site.path, m.table, chunk_id)
+            path = chunk_path(site.path, m.table, as_uuid(chunk_bytes))
             values: list[Any] = []
             if path.exists():  # a sealed chunk with no file holds no rows
                 try:
@@ -200,13 +218,11 @@ def _map_one(site: Site, m: MapInfo) -> list[uuid.UUID]:
                     if path.exists():
                         raise
                     continue  # dropped and collected meanwhile: no longer the table's
-            for start in range(0, len(values), _PAIRS):
-                part = values[start : start + _PAIRS]
-                with writer.insert() as conn:
-                    conn.executemany(insert, [(v, chunk_bytes, top) for v in part])
-            with immediate(site.index):
-                if site.index.execute(mark, (version, chunk_bytes, version)).rowcount:
-                    done.append(chunk_id)
+            rows += [(v, chunk_bytes, top) for v in values]
+            batch.append((chunk_bytes, version))
+            if len(rows) >= _PAIRS or len(batch) >= _CHUNKS:
+                flush()
+        flush()
     finally:
         writer.close()
     return done
@@ -327,8 +343,8 @@ def walk(site: Site, executor: Executor, m: MapInfo, value: Any) -> Iterator[Chu
         heapq.heappush(heap, (_invert(key), priority, count, item))
 
     for ref in snap.unmarked:
-        assert ref.key_max is not None  # sealed and clean: its bounds are recorded
-        push(ref.key_max, 1, ('ref', ref))
+        if ref.key_max is not None:  # a sealed chunk with no largest key holds no rows
+            push(ref.key_max, 1, ('ref', ref))
     for bound, source in snap.sources:
         push(bound, 0, ('source', source, bound))
     while heap:

@@ -8,6 +8,18 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Added
 
+- **Maps for lookups by a stable id** (`Mapped[T]`). A hyper table's `Mapped` column is indexed
+  in every chunk and mapped: the library keeps a hyper table of its own holding, for each value,
+  the sealed chunks that hold it, written by `maintain` after each seal and synced before the
+  chunk is marked. A read of rows (`first`, `all`, `newest`) with the column equal to one value,
+  alone or under `&`, from the store or a role with no row scope on the model, reads only the
+  chunks the map names and those it cannot vouch for yet, and gives the same rows in the same
+  order as without it. `map_rotate=` sets the map's rotation (default `64M`); `Store(maps=False)`
+  or `db.maps = False` reads without the maps. No listing shows a map; check, backup, restore
+  and `rebuild_index` cover it. A table without a `Mapped` column is unchanged. A TEXT column of
+  a table that uses `COLLATE` is not mapped yet.
+- **E29 to E33:** a lookup through a map against the read without it, backups of a mapped table,
+  the pass after a seal, what a map grows by, and what it holds after `rebuild_index`.
 - **Backup and restore** (`hypersqlite.backup`). `db.backup(target)` copies a store to a
   second target, a directory, under a lease of its own. Backups are incremental and passive: a
   sealed chunk is stored once, named by its id, its version and a hash of its content, and later

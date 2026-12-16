@@ -22,6 +22,7 @@ import pytest
 from hypersqlite import Col, Hyper, Indexed, Key, Mapped, Store, Table
 from hypersqlite import maps as maps_module
 from hypersqlite.chunk import chunk_path, chunk_uri
+from hypersqlite.errors import HyperError
 from hypersqlite.execute import Executor, Fragment, StandIn
 
 START = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
@@ -725,3 +726,117 @@ def test_backup_while_passes_run_restores_no_mark_without_its_pairs(tmp_path: Pa
     finally:
         again.db.close()
     shutil.rmtree(restored)
+
+
+def test_the_commands_name_a_map_by_its_table(world: World, capsys: pytest.CaptureFixture) -> None:
+    from cmdkit.app import ApplicationGroup
+
+    from hypersqlite.commands import Database, DbCommand
+
+    class App(ApplicationGroup):
+        """An application."""
+
+        name = 'app'
+        config_files = ()
+        commands = (DbCommand,)
+
+    world.db.close()
+    environ = {'APP_DATABASE_PATH': str(world.path)}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Database, 'database_clock', world.clock)
+        assert App.main(['db', 'check'], environ=environ) == 0
+        assert App.main(['db', 'maintain'], environ=environ) == 0
+        assert App.main(['db', 'info'], environ=environ) == 0
+    out = capsys.readouterr().out
+    assert 'version: ok' in out and 'version (map of thing): ok' in out
+    assert 'version (map of thing): rotated' in out and 'mapped 0' in out
+    assert MAP not in out
+    world.db = Store(world.path, Version, clock=world.clock)
+
+
+# ---------------------------------------------------------------- found by review
+
+
+def test_empty_sealed_chunks_not_yet_mapped(tmp_path: Path) -> None:
+    class Sparse(Hyper, rotate='* * * * *', grace='1h'):
+        thing: Mapped[uuid.UUID | None]
+        body: Col[bytes]
+
+    clock = Clock()
+    db = Store(tmp_path / 'site', Sparse, clock=clock)
+    site = db.engine.site
+    thing = uuid.uuid4()
+    clock.now = START + timedelta(seconds=1)
+    db.insert_many([Sparse(thing=thing, body=b'x') for _ in range(3)])
+    for minute in range(1, 4):  # idle minutes: empty chunks
+        clock.now = START + timedelta(minutes=minute, seconds=1)
+        site.rotate_due('sparse')
+    clock.now += timedelta(hours=2)
+    site.seal_due('sparse')
+    clock.now -= timedelta(hours=2)
+    query = Sparse.where(Sparse.thing == thing).newest(2)
+    assert 'through the map of thing' in db.explain(query)
+    db.maps = False
+    off = db.all(query)
+    db.maps = True
+    assert db.all(query) == off  # before the pass: the empty chunks hold no rows
+    site.map_due('sparse')
+    assert db.all(query) == off
+    db.close()
+
+
+def test_a_text_column_with_a_collation_is_not_mapped(tmp_path: Path) -> None:
+    db = Store(tmp_path / 'site')
+    db.engine.index.execute(
+        'CREATE TABLE t (id BLOB PRIMARY KEY, thing TEXT COLLATE NOCASE NOT NULL, '
+        'body BLOB NOT NULL) STRICT'
+    )
+    db.engine.index.execute('CREATE INDEX t_thing ON t (thing)')
+    with pytest.raises(ValueError, match='collation'):
+        db.engine.table('t').make_hyper('* * * * *', grace='1h', maps={'thing': '64M'})
+    assert db.engine.site.maps() == []
+    db.close()
+
+
+def test_two_columns_whose_maps_would_share_a_name(tmp_path: Path) -> None:
+    class A(Hyper, rotate='64M', table='a'):
+        b_c: Mapped[uuid.UUID]
+
+    class AB(Hyper, rotate='64M', table='a_b'):
+        c: Mapped[uuid.UUID]
+
+    with pytest.raises(HyperError, match="the map of a.b_c's"):
+        Store(tmp_path / 'one', A, AB)
+    with Store(tmp_path / 'two', A) as db:  # the first keeps its map
+        assert [m.column for m in db.engine.site.maps('a')] == ['b_c']
+
+
+def test_a_lost_index_leaves_a_map_whose_name_another_table_could_have(tmp_path: Path) -> None:
+    class A(Hyper, rotate='64M', table='a'):
+        b_c: Mapped[uuid.UUID]
+
+    class AB(Hyper, rotate='64M', table='a_b'):
+        c: Indexed[uuid.UUID]
+
+    path = tmp_path / 'site'
+    with Store(path, A, AB) as db:
+        db.insert_many([A(b_c=uuid.uuid4())])
+        db.insert_many([AB(c=uuid.uuid4())])
+    for name in ('index.db', 'index.db-wal', 'index.db-shm'):
+        (path / name).unlink(missing_ok=True)
+    with Store(path) as bare:
+        bare.engine.site.rebuild_index('a_b')  # a_b never had a map: none is made for it
+        bare.engine.site.rebuild_index('a')  # nor, from a folder a_b could have named, for a
+        assert bare.engine.site.maps() == []
+
+
+def test_the_pass_takes_at_most_limit_chunks_oldest_first(tmp_path: Path) -> None:
+    world = World(tmp_path / 'site', chunks=12)
+    world.grow(6)
+    world.seal()
+    waiting = sorted(row[0] for row in pending(world))
+    assert len(waiting) >= 5
+    marked = world.site.map_due('version', limit=2)
+    assert [m.bytes for m in marked] == waiting[:2]
+    assert sorted(row[0] for row in pending(world)) == waiting[2:]
+    world.db.close()

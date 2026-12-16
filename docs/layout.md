@@ -12,6 +12,7 @@ site/
   task/                          one folder per hyper table
     019b8d3a-3200-79ed-….db      a chunk (every chunk keeps its .db for life)
     019b8d3a-3200-79ed-….v3.pq   a replica of that chunk, built from version 3
+  _map_task_job/                 the map of a Mapped column (task.job): a hyper table of the library's
   .tmp-019b…/                    a DuckDB session's private snapshots (removed when it closes)
   .duckdb-…/                     DuckDB's spill directory for this process
 ```
@@ -28,6 +29,8 @@ The application's ordinary tables, plus:
 | `_claim` | One row per write context holding a closing or sealed chunk: table, chunk, host, process id, start time. |
 | `_lease` | Named leases (`maintain`, and `backup` while a backup runs): owner and expiry. |
 | `_backup` | Backup bookkeeping: `parent`, the name and manifest id of the backup this site made, or was restored from, last. |
+| `_map` | One row per map: the map's table (`_map_{table}_{column}`), the table and column it maps, and the column of the table's tracking rows that holds the mark. |
+| `_map_{table}_{column}` | A map's tracking table: the map is a hyper table, registered in `_hyper` like any other. |
 
 A tracking row has these columns:
 
@@ -44,6 +47,14 @@ A tracking row has these columns:
   triggers keep it whenever key bounds are written. It never decreases in key-minimum order, so a
   key lookup searches one short stretch of an index on the key minimum, and newest N reads sealed
   chunks by `reach` descending and stops early. Both stay flat as chunks grow (E20).
+- For each `Mapped` column `c`, the mark `c_map`: the version of the chunk its pairs were written
+  from, NULL until then. A partial index holds the sealed, clean chunks whose mark is not their
+  version, so the pass finds them, and a read finds the chunks the map cannot vouch for, without
+  reading every row.
+
+A table made by an earlier release has no `_map` table until it is opened (it is created empty
+then, with the other library tables), and no mark column; neither is added to a table with no
+`Mapped` column.
 
 ## A chunk
 
@@ -66,6 +77,36 @@ its table. If two processes make the same chunk, the first link wins and the oth
 file. On a filesystem without hard links the file is made in place, and a reader may still meet
 it before its table. `check` does not count a file being made as an orphan; one left by a process that died while making it
 holds no rows and may be deleted.
+
+## A map
+
+A map is a hyper table of the library's own, `_map_{table}_{column}`, with its own folder: `id`
+(minted), `value` (a value of the column, with the column's type, indexed in every map chunk),
+`chunk` (a sealed chunk of the table that holds it) and `top` (that chunk's largest key, a stats
+column, so each sealed map chunk records the newest chunk it may name). Its chunks are ordinary
+chunks: they rotate (at the table's `map_rotate`, `64M` by default), seal with no grace (only
+the maintenance pass writes them), and are backed up, restored and checked like any chunk. No
+listing of tables shows a map, the engine's `table()` refuses its name, and the authorizer on
+`store.index` refuses writes to its tracking rows and to `_map`.
+
+The pass (`map_due`, a step of `maintain` after the seal), for each sealed, clean chunk whose
+mark is not its version: read the chunk's distinct values of the column from its index, insert
+them as pairs into the map's active chunk on a connection with `synchronous = FULL` and
+`fullfsync` (so a committed pair is on disk), a commit for every 10,000 pairs or 256 chunks
+(whichever comes first; a chunk's pairs are never split), then set those chunks' marks in one
+`index.db` transaction, each by compare-and-set:
+`UPDATE ... SET c_map = version WHERE id = ? AND version = ? AND state = 'sealed' AND dirty = 0`.
+A chunk written, dropped or reopened meanwhile is left unmarked, and the next pass takes it
+again. A pass that stops between the pairs and the mark leaves pairs with no mark: the next pass
+writes them again, and the map holds both copies.
+
+A read through the map takes, in one read of `index.db`, the active, closing and dirty chunks,
+the sealed chunks whose mark is not their version, and the map's chunks with their bounds on
+`top`. It reads the first two lists whole. It asks the map's chunks for the value, newest bound
+first, and reads each chunk they name only while the table's tracking table still holds it (a
+dropped chunk's file stays until grace has passed, and still holds its rows). Newest N merges
+the three by largest key, and meets a stand-in before each map chunk with a bound: a reach and
+nothing else, so it stops there once it holds N rows newer than anything that map chunk can name.
 
 ## A replica
 
@@ -116,6 +157,20 @@ version and the registration.
    triggers refuse every insert and every key change, since an update changes rows in place.
 8. **The application's `index.db` connection cannot write bookkeeping.** An SQLite authorizer on
    `store.index` refuses inserts, updates, deletes and DDL on tracking tables and library tables.
+9. **A mark is never set before its pairs are on disk.** The pass commits a chunk's pairs on a
+   connection that syncs every commit, then marks the chunk in `index.db`. A power loss the mark
+   survives, the pairs survive. A backup copies `index.db` before any chunk, so a mark it holds
+   was set after its pairs were committed to a map chunk the same backup copies.
+10. **A read through a map keeps every chunk the map cannot vouch for**: active, closing, dirty,
+    and sealed with a mark that is not its version. A chunk the map names is read only while the
+    table tracks it.
+11. **A map is started again when its marks are lost.** `rebuild_index` rebuilds a table's maps
+    with it; a chunk it registers again has no mark, so it is read until the next pass writes its
+    pairs again. If `index.db` was lost, and with it every mark, a map whose folder is on disk is
+    made afresh: its old files are queued for deletion, and the passes write each sealed chunk's
+    pairs once. A map folder whose name another table's folder could also have made (table `a`,
+    column `b_c`; table `a_b`, column `c`) is left alone, since no file says whose it is: that
+    table reads as without its map.
 
 ## Concurrency
 

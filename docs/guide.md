@@ -273,6 +273,69 @@ the first `connections` chunks it reads and opens the rest for one read each, so
 more chunks than that never closes a connection just before its next use (E21). A `get` costs
 about 0.1 ms on a chunk whose connection is open and about 0.45 ms on one that is not (E20).
 
+## Versions under a stable id: `Mapped`
+
+A store of versions keeps one row for each version of a thing, under the thing's stable id, and
+never changes a row. A lookup by the id ("the latest version of this artifact", "its last five",
+"every version") cannot be pruned by the key's bounds: the versions of one thing are spread over
+the whole table's time, so without help newest N reads back through the chunks, newest first,
+until it has its rows. For a thing last written in the oldest of 10⁵ chunks, that is every chunk:
+over a minute (E27).
+
+```python
+from uuid import UUID
+
+from hypersqlite import Col, Hyper, Key, Mapped, Store, Table
+
+
+class Artifact(Table):  # ordinary: the stable id you assign, by its locator
+    locator: Key[str]
+    id: Col[UUID]
+
+
+class Version(Hyper, rotate='64M'):  # one row per version
+    artifact: Mapped[UUID]  # indexed in every chunk, and mapped
+    body: Col[bytes]
+
+
+latest = db.first(Version.where(Version.artifact == art.id).newest(1))
+history = db.all(Version.where(Version.artifact == art.id).newest(1000))
+```
+
+`Mapped[T]` is `Indexed[T]` and a map: for each value, the sealed chunks that hold it. The map
+is a hyper table of the library's own, one row for each distinct value in each sealed chunk, and
+`db.maintain()` writes it: after a chunk seals, the next pass lists the chunk's distinct values
+from its own index and records them. A read of rows whose condition holds the column equal to
+one value then reads only the chunks the map names, and every chunk the map cannot vouch for yet
+(the active chunk, a closing one, one written since it sealed, one sealed since the last pass).
+The rows are the same, in the same order, as without the map. `Mapped` takes `UUID`, `str`,
+`int` and `bytes`, and may be nullable; it is a flag too, as `Stat[T, Mapped]`.
+
+**When it prunes.** `first`, `all` and `newest` of rows, with the mapped column `==` one value,
+alone or under `&` with anything else, from the store or a role with no row scope on the model.
+Every other query reads as it would without the map: `isin`, any other operator, `== None` (the
+map holds no NULL), `|`, an aggregate, a join, a write by condition (`set_where`,
+`delete_where`), a scoped store and a role with a row scope. `db.explain(query)` says
+`through the map of artifact` when it prunes.
+
+**What it costs.** The map is its own hyper table: its chunks rotate at `64M` unless the model
+sets `map_rotate=`, and its bytes are backed up like any chunk's, so a backup carries the map's
+active chunk and each sealed map chunk once. A pair takes about 130 bytes on disk (E26). The pass
+after a seal reads the chunk's distinct values and writes them, synced to disk before the chunk
+is marked: about 17 µs a value (E26, E31). A lookup asks the map's chunks newest first and stops
+as soon as it can: the latest version of a thing written a moment ago asks none of them, and a
+thing whose versions are all in the oldest chunk asks each, about 0.4 ms a map chunk (E27, E29).
+So a few large map chunks are cheaper to look up than many small ones, and dearer to back up while
+they are being written.
+
+`Store(path, ..., maps=False)`, or `db.maps = False` on an open store, reads every query without
+the maps (maintenance still keeps them): the same rows, read the way they would be without them.
+Test mode (below) turns them off as well.
+
+A table gets its maps when it is made. A model that later gains `Mapped` on an existing table
+gets no map, and one that loses it keeps the map its table was made with: as for every other
+difference between a model and its table, the table's registration wins.
+
 ## Scoped stores
 
 `db.scoped(condition, ...)` is the same store, narrowed: each condition holds one model's columns
@@ -365,13 +428,14 @@ file (E16). The grammar holds only what makes that true:
 
 ## Looking after a store
 
-`db.maintain()` rotates what is due, seals what grace allows, builds the replicas
-`columnar_after` makes due and deletes files whose grace has passed, under a lease, so only one
+`db.maintain()` rotates what is due, seals what grace allows, writes the maps of the chunks
+sealed since its last pass (`Mapped`, above), builds the replicas `columnar_after` makes due and
+deletes files whose grace has passed, under a lease, so only one
 process at a time does it. Run it from a timer, or the `db maintain` command from cron
 ([engine reference](engine-reference.md)).
 
-**Test mode** turns pruning off, so every chunk is read: set `HYPERSQLITE_TEST_MODE=1` or open
-`Store(path, test_mode=True)`. A suite that passes both ways shows that pruning never drops a row.
+**Test mode** turns pruning off, maps included, so every chunk is read: set
+`HYPERSQLITE_TEST_MODE=1` or open `Store(path, test_mode=True)`. A suite that passes both ways shows that pruning never drops a row.
 
 One host: many processes may share a store, with many readers and one writer at a time per
 chunk, on a local filesystem.

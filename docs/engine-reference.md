@@ -41,9 +41,9 @@ A `Store` is a context manager. `close()` closes its connections.
 | `store.table(name) -> Table` | A handle on a table in `index.db`, ordinary or hyper. Raises `KeyError` if there is none. Handles are cached. |
 | `store.tables() -> list[str]` | Every application table in `index.db`, sorted. Library tables are left out. |
 | `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. |
-| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}`, or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on. The lease is renewed between chunks within a step and after each table; if another process took it over, the pass stops and the report has `'lease_lost': True`. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
+| `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. For a table with maps it writes their pairs for the chunks sealed since (`'mapped'`, the chunks marked), after the seal. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}` (with `'mapped'` for a table with maps, and a map's own table among the tables), or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on. The lease is renewed between chunks within a step and after each table; if another process took it over, the pass stops and the report has `'lease_lost': True`. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
 | `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. A lease held elsewhere is reported without taking `index.db`'s write lock. |
-| `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table. |
+| `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table, maps included (under their own names). |
 | `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. Deletes nothing while a backup of the site runs. |
 | `store.backup(target, *, replicas=True) -> BackupReport \| None` | One backup of the site to `target`: a directory by its path, or a `hypersqlite.backup.Target`. Runs under the `backup` lease; `None` while another backup holds it. `replicas=False` leaves the Parquet replicas out. See [Backup](#backup-hypersqlitebackup). |
 | `store.duckdb(*sources, live=True, tables=()) -> DuckSession` | One DuckDB session over several plans or tables, a view each. Ordinary tables in `sources` or `tables` are copied in. |
@@ -68,7 +68,7 @@ A handle on one table in `index.db`. It works the same before and after the tabl
 ### Making a table hyper
 
 ```python
-table.make_hyper(rotation, *, stats=(), columnar_after=None, id_tolerance='5m', grace='60s') -> Policy
+table.make_hyper(rotation, *, stats=(), columnar_after=None, id_tolerance='5m', grace='60s', maps=None) -> Policy
 ```
 
 Moves the table's rows into its first chunk in one transaction. From then on, `index.db` holds the
@@ -84,13 +84,21 @@ table's tracking rows under the same name.
 - `id_tolerance`: how far from now an inserted id may lie.
 - `grace`: how long a closing chunk waits before it is sealed, and how long a superseded file waits
   before it is deleted.
+- `maps`: `{column: rotation}`, the columns to keep a map for (`hypersqlite.maps`, as `Mapped`
+  does), each a `BLOB`, `TEXT` or `INTEGER` column other than the key with an index of its own,
+  and each map's rotation. The maps are made in the same transaction as the table.
 
 Raises `ValueError` in these cases:
 - the table is not `STRICT`;
 - it lacks a single-column `BLOB` primary key named `id`;
 - it has triggers;
 - it is already hyper;
-- `stats` names an unknown column, or a TEXT column of a table that uses `COLLATE`.
+- `stats` names an unknown column, or a TEXT column of a table that uses `COLLATE`;
+- `maps` names an unknown column, the key, a `REAL` column, a column with no index of its own, or
+  a TEXT column of a table that uses `COLLATE`.
+
+Raises `HyperError` if a map's name is another map's: the map of table `a`, column `b_c`, and of
+table `a_b`, column `c`, are both `_map_a_b_c`, and the second is refused.
 
 ```python
 table.set_policy(*, rotation=None, columnar_after=False, id_tolerance=None) -> Policy
@@ -144,7 +152,7 @@ ordinary table, the plan has one chunk: `index.db`. Raises `ValueError` for an u
 | `table.warm_due() -> list[UUID]` | Builds the replicas `columnar_after` makes due. |
 | `table.check(*, repair=False) -> CheckReport` | See below. |
 | `table.drop_before(when) -> DropReport` | Removes every row whose id is older than `when`. Returns `report.dropped` (chunks unregistered whole) and `report.trimmed` (rows deleted, by chunk). |
-| `table.rebuild_index() -> list[UUID]` | Registers chunk files the tracking rows have lost, restoring the table's registration from a chunk if needed. |
+| `table.rebuild_index() -> list[UUID]` | Registers chunk files the tracking rows have lost, restoring the table's registration from a chunk if needed. It rebuilds the table's maps with it, and makes afresh a map whose folder is on disk but which `index.db` does not register (`index.db` was lost, with every mark: [layout](layout.md#invariants)). |
 | `table.info() -> dict` | For a hyper table: policies, chunk counts by state, fresh replicas, rows and bytes recorded for closed chunks, and dirty chunks. For an ordinary table: its row count. |
 
 `CheckReport` fields:
@@ -237,7 +245,7 @@ status 75 if another process holds it.
 |---|---|---|
 | `db info` | Each table: hyper or ordinary, its policies, chunk counts and fresh replicas. | 0 |
 | `db chunks TABLE` | Each chunk, oldest first: id, state, rows (or `live`), the time its keys span, its replica (fresh, stale or none). | 0 |
-| `db check [TABLE ...] [--repair]` | `Table.check`, one line per problem, or `ok`. | 65 if anything is left wrong |
+| `db check [TABLE ...] [--repair]` | `Table.check`, one line per problem, or `ok`; each table's maps too, as `TABLE (map of COLUMN)`. | 65 if anything is left wrong |
 | `db maintain [--loop] [--interval 60s]` | One pass, or a pass every interval until interrupted. | 75 if the lease is held elsewhere |
 | `db rotate TABLE` | Rotate now. | 0 |
 | `db seal [TABLE ...]` | Seal what is due. | 75 without the lease |

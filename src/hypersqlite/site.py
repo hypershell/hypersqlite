@@ -964,9 +964,17 @@ class Site:
             raise ValueError(f'the key of {info.name!r} is not mapped: its bounds prune')
         if found[column].type not in ('BLOB', 'TEXT', 'INTEGER', 'INT'):
             raise ValueError(f'{info.name}.{column} is {found[column].type}: not mapped')
+        if found[column].type == 'TEXT' and COLLATE.search(info.ddl[0]):
+            raise ValueError(f'{info.name}.{column}: TEXT with a collation is not mapped yet')
         if not any(_leads(statement, column) for statement in info.ddl[1:]):
             raise ValueError(f'{info.name}.{column} needs an index of its own to be mapped')
         m = MapInfo(map_name(info.name, column), info.name, column, mark_name(column))
+        taken = self.index.execute('SELECT tbl, col FROM "_map" WHERE map = ?', (m.map,))
+        if (row := taken.fetchone()) is not None or self.index.execute(
+            'SELECT 1 FROM "_hyper" WHERE name = ?', (m.map,)
+        ).fetchone():
+            owner = f'the map of {row[0]}.{row[1]}' if row else 'a hyper table'
+            raise HyperError(f"{info.name}.{column}: its map's name {m.map!r} is {owner}'s")
         for statement in map_ddl(m.map, found[column].type):
             self.index.execute(statement)
         self._make_hyper(
@@ -1662,10 +1670,11 @@ class Site:
                 self._heartbeat = None
             return report
 
-    def map_due(self, table: str) -> list[uuid.UUID]:
+    def map_due(self, table: str, *, limit: int | None = None) -> list[uuid.UUID]:
         """Write the pairs of every sealed, clean chunk of `table` its maps do not hold yet,
-        then mark it (hypersqlite.maps); returns the chunks marked."""
-        return map_due(self, table)
+        then mark it (hypersqlite.maps); returns the chunks marked. `limit`: at most that many
+        chunks a map, oldest first."""
+        return map_due(self, table, limit=limit)
 
     def maps(self, table: str | None = None) -> list[MapInfo]:
         """The maps of a hyper table (or of every table)."""
@@ -1789,12 +1798,22 @@ class Site:
         """Start again each map of `table` whose folder is on disk but which index.db does
         not register (index.db was lost): its marks went with it, so no pair in its files is
         vouched for. Its files are queued for deletion, every mark is cleared, and the map is
-        made afresh; the next passes write each sealed chunk's pairs once."""
+        made afresh; the next passes write each sealed chunk's pairs once. A folder whose name
+        another table's folder could also have made (table `a` column `b_c`, table `a_b`
+        column `c`) is left alone, as no file says whose it is: that table reads as without the
+        map, the same rows."""
         info = self.info(table)
+        others = [
+            path.name
+            for path in self.path.iterdir()
+            if path.is_dir() and path.name != table and not path.name.startswith(MAP_PREFIX)
+        ]
         for column in table_columns(info.ddl[0]):
             name = map_name(table, column.name)
             folder = self.path / name
             if not folder.is_dir() or map_of(self.index, name) is not None:
+                continue
+            if any(name.startswith(f'{MAP_PREFIX}{other}_') for other in others):
                 continue
             rotation = self._map_rotation(folder)
             now = self.clock()

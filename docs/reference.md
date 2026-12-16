@@ -36,8 +36,20 @@ as the instants do; conditions bind their values the same way), each optionally 
 | `grace='60s'` | how long a closing chunk waits before it seals |
 | `columnar_after='2h'` | build a Parquet replica once a chunk's newest row is this old |
 | `id_tolerance='5m'` | how far from now an id given to the engine's `table.insert` or `table.batch()` may lie; the typed `insert` always mints a hyper row's id |
+| `map_rotate='64M'` | the rotation of the maps of the model's `Mapped` columns (a `Hyper` only; default `64M`) |
 
-msgspec's own class keywords (`frozen=`, `rename=`, ...) pass through.
+msgspec's own class keywords (`frozen=`, `rename=`, ...) pass through. A table name starting
+`_map_` is the library's, and refused.
+
+A `Mapped` column's map is made with its table, in the same transaction, and kept by
+`db.maintain()`: after a chunk seals, the next pass records the chunk's distinct values in the
+map, synced to disk, then marks the chunk. A read of rows (`first`, `all`, `newest`) whose
+condition holds the column `==` one value, alone or under `&`, from the store or a role with no
+row scope on the model, reads the chunks the map names and every chunk it cannot vouch for: the
+active, closing and dirty chunks, and the sealed ones not marked since their last write. It
+gives the same rows, in the same order, as the read without the map. Every other query reads as
+without it. A table made without a map gains none when its model gains `Mapped`, and keeps its
+map when its model loses it ([guide](guide.md#versions-under-a-stable-id-mapped)).
 
 ### Markers
 
@@ -47,6 +59,8 @@ msgspec's own class keywords (`frozen=`, `rename=`, ...) pass through.
 | `Stat[T]` | bounds (min, max, NULL count) per sealed chunk: prunes | `Column[T]` / `T` |
 | `Indexed[T]` | an index in every chunk, no bounds | `Column[T]` / `T` |
 | `Stat[T, Indexed]` | both | `Column[T]` / `T` |
+| `Mapped[T]` | on a `Hyper`: an index in every chunk, and a map of the sealed chunks that hold each value, so a read of rows by one value reads only those (below). `T` is `UUID`, `str`, `int` or `bytes`, optionally `\| None`; not the key | `Column[T]` / `T` |
+| `Stat[T, Mapped]`, `Col[T, Mapped]` | `Mapped`, as a flag | `Column[T]` / `T` |
 | `Col[T]` | a column a query may name | `Column[T]` / `T` |
 | `Ref[M]`, `Ref[M \| None]` | holds a key of the ordinary table `M`; what `join(M)` follows. No `REFERENCES` is emitted: a delete leaves the rows that point to it | `Column[Any]` / `Any` |
 | none (`note: str`) | stored and decoded; a column at run time only | `str` / `str` |
@@ -119,6 +133,7 @@ Store(
     roles=None,
     busy_timeout=30.0,
     test_mode=None,
+    maps=True,
 )
 ```
 
@@ -136,7 +151,9 @@ A condition with no exact DuckDB form keeps every chunk on SQLite. `duck_rows=No
 off. `connections` bounds the read connections each thread keeps. `scoped_duck_rows` lets a scoped store's `duck()` run, copying at
 most that many rows (None: a scoped store refuses the hatch). `roles` are the application's
 roles, for `as_role`. `busy_timeout` is how long, in seconds, to wait for a lock another process
-holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off.
+holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off, maps included.
+`maps=False` reads every query without the maps of `Mapped` columns, which maintenance still
+keeps: the same rows, in the same order. `db.maps` is the same switch on an open store.
 
 | Call | Returns |
 |---|---|
@@ -209,6 +226,7 @@ note that it committed.
 | rows | same SQL | concatenate | calling thread, in order; a limit stops early |
 | rows, ordered | same SQL, ORDER BY | k-way merge | calling thread |
 | newest(n) | top n by key | first n by key | calling thread, newest first, stops early |
+| rows by a `Mapped` column `==` one value | as above, on the chunks the map names and those it cannot vouch for | as above | as above; newest N stops before a map chunk that can name nothing newer |
 | get(key) | point lookup | first hit | calling thread, newest chunk first |
 | count, sum, min, max, avg | partials | reduce | the pool for 2+ chunks averaging `parallel_rows`, else the calling thread; past the routing rule, the fresh replicas as one DuckDB statement of partials first (a split), or the whole query in DuckDB when every chunk is fresh |
 | group | partial groups | merge by group | as above |

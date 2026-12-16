@@ -41,5 +41,35 @@ jobs:
           directory="$RUNNER_TEMP/duckdb-extensions"
           uv run python -c 'import sys, duckdb; duckdb.connect(config={"extension_directory": sys.argv[1]}).install_extension("sqlite")' "$directory"
           echo "HYPERSQLITE_DUCKDB_EXTENSIONS=$directory" >> "$GITHUB_ENV"
+      # On Linux the S3 tests run against a real S3-compatible server: Versity Gateway, one
+      # pinned binary checked against its published checksum, serving a scratch directory on
+      # the loopback address only. Its keys are throwaway ones made up here; they are not secrets.
+      - name: Start an S3-compatible server on the loopback address
+        if: runner.os == 'Linux'
+        env:
+          VERSION: v1.12.0
+          SHA256: 15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e
+        run: |
+          folder="$RUNNER_TEMP/s3server"
+          mkdir -p "$folder/data/hypersqlite-tests"
+          name="versitygw_${VERSION}_Linux_x86_64"
+          curl -fsSL -o "$folder/$name.tar.gz" \
+            "https://github.com/versity/versitygw/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $folder/$name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$folder/$name.tar.gz" -C "$folder"
+          ROOT_ACCESS_KEY=throwaway-access ROOT_SECRET_KEY=throwaway-secret-for-ci \
+            nohup "$folder/$name/versitygw" --port 127.0.0.1:7070 posix "$folder/data" \
+            > "$folder/server.log" 2>&1 &
+          for attempt in $(seq 1 50); do
+            if curl -s -o /dev/null http://127.0.0.1:7070/; then break; fi
+            sleep 0.2
+          done
+          curl -s -o /dev/null http://127.0.0.1:7070/ || { cat "$folder/server.log"; exit 1; }
+          {
+            echo "HYPERSQLITE_S3_ENDPOINT=http://127.0.0.1:7070"
+            echo "HYPERSQLITE_S3_BUCKET=hypersqlite-tests"
+            echo "HYPERSQLITE_S3_ACCESS_KEY=throwaway-access"
+            echo "HYPERSQLITE_S3_SECRET_KEY=throwaway-secret-for-ci"
+          } >> "$GITHUB_ENV"
       - name: Tests
         run: uv run pytest -q -rs

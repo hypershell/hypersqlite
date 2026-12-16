@@ -47,7 +47,16 @@ from cmdkit.exit import ExitStatus, Failure
 from cmdkit.options import Options, argument, option, setting
 from cmdkit.types import DateTime, TimeDelta
 
-from hypersqlite.backup import BackupError, Directory, Target, backups, probe, restore, verify
+from hypersqlite.backup import (
+    S3,
+    BackupError,
+    Directory,
+    Target,
+    backups,
+    probe,
+    restore,
+    verify,
+)
 from hypersqlite.ids import id_floor, id_time
 from hypersqlite.model import info_of
 from hypersqlite.tables import Store, describe
@@ -497,6 +506,17 @@ class BackupSettings(Options, section='backup'):
         """Put each sealed chunk's fresh Parquet replica in the backup too."""
         return chosen
 
+    @setting
+    def backup_addressing(self, style: str = 'path') -> str:
+        """How objects are addressed on S3: path (endpoint/bucket/key) or virtual
+        (bucket.endpoint/key)."""
+        return style
+
+    @setting
+    def backup_ca_file(self, path: str = '') -> str:
+        """A private certificate authority for an https endpoint, as a PEM file."""
+        return path
+
     def backup_to(self) -> Target:
         """The target these settings name."""
         given = self.backup_target
@@ -504,9 +524,32 @@ class BackupSettings(Options, section='backup'):
             raise Failure(
                 'set backup.target: a directory, or s3://bucket/prefix', ExitStatus.CONFIG
             )
-        if given.startswith('s3://'):
-            raise Failure('S3 targets are not built yet', ExitStatus.CONFIG)
-        return Directory(given)
+        if not given.startswith('s3://'):
+            return Directory(given)
+        bucket, _, prefix = given.removeprefix('s3://').partition('/')
+        missing = [
+            name
+            for name, value in (
+                ('backup.access_key', self.backup_access_key),
+                ('backup.secret_key', self.backup_secret_key),
+            )
+            if not value
+        ]
+        if missing:
+            raise Failure(f'an S3 target needs {", ".join(missing)}', ExitStatus.CONFIG)
+        try:
+            return S3(
+                bucket,
+                prefix=prefix,
+                endpoint=self.backup_endpoint,
+                region=self.backup_region,
+                access_key=self.backup_access_key,
+                secret_key=self.backup_secret_key,
+                addressing=self.backup_addressing,
+                ca_file=self.backup_ca_file or None,
+            )
+        except (ValueError, OSError) as error:
+            raise Failure(f'backup settings: {error}', ExitStatus.CONFIG) from error
 
 
 def _failed(error: BackupError | OSError) -> Failure:
@@ -549,6 +592,8 @@ class DbBackup(Application, Database, BackupSettings):
             f'live, {report.replicas} replicas; {report.uploaded} objects, '
             f'{_size(report.written)} written in {report.seconds:.1f}s'
         )
+        limit = f' of {_size(report.limit)} one request takes' if report.limit else ''
+        print(f'largest object {_size(report.largest)}{limit}: {report.largest_key}')
         return ExitStatus.SUCCESS
 
 

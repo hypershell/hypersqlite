@@ -15,9 +15,15 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   written, and a manifest written last. Nothing in the target is ever rewritten or deleted.
   `backups`, `verify` (sizes, or every byte with `full=True`), `restore` (into an empty folder
   only; the store appears only when it is whole and checks clean) and `probe`. `Target` is the
-  protocol an application's own target implements; `Directory` is the one built in.
+  protocol an application's own target implements; `Directory` and `S3` are built in.
+- **An S3 target** (`hypersqlite.backup.S3`, `s3://bucket/prefix` in `backup.target`): AWS S3
+  or any S3-compatible store, on the standard library alone. Signature Version 4 with static
+  keys, path or virtual addressing, TLS always verified (a private authority as a PEM file),
+  bounded retries for what may pass on a second try, one request per object up to 5 GiB.
+  Tested in CI against a real S3-compatible server on the loopback address.
 - **Commands:** `db backup`, `db backups`, `db verify`, `db restore` and `db probe`, with the
-  `backup` settings (`BackupSettings`).
+  `backup` settings (`BackupSettings`): `target`, `replicas`, and for S3 `endpoint`, `region`,
+  `access_key`, `secret_key`, `addressing` and `ca_file`.
 - **E24:** copies of one chunk version are the same bytes; the zstd level; a chunk sealed during
   a backup.
 

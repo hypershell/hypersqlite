@@ -62,6 +62,7 @@ from hypersqlite.chunk import (
     trigger_ddl,
 )
 from hypersqlite.errors import HyperError
+from hypersqlite.s3 import S3
 from hypersqlite.site import BACKUP_LEASE, _bounds_update
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
 __all__ = [
     'Target',
     'Directory',
+    'S3',
     'BackupError',
     'BackupReport',
     'Backup',
@@ -360,8 +362,11 @@ class BackupReport:
     replicas: int = 0
     written: int = 0  # bytes put
     index_bytes: int = 0  # bytes put for this backup's index.db copy
-    requests: int = 0
+    requests: int = 0  # calls to the target; for S3, HTTP requests
     gap: float = 0.0  # seconds from the index copy to the last live chunk's copy
+    largest: int = 0  # bytes of the largest object the backup names, stored size
+    largest_key: str = ''
+    limit: int | None = None  # the largest object the target takes in one request, if any
 
 
 @dataclass(frozen=True)
@@ -676,6 +681,9 @@ class _Run:
                 table: [chunk.entry() for chunk in chunks] for table, chunks in tables.items()
             },
         }
+        largest = max(_objects(manifest), key=lambda item: item.size)
+        report.largest, report.largest_key = largest.size, largest.key
+        report.limit = getattr(target.target, 'max_object', None)
         self.renew()
         self.confirm(manifest)
         manifest['finished'] = site.clock().astimezone(UTC).isoformat()
@@ -723,7 +731,11 @@ def run_backup(
     with site.lease(LEASE, ttl=LEASE_TTL) as held:
         if not held:
             return None
-        return _Run(site, counted, replicas=replicas).run()
+        before = getattr(counted.target, 'requests', None)
+        report = _Run(site, counted, replicas=replicas).run()
+        if isinstance(before, int):  # a target that counts its own requests (S3: list pages)
+            report.requests = counted.target.requests - before  # type: ignore[attr-defined]
+        return report
 
 
 # ---------------------------------------------------------------- listing and verify

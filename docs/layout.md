@@ -186,6 +186,11 @@ The rules a backup keeps:
 6. **No transaction across the network.** A copy holds a read transaction on one file while it
    copies; nothing holds an `index.db` transaction while it talks to the target.
 
+On an S3-compatible store each key lives under the target's prefix, and each object is one
+`PUT` (no multipart), so one object is at most 5 GiB. Every `PUT` carries the content's sha256
+for the store to check, and every download is checked against the manifest. The target's
+listing (`ListObjectsV2`) is what confirms each object at its size before the manifest goes up.
+
 A restore downloads every object into a hidden folder inside the target folder and checks each
 one against the manifest before using it. Then it makes the site the engine's own:
 

@@ -437,10 +437,47 @@ target = "/mnt/backups/tasks"      # a directory
 replicas = true
 ```
 
+**A bucket.** A target `s3://bucket/prefix` is a prefix in a bucket on AWS S3 or any
+S3-compatible store. The library talks to it itself, with no other package, using a static
+access key and secret key:
+
+```python
+import os
+
+from hypersqlite.backup import S3
+
+bucket = S3(
+    'backups',
+    prefix='tasks',
+    endpoint='https://s3.example.org',  # leave it out for AWS
+    region='us-east-1',
+    access_key=os.environ['TASKS_BACKUP_ACCESS_KEY'],
+    secret_key=os.environ['TASKS_BACKUP_SECRET_KEY'],
+)
+db.backup(bucket)
+```
+
+```toml
+[backup]
+target = "s3://backups/tasks"
+endpoint = "https://s3.example.org"  # empty: AWS, in the region
+region = "us-east-1"
+addressing = "path"                  # or "virtual": https://backups.s3.example.org/...
+ca_file = ""                         # a PEM file, for a store with a private authority
+```
+
+Keep the keys out of files: `TASKS_BACKUP_ACCESS_KEY` and `TASKS_BACKUP_SECRET_KEY` in the
+environment set them. The secret never appears in a report, a message or `db info`. TLS
+certificates are always verified; plain `http://` is accepted only for a server on the same
+host. Each object goes up in one request, so an object over 5 GiB is refused, naming it:
+`db backup` prints the largest object of each run against that limit.
+
 **For operators.**
 
 - A backup needs to put, get, head and list objects in the target. It never deletes, so a
-  target that refuses deletes is fine; `db probe` says which calls work.
+  target that refuses deletes is fine; `db probe` says which calls work. On S3 that is
+  `s3:PutObject`, `s3:GetObject` and `s3:ListBucket` on the bucket and prefix; leave
+  `s3:DeleteObject` out.
 - Objects under `chunks/` are shared by many backups. Never give them an expiry by age.
 - Nothing prunes old backups yet. A backup's own folder, `backups/NAME/`, is used by that backup
   alone; an object under `chunks/` may be named by any backup.

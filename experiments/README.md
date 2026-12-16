@@ -16,7 +16,9 @@ directory when that is unset. DuckDB loads its `sqlite` extension from
 E1–E3, E5, E7–E10 and E11 use stdlib `sqlite3`, `duckdb` and `hypothesis` directly (E11 borrows
 the library's chunk URI and SQL functions); E4, E6 and E12 measure the library itself. E13–E19 belong to the ORM exploration round: they use the prototype in `interfaces/orm/orm_proto/`
 (not the API) and the `orm` dependency group (`uv sync --group orm`). Shared helpers (scratch space, DuckDB connections that never install or autoload,
-the task-chunk fixture, timing, result writing) live in `_common.py`. Large fixtures are built
+the task-chunk fixture, timing, result writing) live in `_common.py`. E26–E28 probe a chunk map
+for lookups by a stable id in an append-only store of versions: they use the prototype in
+`chunk_map.py` (not the API), built on the library. Large fixtures are built
 once under `$HYPERSQLITE_SCRATCH/fixtures/` and reused; delete that directory to rebuild them.
 `HYPERSQLITE_STORAGE` sets the disk description printed in each result's environment table.
 Paths under the scratch directory appear as `$SCRATCH` in the results.
@@ -48,5 +50,8 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e23_scoped_routing.py` | For a role whose scope hides rows, the aggregate's route comes from the time window: on E21's points where DuckDB won, does it still win under an owner scope keeping 1% or 10% of the rows, with the scope column indexed and not? | `E23_POINTS`, `E23_RUNS` |
 | `e24_backup_copies.py` | For a backup: are two backup-API copies of one chunk version the same bytes? Which zstd level? What does a naive restore of a chunk sealed during the copy do? | `E24_ROWS`, `E24_LEVELS` |
 | `e25_backup_cost.py` | What does a backup cost: the first, one with nothing changed, one after a seal (time, bytes, requests, the share of `index.db`)? What do a restore and `check` after it cost, and how long is the window in which later rows may land in a backup? | `E25_CHUNKS`, `E25_ROWS`, `E25_NODES` |
+| `e26_map_size.py` | What does a chunk map cost: pairs against versions, bytes a pair as stored and packed, the work after a seal and the lock it holds, what every backup carries; and the trade between the size of a map chunk, the map chunks a lookup asks, and backup bytes? Pairs in a hyper table and in `index.db` | `E26_SIZES`, `E26_CHUNKS`, `E26_BODY`, `E26_BACKUP_CHUNKS`, `E26_BACKUP_ROWS`, `E26_SHAPES` |
+| `e27_map_lookups.py` | At 10^3 to 10^5 chunks, a lookup by stable id (the latest version, the latest five, every version) through a map of 1 to 256 chunks or one table in `index.db`, against today's read of an indexed column; cold and warm | `E27_CHECKPOINTS`, `E27_ROWS`, `E27_MAPS`, `E27_REPS`, `E27_SLOW`, `E27_SHAPES`, `E27_REPORT` |
+| `e28_map_gate.py` | Does a chunk map's gate keep every answer the same as the read without it: a stop before the mark, writes into sealed chunks, `drop_before`, seals during reads, `rebuild_index`, a lost `index.db`? | `E28_CHUNKS`, `E28_ROWS`, `E28_SAMPLE`, `E28_SOAK` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

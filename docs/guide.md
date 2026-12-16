@@ -320,13 +320,23 @@ map holds no NULL), `|`, an aggregate, a join, a write by condition (`set_where`
 
 **What it costs.** The map is its own hyper table: its chunks rotate at `64M` unless the model
 sets `map_rotate=`, and its bytes are backed up like any chunk's, so a backup carries the map's
-active chunk and each sealed map chunk once. A pair takes about 130 bytes on disk (E26). The pass
-after a seal reads the chunk's distinct values and writes them, synced to disk before the chunk
-is marked: about 17 µs a value (E26, E31). A lookup asks the map's chunks newest first and stops
-as soon as it can: the latest version of a thing written a moment ago asks none of them, and a
-thing whose versions are all in the oldest chunk asks each, about 0.4 ms a map chunk (E27, E29).
-So a few large map chunks are cheaper to look up than many small ones, and dearer to back up while
-they are being written.
+active chunk and each sealed map chunk once. A pair takes about 130 bytes on disk (E26). Until
+the map's first chunk reaches its rotation, every backup copies that whole active chunk: 10 MiB
+compressed a backup for a map of 230,000 pairs (E30); a smaller `map_rotate` bounds it, at the
+cost of more map chunks to ask. The pass after a seal reads the chunk's distinct values and writes
+them, synced to disk before the chunk is marked: about 20 µs a value (E31: 2 s for a chunk of
+95,000 distinct values). A change to a sealed chunk makes the next pass write all its values
+again, beside the ones it wrote before (E32). A lookup asks the map's chunks newest first and stops
+as soon as it can: the latest version of a thing written a moment ago asks only the map's active
+chunk, and a thing whose versions are all in the oldest chunk asks each, about 0.4 ms a map chunk
+cold (E29: 1 ms through one map chunk at 100,000 chunks, against 75 s without the map). So a few
+large map chunks are cheaper to look up than many small ones, and dearer to back up while they
+are being written. The exception is a value written into nearly every chunk: without the map,
+newest N of it stops after a few chunks; through the map, it first takes every pair of the value
+from the map chunk that names its newest chunk, so the larger that map chunk, the slower (E29:
+the latest five of a value in each of 100,000 chunks, 0.7 ms without the map, 62 ms through one
+map chunk, 2 ms through 64). Map such a column only if most of its values are written rarely, or
+read it with `db.maps = False`.
 
 `Store(path, ..., maps=False)`, or `db.maps = False` on an open store, reads every query without
 the maps (maintenance still keeps them): the same rows, read the way they would be without them.

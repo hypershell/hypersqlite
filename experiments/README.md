@@ -18,7 +18,8 @@ the library's chunk URI and SQL functions); E4, E6 and E12 measure the library i
 (not the API) and the `orm` dependency group (`uv sync --group orm`). Shared helpers (scratch space, DuckDB connections that never install or autoload,
 the task-chunk fixture, timing, result writing) live in `_common.py`. E26–E28 probe a chunk map
 for lookups by a stable id in an append-only store of versions: they use the prototype in
-`chunk_map.py` (not the API), built on the library. Large fixtures are built
+`chunk_map.py` (not the API), built on the library. E29–E33 measure the map the library builds
+for a `Mapped` column; their shared store and helpers are in `_maps.py`. Large fixtures are built
 once under `$HYPERSQLITE_SCRATCH/fixtures/` and reused; delete that directory to rebuild them.
 `HYPERSQLITE_STORAGE` sets the disk description printed in each result's environment table.
 Paths under the scratch directory appear as `$SCRATCH` in the results.
@@ -53,5 +54,10 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e26_map_size.py` | What does a chunk map cost: pairs against versions, bytes a pair as stored and packed, the work after a seal and the lock it holds, what every backup carries; and the trade between the size of a map chunk, the map chunks a lookup asks, and backup bytes? Pairs in a hyper table and in `index.db` | `E26_SIZES`, `E26_CHUNKS`, `E26_BODY`, `E26_BACKUP_CHUNKS`, `E26_BACKUP_ROWS`, `E26_SHAPES` |
 | `e27_map_lookups.py` | At 10^3 to 10^5 chunks, a lookup by stable id (the latest version, the latest five, every version) through a map of 1 to 256 chunks or one table in `index.db`, against today's read of an indexed column; cold and warm | `E27_CHECKPOINTS`, `E27_ROWS`, `E27_MAPS`, `E27_REPS`, `E27_SLOW`, `E27_SHAPES`, `E27_REPORT` |
 | `e28_map_gate.py` | Does a chunk map's gate keep every answer the same as the read without it: a stop before the mark, writes into sealed chunks, `drop_before`, seals during reads, `rebuild_index`, a lost `index.db`? | `E28_CHUNKS`, `E28_ROWS`, `E28_SAMPLE`, `E28_SOAK` |
+| `e29_map_lookups.py` | Built into the library, what does a lookup by a mapped column cost at 10^3 and 10^5 chunks through a map of 1 to 256 chunks, cold and warm, against the same store with maps off; are the answers the same? | `E29_CHECKPOINTS`, `E29_MAPS`, `E29_REPS`, `E29_SLOW`, `E29_SHAPES`, `E29_REPORT` |
+| `e30_map_backup.py` | E25's three backups with a mapped table against the same rows with no map; after a restore, are the map's pairs and marks kept, and what does the next pass write? | `E30_CHUNKS`, `E30_ROWS`, `E30_JOBS`, `E30_NODES` |
+| `e31_map_pass.py` | The pass after a seal for chunks of 100,000 versions: listing, writing the pairs (synced), marking, and the locks each holds; and what the sync costs | `E31_ROWS`, `E31_CHUNKS`, `E31_BODY`, `E31_SHAPES` |
+| `e32_map_growth.py` | What does a map grow by when rows change in sealed chunks, and what would a pass that skipped pairs already held save? | `E32_CHUNKS`, `E32_ROWS`, `E32_ROUNDS`, `E32_TOUCH`, `E32_EDITS`, `E32_SHAPES` |
+| `e33_map_rebuild.py` | What does a map hold after `rebuild_index` and after a lost `index.db`, what does a lookup read before the next pass, and what does that pass write again? | `E33_CHUNKS`, `E33_MAPS`, `E33_LOST` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

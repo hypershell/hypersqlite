@@ -74,7 +74,7 @@ Server (`hypersqlite[server]`).
 - [examples/][examples] holds worked examples: nine scenarios on the typed surface, a task
   service in one file, and a task queue, an event stream and operations on the engine. Each
   checks its answers against a plain SQLite database.
-- [experiments/][experiments] holds the measurements behind the design (E1 to E28), each with its
+- [experiments/][experiments] holds the measurements behind the design (E1 to E33), each with its
   script.
 - [interfaces/][interfaces] holds the interface proposals and prototypes that preceded the
   library, kept as the record of the choice.

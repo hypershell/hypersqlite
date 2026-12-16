@@ -483,5 +483,8 @@ host. Each object goes up in one request, so an object over 5 GiB is refused, na
   alone; an object under `chunks/` may be named by any backup.
 - A run that fails leaves objects under its own `backups/NAME/` with no `manifest.json`. That
   is not a backup: nothing reads it and `backups()` does not list it.
+- A target, or a prefix in a bucket, serves one store. Two stores backing up to one prefix, such
+  as a restored copy running beside its original, could pick the same name in the same second;
+  give each its own prefix.
 
 The layout of a target, and the rules a backup keeps, are in [layout.md](layout.md).

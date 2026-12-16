@@ -37,8 +37,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -62,6 +64,7 @@ from hypersqlite.chunk import (
     trigger_ddl,
 )
 from hypersqlite.errors import HyperError
+from hypersqlite.ids import format_time
 from hypersqlite.s3 import S3
 from hypersqlite.site import BACKUP_LEASE, _bounds_update
 
@@ -142,6 +145,11 @@ class Directory:
 
     def put(self, key: str, source: Path) -> None:
         final = self._file(key)
+        made = [
+            folder
+            for folder in (final.parent, *final.parent.parents)
+            if folder.is_relative_to(self.path) and not folder.exists()
+        ]
         final.parent.mkdir(parents=True, exist_ok=True)
         staged = final.with_name(f'.{final.name}.{uuid.uuid4().hex[:12]}.part')
         try:
@@ -153,6 +161,8 @@ class Directory:
         finally:
             staged.unlink(missing_ok=True)
         _sync_folder(final.parent)
+        for folder in made:  # a new folder's entry, in its parent, is on disk too
+            _sync_folder(folder.parent)
 
     def get(self, key: str, into: Path) -> None:
         with self._file(key).open('rb') as reader, into.open('wb') as writer:
@@ -258,6 +268,8 @@ def _unpack(source: Path, target: Path, packed: bool) -> tuple[str, int]:
             digest.update(block)
             size += len(block)
             writer.write(block)
+        writer.flush()
+        os.fsync(writer.fileno())
     return digest.hexdigest(), size
 
 
@@ -334,14 +346,36 @@ def _read_manifest(target: Target, name: str, folder: Path) -> dict[str, Any]:
         manifest = json.loads(path.read_text())
     except FileNotFoundError:
         raise BackupError(f'no backup {name!r} in the target (it has no manifest)') from None
+    except ValueError as error:
+        raise BackupError(f'backup {name!r} has a manifest that is not JSON: {error}') from None
     finally:
         path.unlink(missing_ok=True)
-    if manifest.get('format') != FORMAT:
+    if not isinstance(manifest, dict) or manifest.get('format') != FORMAT:
         raise BackupError(
-            f'backup {name!r} has manifest format {manifest.get("format")!r}; this library '
+            f'backup {name!r} has manifest format '
+            f'{manifest.get("format") if isinstance(manifest, dict) else None!r}; this library '
             f'reads format {FORMAT}'
         )
+    _check_names(name, manifest)
     return manifest
+
+
+_TABLE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def _check_names(name: str, manifest: dict[str, Any]) -> None:
+    """The table names and chunk ids a manifest gives are names, never paths."""
+    try:
+        for table, chunks in manifest['tables'].items():
+            if not _TABLE.fullmatch(table):
+                raise ValueError(f'table {table!r}')
+            for chunk in chunks:
+                if str(uuid.UUID(chunk['id'])) != chunk['id'] or not isinstance(
+                    chunk['version'], int
+                ):
+                    raise ValueError(f'chunk {chunk["id"]!r}')
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        raise BackupError(f'backup {name!r} has a manifest that is not sound: {error}') from None
 
 
 # ---------------------------------------------------------------- reports
@@ -488,14 +522,19 @@ def _tracking(index: sqlite3.Connection) -> dict[str, list[_Chunk]]:
 class _Run:
     """One backup of a site, under its lease."""
 
-    def __init__(self, site: Site, target: _Counting, *, replicas: bool) -> None:
+    def __init__(
+        self, site: Site, target: _Counting, *, replicas: bool, beat: _Heartbeat | None = None
+    ) -> None:
         self.site = site
         self.target = target
         self.replicas = replicas
+        self.beat = beat
         self.staging = site.path / f'.backup-{uuid.uuid4().hex[:12]}'
 
     def renew(self) -> None:
-        if not self.site.renew(LEASE, ttl=LEASE_TTL):
+        if (self.beat is not None and self.beat.lost.is_set()) or not self.site.renew(
+            LEASE, ttl=LEASE_TTL
+        ):
             raise BackupError('another process took over the backup lease; this run stopped')
 
     def stamp(self) -> str:
@@ -537,13 +576,17 @@ class _Run:
         self.target.put(key, source)
         return source.stat().st_size
 
+    def held(self, entry: dict[str, Any] | None) -> bool:
+        """Whether the target held a manifest's object at its size when this run listed it."""
+        return entry is not None and self.present.get(entry['key']) == entry['size']
+
     def shared(self, chunk: _Chunk, copy: Path) -> None:
         """Store a sealed chunk's copy under chunks/, unless that object is there already."""
         packed = copy.with_name(copy.name + '.zst')
         sha, size = _pack(copy, packed)
         _remove_database(copy)
         key = f'chunks/{chunk.table}/{chunk.id}.v{chunk.version}-{sha[:HASH]}.db.zst'
-        stored = self.target.head(key)
+        stored = self.present.get(key)
         if stored is None:
             self.target.put(key, packed)
             stored = packed.stat().st_size
@@ -557,7 +600,7 @@ class _Run:
         """A fresh replica, as the index copy records it: named again, or uploaded unchanged."""
         if chunk.replica_version != chunk.version:
             return
-        if parent is not None and parent.get('replica') is not None:
+        if parent is not None and self.held(parent.get('replica')):
             chunk.replica = _Object.of(parent['replica'])
             self.report.replicas += 1
             return
@@ -571,7 +614,7 @@ class _Run:
             shutil.copyfile(source, held)
         sha, size = _digest(held)
         key = f'chunks/{chunk.table}/{chunk.id}.v{chunk.version}-{sha[:HASH]}.pq'
-        stored = self.target.head(key)
+        stored = self.present.get(key)
         if stored is None:
             self.target.put(key, held)
             stored = size
@@ -613,14 +656,20 @@ class _Run:
                 live.append((chunk, self.copy_live(chunk)))
         report.gap = time.monotonic() - copied_at
 
-        # 3. Sealed, clean chunks: named again from the parent, or copied and compared.
+        # 3. Sealed, clean chunks: named again from the parent, or copied and compared. One
+        # listing per table says what the target holds: the parent's object is named again
+        # only if it is still there at its size, and a copy is put only if it is not.
+        self.present: dict[str, int] = {}
+        for table, chunks in tables.items():
+            if any(chunk.state == 'sealed' and not chunk.dirty for chunk in chunks):
+                self.present.update(target.list(f'chunks/{table}/'))
         for chunks in tables.values():
             for chunk in chunks:
                 if chunk.state != 'sealed' or chunk.dirty:
                     continue
                 self.renew()
                 known = parent_chunks.get((chunk.table, str(chunk.id), chunk.version))
-                if known is not None and known['object'] is not None:
+                if known is not None and self.held(known['object']):
                     chunk.shared = True
                     chunk.object = _Object.of(known['object'])
                     report.reused += 1
@@ -728,14 +777,66 @@ def run_backup(
 ) -> BackupReport | None:
     """One backup of a site to a target, under the site's backup lease (None: another holds it)."""
     counted = _Counting(as_target(target))
-    with site.lease(LEASE, ttl=LEASE_TTL) as held:
-        if not held:
+    where = site.path.resolve()
+    with _running_lock:  # the lease is this site object's; two threads would share it
+        if where in _running:
             return None
-        before = getattr(counted.target, 'requests', None)
-        report = _Run(site, counted, replicas=replicas).run()
-        if isinstance(before, int):  # a target that counts its own requests (S3: list pages)
-            report.requests = counted.target.requests - before  # type: ignore[attr-defined]
-        return report
+        _running.add(where)
+    try:
+        with site.lease(LEASE, ttl=LEASE_TTL) as held:
+            if not held:
+                return None
+            with _Heartbeat(site) as beat:
+                before = getattr(counted.target, 'requests', None)
+                report = _Run(site, counted, replicas=replicas, beat=beat).run()
+    finally:
+        with _running_lock:
+            _running.discard(where)
+    if isinstance(before, int):  # a target that counts its own requests (S3: list pages)
+        report.requests = counted.target.requests - before  # type: ignore[attr-defined]
+    return report
+
+
+_running: set[Path] = set()
+_running_lock = threading.Lock()
+
+
+class _Heartbeat:
+    """Renew the backup lease from a thread of its own while a run goes on, so one long step
+    (a large upload on a slow link) never outlives it. It writes through its own connection to
+    index.db, never the site's. `lost` is set if another process took the lease over."""
+
+    def __init__(self, site: Site) -> None:
+        self.site = site
+        self.lost = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._beat, name='backup-lease', daemon=True)
+
+    def __enter__(self) -> _Heartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def _beat(self) -> None:
+        owner, path = self.site._owner, self.site.path / INDEX
+        while not self._stop.wait(LEASE_TTL / 5):
+            expires = format_time(self.site.clock() + timedelta(seconds=LEASE_TTL))
+            try:
+                with closing(
+                    sqlite3.connect(path, timeout=self.site.busy_timeout, isolation_level=None)
+                ) as conn:
+                    renewed = conn.execute(
+                        'UPDATE "_lease" SET expires = ? WHERE name = ? AND owner = ?',
+                        (expires, LEASE, owner),
+                    ).rowcount
+            except sqlite3.Error:
+                continue  # busy past the timeout: the next beat, well inside the expiry
+            if renewed != 1:
+                self.lost.set()
+                return
 
 
 # ---------------------------------------------------------------- listing and verify
@@ -835,7 +936,9 @@ def _empty(path: Path) -> bool:
         return True
     if not path.is_dir():
         raise BackupError(f'{path} is not a directory')
-    return all(entry.name == 'lost+found' for entry in path.iterdir())
+    return all(
+        entry.name == 'lost+found' or entry.name.startswith('.restore-') for entry in path.iterdir()
+    )
 
 
 def _unseal(conn: sqlite3.Connection) -> None:
@@ -877,6 +980,8 @@ def restore(
     name = _named(target, name)
     created = not site_path.exists()
     site_path.mkdir(parents=True, exist_ok=True)
+    for left in site_path.glob('.restore-*'):  # a restore that died before it was whole
+        shutil.rmtree(left, ignore_errors=True)
     staging = site_path / f'.restore-{uuid.uuid4().hex[:12]}'
     staging.mkdir()
     moved: list[Path] = []
@@ -894,6 +999,8 @@ def restore(
             if (staging / table).exists():
                 (staging / table).rename(site_path / table)
                 moved.append(site_path / table)
+                _sync_folder(site_path / table)
+        _sync_folder(site_path)
         with closing(sqlite3.connect(staging / INDEX)) as conn:
             conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         if Path(f'{staging / INDEX}-wal').exists():  # every connection closed checkpoints

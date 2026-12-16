@@ -144,11 +144,14 @@ def handler(store: Store, secret: str = SECRET) -> type[BaseHTTPRequestHandler]:
             split = urlsplit(self.path)
             path = unquote(split.path)
             query = dict(parse_qsl(split.query, keep_blank_values=True))
-            length = int(self.headers.get('Content-Length') or 0)
-            body = self.rfile.read(length) if length else b''
             with store.lock:
                 store.requests.append((self.command, path))
                 fault = store.faults.pop(0) if store.faults else None
+            if fault is not None and fault[0] == 'refuse':  # before reading the body
+                self.close_connection = True
+                return self._error(403, 'AccessDenied', 'refused before the body')
+            length = int(self.headers.get('Content-Length') or 0)
+            body = self.rfile.read(length) if length else b''
             # the signature, recomputed from what arrived on the wire
             names = self.headers['authorization'].split('SignedHeaders=')[1].split(',')[0]
             extra = {
@@ -183,6 +186,15 @@ def handler(store: Store, secret: str = SECRET) -> type[BaseHTTPRequestHandler]:
                 if kind == 'drop':
                     self.close_connection = True
                     self.connection.shutdown(2)
+                    return None
+                if kind == 'html':
+                    page = b'<html><body>a proxy page</body></html>'
+                    return self._answer(200, page, {'Content-Type': 'text/html'})
+                if kind == 'nolength':
+                    self.send_response(200)
+                    self.send_header('Transfer-Encoding', 'chunked')
+                    self.end_headers()
+                    self.close_connection = True
                     return None
                 if kind == 'short':
                     self.send_response(200)
@@ -315,6 +327,61 @@ def test_a_final_answer_is_not_retried(standin: tuple[Store, str], tmp_path: Pat
         list(missing.list(''))
     with pytest.raises(S3Error, match='NoSuchBucket'):
         missing.get('a', tmp_path / 'back')
+
+
+def test_a_local_error_is_final(standin: tuple[Store, str], tmp_path: Path) -> None:
+    """A file that cannot be read or written here is not the network: no retry."""
+    store, endpoint = standin
+    s3 = client(endpoint)
+    source = tmp_path / 'source'
+    source.write_bytes(b'x' * 100)
+    s3.put('a', source)
+    before = s3.requests
+    with pytest.raises(FileNotFoundError):
+        s3.get('a', tmp_path / 'no' / 'such' / 'folder' / 'back')
+    assert s3.requests - before == 1
+    with pytest.raises(FileNotFoundError):
+        s3.put('b', tmp_path / 'missing')
+    assert s3.requests - before == 1
+
+
+def test_a_refusal_before_the_body_is_heard(standin: tuple[Store, str], tmp_path: Path) -> None:
+    """A server that refuses a large put before reading it, and closes, gives its answer."""
+    store, endpoint = standin
+    s3 = client(endpoint)
+    source = tmp_path / 'source'
+    source.write_bytes(os.urandom(32 << 20))
+    store.faults = [('refuse',)]
+    before = s3.requests
+    with pytest.raises(PermissionError, match='AccessDenied'):
+        s3.put('a', source)
+    assert s3.requests - before == 1
+
+
+def test_answers_that_are_not_s3_are_errors(standin: tuple[Store, str], tmp_path: Path) -> None:
+    store, endpoint = standin
+    s3 = client(endpoint)
+    store.faults = [('html',)]
+    with pytest.raises(S3Error, match='not a listing'):
+        list(s3.list('chunks/'))
+    store.faults = [('nolength',)]
+    with pytest.raises(S3Error, match='gives no size'):
+        s3.head('a')
+
+
+def test_an_ipv6_endpoint() -> None:
+    s3 = S3('b', endpoint='http://[::1]:9000/gw', access_key='k', secret_key='s')
+    assert s3._where('x') == ('[::1]:9000', '/gw/b/x')
+    conn = s3._connection('[::1]:9000')
+    assert (conn.host, conn.port) == ('::1', 9000)
+    with pytest.raises(ValueError, match='virtual addressing'):
+        S3(
+            'b',
+            endpoint='https://[2001:db8::1]',
+            addressing='virtual',
+            access_key='k',
+            secret_key='s',
+        )
 
 
 def test_the_secret_never_shows(standin: tuple[Store, str], tmp_path: Path) -> None:

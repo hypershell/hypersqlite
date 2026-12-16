@@ -328,6 +328,58 @@ def test_only_one_backup_runs_at_a_time(world: World, tmp_path: Path) -> None:
     assert world.db.backup(tmp_path / 'target') is not None
 
 
+def test_a_second_backup_on_the_same_store_answers_none(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lease belongs to the site object, so two threads on one store would both hold it:
+    the second call answers None instead, and the first finishes."""
+    import threading
+
+    inside, release = threading.Event(), threading.Event()
+    copy = backup_module.copy_database
+
+    def slow(*args: Any, **kwargs: Any) -> None:
+        inside.set()
+        release.wait(10)
+        copy(*args, **kwargs)
+
+    monkeypatch.setattr(backup_module, 'copy_database', slow)
+    got: list[Any] = []
+    first = threading.Thread(target=lambda: got.append(world.db.backup(tmp_path / 'target')))
+    first.start()
+    assert inside.wait(10)
+    assert world.db.backup(tmp_path / 'other') is None
+    release.set()
+    first.join(10)
+    assert got and got[0] is not None and verify(tmp_path / 'target').ok
+
+
+def test_the_lease_is_renewed_through_a_long_step(world: World) -> None:
+    site = world.db.engine.site
+    with site.lease('backup', ttl=900) as held:
+        assert held
+        beat = backup_module._Heartbeat(site)
+        backup_module.LEASE_TTL, saved = 0.25, backup_module.LEASE_TTL
+        try:
+            with beat:
+                world.clock.advance(hours=1)
+                expires = site.index.execute(
+                    'SELECT expires FROM "_lease" WHERE name = \'backup\''
+                ).fetchone()[0]
+                for _ in range(100):
+                    now = site.index.execute(
+                        'SELECT expires FROM "_lease" WHERE name = \'backup\''
+                    ).fetchone()[0]
+                    if now != expires:
+                        break
+                    beat._stop.wait(0.02)
+                assert now != expires and not beat.lost.is_set()
+                site.index.execute('UPDATE "_lease" SET owner = \'someone else\'')
+                assert beat.lost.wait(2)
+        finally:
+            backup_module.LEASE_TTL = saved
+
+
 def test_backup_from_every_layer(world: World, tmp_path: Path) -> None:
     assert world.db.engine.backup(tmp_path / 'one') is not None
     assert asyncio.run(world.db.aio.backup(tmp_path / 'two')) is not None
@@ -432,6 +484,59 @@ def test_an_object_gone_before_the_manifest_stops_the_run(world: World, tmp_path
     with pytest.raises(BackupError, match='no manifest was written'):
         world.db.backup(Losing(target))
     assert backups(target) == []
+
+
+def test_a_shared_object_lost_from_the_target_is_put_again(world: World, tmp_path: Path) -> None:
+    """The parent's manifest is trusted only for what the target still holds."""
+    target = tmp_path / 'target'
+    first = world.db.backup(target)
+    assert first is not None
+    lost = sorted((target / 'chunks' / 'task').glob('*.db.zst'))[0]
+    lost.unlink()
+    second = world.db.backup(target)
+    assert second is not None and second.reused == second.shared - 1 and lost.exists()
+    assert verify(target, full=True).ok
+    restore(target, tmp_path / 'restored')
+    with opened(tmp_path / 'restored', world) as db:
+        assert rows(db) == oracle_rows(world.oracle)
+
+
+def test_a_rebuilt_index_forgets_its_last_backup(world: World, tmp_path: Path) -> None:
+    """Rebuilding restarts versions, so object names by version no longer follow from them."""
+    target = tmp_path / 'target'
+    assert world.db.backup(target) is not None
+    site = world.db.engine.site
+    lost = sealed_ids(world.db)[0]
+    site.index.execute('DELETE FROM "task" WHERE id = ?', (lost.bytes,))
+    assert lost in site.rebuild_index('task')
+    assert backup_module._parent(site) is None
+    again = world.db.backup(target)
+    assert again is not None and again.parent is None and again.reused == 0
+
+
+def test_a_manifest_naming_paths_is_refused(world: World, tmp_path: Path) -> None:
+    target = tmp_path / 'target'
+    report = world.db.backup(target)
+    assert report is not None
+    path = target / 'backups' / report.name / 'manifest.json'
+    manifest = json.loads(path.read_text())
+    manifest['tables']['../escape'] = manifest['tables'].pop('task')
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(BackupError, match='not sound'):
+        restore(target, tmp_path / 'restored')
+    assert not (tmp_path / 'escape').exists() and not (tmp_path / 'restored').exists()
+    path.write_text('not json')
+    with pytest.raises(BackupError, match='not JSON'):
+        restore(target, tmp_path / 'restored')
+
+
+def test_a_restore_killed_outright_does_not_block_the_next(world: World, tmp_path: Path) -> None:
+    target = tmp_path / 'target'
+    assert world.db.backup(target) is not None
+    left = tmp_path / 'restored' / '.restore-0123456789ab'
+    (left / 'task').mkdir(parents=True)
+    restore(target, tmp_path / 'restored')
+    assert not left.exists() and (tmp_path / 'restored' / 'index.db').exists()
 
 
 # ---------------------------------------------------------------- a site under way

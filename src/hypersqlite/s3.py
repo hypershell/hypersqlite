@@ -200,6 +200,8 @@ class S3:
     ) -> None:
         if not bucket or '/' in bucket:
             raise ValueError(f'not a bucket name: {bucket!r}')
+        if addressing == 'virtual' and endpoint and ':' in (urlsplit(endpoint).hostname or ''):
+            raise ValueError('virtual addressing needs a host name, not an IP address')
         if addressing not in ('path', 'virtual'):
             raise ValueError(f"addressing is 'path' or 'virtual', not {addressing!r}")
         if not access_key or not secret_key:
@@ -253,11 +255,12 @@ class S3:
     def _where(self, key: str | None) -> tuple[str, str]:
         """The host header and the unencoded path of a request for an object (or the bucket)."""
         port = f':{self._port}' if self._port else ''
+        name = f'[{self._host}]' if ':' in self._host else self._host  # an IPv6 address
         if self.addressing == 'virtual':
-            host = f'{self.bucket}.{self._host}{port}'
+            host = f'{self.bucket}.{name}{port}'
             path = f'{self._base}/{key or ""}'
         else:
-            host = f'{self._host}{port}'
+            host = f'{name}{port}'
             path = f'{self._base}/{self.bucket}/{key or ""}'
         return host, path
 
@@ -267,8 +270,8 @@ class S3:
             held = self._local.connections = {}
         conn = held.get(host)
         if conn is None:
-            name, _, port = host.partition(':')
-            number = int(port) if port else None
+            name = f'{self.bucket}.{self._host}' if self.addressing == 'virtual' else self._host
+            number = self._port
             if self._tls:
                 conn = http.client.HTTPSConnection(
                     name, number, timeout=self.timeout, context=self._context
@@ -330,14 +333,17 @@ class S3:
             )
             conn = self._connection(host)
             self.requests += 1
+            reader = body.open('rb') if body is not None else None  # a local error is final
             try:
-                if body is not None:
-                    with body.open('rb') as reader:
-                        conn.request(method, target, body=_Reader(reader), headers=headers)
-                        response = conn.getresponse()
-                else:
-                    conn.request(method, target, headers=headers)
-                    response = conn.getresponse()
+                try:
+                    sent = _Reader(reader) if reader is not None else None
+                    conn.request(method, target, body=sent, headers=headers)
+                except BrokenPipeError, ConnectionResetError:
+                    if reader is None:
+                        raise
+                    # The server may have answered before reading the whole body (a refusal)
+                    # and closed: its answer, if it can still be read, is the one that counts.
+                response = conn.getresponse()
                 status = response.status
                 answer = {name.lower(): value for name, value in response.getheaders()}
                 if status == 200 and into is not None:
@@ -347,10 +353,16 @@ class S3:
             except ssl.SSLCertVerificationError as error:
                 self._drop(host)
                 raise S3Error(f"{what}: the server's certificate is not trusted: {error}") from None
+            except _Local as error:
+                self._drop(host)
+                raise error.error from None
             except (OSError, http.client.HTTPException, _ShortRead) as error:
                 self._drop(host)
                 last = f'{type(error).__name__}: {error}' if str(error) else type(error).__name__
                 continue
+            finally:
+                if reader is not None:
+                    reader.close()
             if answer.get('connection', '').lower() == 'close':
                 self._drop(host)
             if status < 300 or (status == 404 and method != 'PUT') or method == 'HEAD':
@@ -379,9 +391,16 @@ class S3:
     def _stream(response: http.client.HTTPResponse, into: Path, answer: Mapping[str, str]) -> None:
         expected = answer.get('content-length')
         size = 0
-        with into.open('wb') as writer:
+        try:
+            writer = into.open('wb')
+        except OSError as error:
+            raise _Local(error) from None
+        with writer:
             while block := response.read(BLOCK):
-                writer.write(block)
+                try:
+                    writer.write(block)
+                except OSError as error:
+                    raise _Local(error) from None
                 size += len(block)
         if expected is not None and int(expected) != size:
             raise _ShortRead(f'got {size} of {expected} bytes')
@@ -417,7 +436,10 @@ class S3:
             return None
         if status != 200:
             raise self._failure(f'head {key}', status, '', '')
-        return int(answer['content-length'])
+        try:
+            return int(answer['content-length'])
+        except KeyError, ValueError:
+            raise S3Error(f'head {key}: the answer gives no size', status=status) from None
 
     def list(self, prefix: str) -> Iterator[tuple[str, int]]:
         """Every key under a prefix, with its size (ListObjectsV2, a page at a time)."""
@@ -432,7 +454,14 @@ class S3:
             if status == 404:
                 code, message = _error(data)
                 raise self._failure(f'list {prefix}', status, code, message)
-            root = ElementTree.fromstring(data)
+            try:
+                root = ElementTree.fromstring(data)
+                if root.tag.rpartition('}')[2] != 'ListBucketResult':
+                    raise ElementTree.ParseError(root.tag)
+            except ElementTree.ParseError:
+                raise S3Error(
+                    f'list {prefix}: the answer is not a listing ({data[:80]!r})', status=status
+                ) from None
             for item in _children(root, 'Contents'):
                 name, size = _tag(item, 'Key'), _tag(item, 'Size')
                 if name is not None and size is not None:
@@ -454,6 +483,14 @@ class S3:
 
 class _ShortRead(Exception):
     """A body that ended before its length: the connection dropped."""
+
+
+class _Local(Exception):
+    """A local file could not be written: final, not a network error to retry."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class _Reader:

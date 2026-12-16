@@ -26,12 +26,16 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   `access_key`, `secret_key`, `addressing` and `ca_file`.
 - **E24:** copies of one chunk version are the same bytes; the zstd level; a chunk sealed during
   a backup.
+- **E25:** what a backup and a restore cost: bytes, requests, the share of `index.db`, and
+  the window in which later rows may land in a backup.
 
 ### Changed
 
 - `gc` deletes nothing while a backup of the store runs.
 - `index.db` gains a `_backup` table for the backup this store made, or was restored from,
   last. An existing store gets it when it next opens; nothing is needed by hand.
+- `rebuild_index` forgets the store's last backup when it registers a chunk again, since
+  versions restart; the next backup copies every sealed chunk.
 
 ## 0.1.0a1 - 2026-12-15
 

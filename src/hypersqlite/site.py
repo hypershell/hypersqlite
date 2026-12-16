@@ -1643,8 +1643,9 @@ class Site:
         If no chunk is active at the end, a new one is registered. A re-registered chunk has
         no replica, and a version past any replica file found for it (those are queued for
         deletion). A file whose _meta names another registration of the table is left out.
-        Times the files do not record (closing, sealed) are set to now; created comes from
-        the chunk id.
+        When any chunk is added, the store forgets its last backup, so the next backup names
+        no object by version and copies every sealed chunk. Times the files do not record
+        (closing, sealed) are set to now; created comes from the chunk id.
         """
         try:
             info = self.info(table)
@@ -1736,6 +1737,8 @@ class Site:
                 for path in replicas.get(item.id, []):
                     self._defer(f'{table}/{path.name}', now, info.grace)
                 added.append(item.id)
+            if added:  # versions restarted: the last backup's names no longer follow from them
+                self.index.execute('DELETE FROM "_backup" WHERE key = \'parent\'')
             if not has_active:
                 new = id_floor(now) if info.rotation.schedule is not None else new_id(now)
                 inserted = self.index.execute(

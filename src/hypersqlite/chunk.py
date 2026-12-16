@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import secrets
 import sqlite3
 import threading
 import uuid
@@ -24,6 +27,7 @@ __all__ = [
     'replica_version',
     'chunk_uri',
     'open_chunk',
+    'creating',
     'ensure_schema',
     'live_size',
     'compute_bounds',
@@ -35,6 +39,8 @@ __all__ = [
 ]
 
 type Bounds = dict[str, tuple[Any, Any, int]]  # column -> (lo, hi, nulls)
+
+_NO_LINKS = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
 
 
 def chunk_path(site: Path, table: str, chunk_id: uuid.UUID) -> Path:
@@ -63,10 +69,60 @@ def chunk_uri(path: Path, mode: str = 'ro') -> str:
     return f'{path.resolve().as_uri()}?mode={mode}'
 
 
+CREATING = '.creating'  # the suffix of a chunk file being made (see _create)
+
+
+def creating(path: Path) -> bool:
+    """Whether a file in a table's folder is a chunk being made (see _create)."""
+    return path.name.startswith('.') and path.name.endswith(CREATING)
+
+
+def _create(path: Path, info: HyperInfo, chunk_id: uuid.UUID, busy_timeout: float) -> None:
+    """Make a new chunk's file whole under a hidden name, then link it to its own name.
+
+    A reader takes a chunk with no file for an empty one, and reads any file that exists. Made in
+    place, the file would exist before its table did, and a reader in another connection that
+    found it then would fail on the missing table. The link fails if the name exists already:
+    another connection made the chunk first, and this one uses that file.
+    """
+    temp = path.with_name(f'.{path.name}.{secrets.token_hex(6)}{CREATING}')
+    try:
+        conn = sqlite3.connect(str(temp), timeout=busy_timeout, isolation_level=None)
+        try:
+            conn.execute('PRAGMA auto_vacuum = INCREMENTAL')  # only before any table
+            conn.execute('PRAGMA journal_mode = WAL')
+            register_functions(conn)
+            ensure_schema(conn, info, chunk_id)
+        finally:
+            conn.close()  # the last connection: SQLite checkpoints and removes the WAL
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            return
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)  # the name lasts as long as the rows committed to it
+        finally:
+            os.close(folder)
+    finally:
+        for suffix in ('', '-wal', '-shm'):
+            temp.with_name(temp.name + suffix).unlink(missing_ok=True)
+
+
 def open_chunk(
     path: Path, info: HyperInfo, chunk_id: uuid.UUID, *, busy_timeout: float = 30.0
 ) -> sqlite3.Connection:
-    """Open a chunk for writing, creating the file and its schema if absent."""
+    """Open a chunk for writing, creating the file and its schema if absent.
+
+    A new chunk is made whole before it appears under its name (see _create), unless the
+    filesystem has no hard links: then it is made in place, as before.
+    """
+    if not path.exists():
+        try:
+            _create(path, info, chunk_id, busy_timeout)
+        except OSError as error:
+            if error.errno not in _NO_LINKS:  # no hard links here: made in place, below
+                raise
     conn = sqlite3.connect(
         str(path), timeout=busy_timeout, isolation_level=None, check_same_thread=False
     )

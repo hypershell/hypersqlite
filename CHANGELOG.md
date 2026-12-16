@@ -37,6 +37,12 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 - `rebuild_index` forgets the store's last backup when it registers a chunk again, since
   versions restart; the next backup copies every sealed chunk.
 
+### Fixed
+
+- **A read could fail with `no such table`** while another connection made a new chunk's file:
+  the file existed before its table did. A new chunk is now made whole under a hidden name and
+  linked to its own name, so a reader sees no file or a whole one (`docs/layout.md`, A chunk).
+
 ## 0.1.0a1 - 2026-12-15
 
 The first working release. Everything below is new since `0.0.0a0`.

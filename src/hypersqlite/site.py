@@ -54,6 +54,7 @@ from hypersqlite.chunk import (
     chunk_path,
     chunk_uri,
     compute_bounds,
+    creating,
     live_size,
     meta_state,
     open_chunk,
@@ -1864,8 +1865,8 @@ class Site:
         deferred = {row[0] for row in self.index.execute('SELECT path FROM "_deferred"')}
         folder = self.path / table
         for path in sorted(folder.iterdir()) if folder.exists() else []:
-            if path.name.endswith(('-wal', '-shm', '-journal')):
-                continue
+            if path.name.endswith(('-wal', '-shm', '-journal')) or creating(path):
+                continue  # a chunk being made: it appears under its own name when whole
             if path.name in known_files or f'{table}/{path.name}' in deferred:
                 continue
             report.orphans.append(path)

@@ -59,6 +59,14 @@ A chunk is an ordinary SQLite database in WAL mode with `auto_vacuum = INCREMENT
 - **Triggers** (sealed chunks): after each insert, and after each update of a stats column, they
   widen `_bounds` to cover the new value. They never narrow them.
 
+A new chunk's file is made whole under a hidden name in the table's folder
+(`.{uuid}.db.{random}.creating`), with its table, indexes and `_meta`, then linked to its own
+name. A reader sees no file, which reads as an empty chunk, or a whole one, never a file without
+its table. If two processes make the same chunk, the first link wins and the other uses that
+file. On a filesystem without hard links the file is made in place, and a reader may still meet
+it before its table. `check` does not count a file being made as an orphan; one left by a process that died while making it
+holds no rows and may be deleted.
+
 ## A replica
 
 A replica is a zstd Parquet file, `{chunk}.v{version}.pq`, beside the chunk, with rows in key

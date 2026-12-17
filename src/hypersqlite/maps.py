@@ -76,6 +76,7 @@ __all__ = [
     'map_of',
     'map_due',
     'longest',
+    'deepest',
     'walk',
     'chunks',
 ]
@@ -88,6 +89,7 @@ _BATCH = 500  # chunk ids per tracking-table search
 _PAIRS = 10_000  # a pass commits its pairs once this many are read (or _CHUNKS chunks)
 _CHUNKS = 256  # each commit is synced, which costs milliseconds where fsync reaches the disk
 LIST_MAX = 10_000  # the most values a condition read through a map holds, in all
+_SPARE = 16  # values the search of index.db binds beyond its condition's (a page, a key range)
 
 
 @dataclass(frozen=True)
@@ -235,11 +237,21 @@ def _map_one(site: Site, m: MapInfo, limit: int | None = None) -> list[uuid.UUID
 
 
 def longest(index: sqlite3.Connection) -> int:
-    """The most values a condition read through a map may hold, in all: `LIST_MAX`, or half
-    SQLite's limit on the values one statement binds where that is lower (a build older than
-    3.32 binds 999). Under it, the same condition read without the map binds no more than the
-    limit either, so a read through the map never succeeds where the read without it fails."""
-    return min(LIST_MAX, index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 2)
+    """The most values a condition read through a map may hold, in all: `LIST_MAX`, or less where
+    SQLite binds fewer values in one statement (a build older than 3.32 binds 999). The read
+    without the map binds up to two of each value, and a few more, in its search of index.db, so
+    under this it stays within the limit too: a read through the map never succeeds where the
+    read without it fails."""
+    return min(LIST_MAX, (index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - _SPARE) // 2)
+
+
+def deepest(index: sqlite3.Connection) -> int:
+    """The deepest condition a read through a map may hold, as `planner` estimates it: half
+    SQLite's limit on the depth of an expression (1000 by default). The read without the map
+    searches index.db with a condition on the bounds of each column that keeps them (the key and
+    each Stat), in which a list of n values is a chain n deep, so a long list there fails without
+    the map; under this, it does not."""
+    return index.getlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH) // 2
 
 
 @dataclass

@@ -19,11 +19,12 @@ from typing import Any
 
 import pytest
 
-from hypersqlite import Col, Hyper, Indexed, Key, Mapped, Store, Table
+from hypersqlite import Col, Hyper, Indexed, Key, Mapped, Stat, Store, Table
 from hypersqlite import maps as maps_module
 from hypersqlite.chunk import chunk_path, chunk_uri
 from hypersqlite.errors import HyperError
 from hypersqlite.execute import Executor, Fragment, StandIn
+from hypersqlite.ids import new_id
 
 START = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
 ALL = 1 << 40
@@ -699,7 +700,7 @@ def test_the_longest_list(world: World, monkeypatch: pytest.MonkeyPatch) -> None
     """Up to `longest` values in the whole condition, through the map; more, read as today."""
     longest = maps_module.longest(world.site.index)
     limit = world.site.index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
-    assert longest == min(maps_module.LIST_MAX, limit // 2)
+    assert longest == min(maps_module.LIST_MAX, (limit - 16) // 2)
     padding = [world.new() for _ in range(maps_module.LIST_MAX)]
     full = Version.where(Version.thing.isin([world.hot[0], *padding[: longest - 1]]))
     over = Version.where(Version.thing.isin([world.hot[0], *padding[:longest]]))
@@ -715,10 +716,10 @@ def test_the_longest_list(world: World, monkeypatch: pytest.MonkeyPatch) -> None
         Version.thing.isin(world.hot[:1]) & Version.body.isin([b'%d' % i for i in range(longest)])
     )
     assert 'through the map' not in world.db.explain(beside)
-    # a build that binds fewer values takes half its limit
+    # a build that binds fewer values takes less than half its limit
     conn = sqlite3.connect(':memory:')
     conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
-    assert maps_module.longest(conn) == 499
+    assert maps_module.longest(conn) == (999 - 16) // 2
     conn.close()
     monkeypatch.setattr(maps_module, 'LIST_MAX', 3)
     assert 'through the map' in world.db.explain(Version.where(Version.thing.isin(world.hot[:3])))
@@ -728,6 +729,71 @@ def test_the_longest_list(world: World, monkeypatch: pytest.MonkeyPatch) -> None
     want = world.db.all(many)
     world.db.maps = True
     assert world.db.all(many) == want
+
+
+def outcome(db: Store, query: Any) -> Any:
+    try:
+        return db.all(query)
+    except sqlite3.OperationalError as error:
+        return str(error)
+
+
+def test_a_list_sqlite_would_refuse_without_the_map(tmp_path: Path) -> None:
+    """Without the map a read searches index.db by each bounded column's bounds, where a list is
+    a chain of ORs as deep as it is long, and binds two values of each: a condition SQLite would
+    refuse there reads without the map, so the map never answers where the read without it
+    fails."""
+
+    class Counted(Hyper, rotate='* * * * *', grace='0s'):
+        thing: Stat[int, Mapped]
+        other: Mapped[int]
+
+    clock = Clock()
+    with Store(tmp_path / 'site', Counted, clock=clock) as db:
+        for minute in range(4):
+            clock.now = START + timedelta(minutes=minute, seconds=1)
+            db.insert_many([Counted(thing=i, other=i) for i in range(10)])
+        clock.now += timedelta(minutes=2)
+        db.maintain()
+        db.maintain()
+        index = db.engine.site.index
+        deepest = maps_module.deepest(index)
+        keys = [row.id for row in db.all(Counted.where(Counted.thing == 3))]
+        cases = [
+            (Counted.thing.isin(range(deepest - 3)), True),  # a bounded list within the depth
+            (Counted.thing.isin(range(2000)), False),  # too deep without the map: an error
+            (Counted.other.isin(range(2000)), True),  # no bounds on other: no chain
+            (
+                (Counted.other == 3) & Counted.id.isin([*keys, *(new_id() for _ in range(1200))]),
+                False,
+            ),
+        ]
+        for condition, through in cases:
+            for query in (Counted.where(condition), Counted.where(condition).newest(3)):
+                try:
+                    shown = 'through the map' in db.explain(query)
+                except sqlite3.OperationalError:
+                    shown = False  # planned without the map, as SQLite refuses it
+                assert shown is through, condition
+                db.maps = False
+                want = outcome(db, query)
+                db.maps = True
+                assert outcome(db, query) == want
+        index.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)  # a build that binds 999
+        try:
+            longest = maps_module.longest(index)
+            assert longest < 499
+            for condition in (
+                Counted.other.isin(range(longest)),
+                Counted.other.isin(range(longest)) & (Counted.id >= uuid.UUID(int=0)),
+            ):
+                for query in (Counted.where(condition), Counted.where(condition).newest(3)):
+                    db.maps = False
+                    want = outcome(db, query)
+                    db.maps = True
+                    assert outcome(db, query) == want and want
+        finally:
+            index.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32766)
 
 
 def test_repeats_and_an_empty_list(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -49,7 +49,7 @@ import heapq
 import math
 import sqlite3
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -367,8 +367,9 @@ def _mapped(
     A read of rows (no aggregate, no join) of a hyper model the store does not scope, whose
     condition holds a mapped column equal to one value, or in a list of them, at its top level
     (alone, or under AND). Of two such items, the one with fewer values (the first on a tie).
-    A condition holding more values in all than `maps.longest(...)` reads without the map, as it
-    would today (past SQLite's limit on bound values, an error).
+    A condition SQLite might refuse without the map reads without it, as it would today: one
+    holding more values in all than `maps.longest`, or deeper than `maps.deepest` as its search
+    of index.db would build it (`_depth`).
     """
     if not minfo.hyper or pred is None or query.is_aggregate or query.joined is not None:
         return None
@@ -385,9 +386,25 @@ def _mapped(
                 values = tuple(dict.fromkeys(_sqlite_value(v) for v in item.values))
                 if best is None or len(values) < len(best[1]):
                     best = found, values
-    if best is None or _count_values(normal) > maps.longest(store.engine.site.index):
+    if best is None:
+        return None
+    site = store.engine.site
+    if _count_values(normal) > maps.longest(site.index):
+        return None
+    if _depth(normal, site.info(minfo.table).stats) > maps.deepest(site.index):
         return None
     return best
+
+
+def _depth(pred: Pred, bounded: Collection[str]) -> int:
+    """An over-estimate of the depth of the condition on chunk bounds that `bounds_sql` builds
+    from a normalized condition: a list on a column with bounds is a chain of ORs, one deep for
+    each value; AND and OR of k items are a chain k deep above the deepest item."""
+    if isinstance(pred, And | Or):
+        return len(pred.items) + max((_depth(item, bounded) for item in pred.items), default=0)
+    if isinstance(pred, Atom) and pred.op in ('in', 'not in') and pred.column in bounded:
+        return len(pred.values) + 2
+    return 2
 
 
 def _count_values(pred: Pred) -> int:

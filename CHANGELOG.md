@@ -62,6 +62,12 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Fixed
 
+- **A store opened with its models after `index.db` was lost** registered each hyper table
+  afresh, and `rebuild_index` then left every old chunk out as another registration's: the rows
+  stayed on disk but out of the store. Opening now refuses, before anything is registered, when
+  a hyper table's folder holds chunks with rows that `index.db` does not register, and the error
+  names `db rebuild`. `db rebuild` opens the store without the application's models and restores
+  such a table from its folder; `Store.rebuild_index(name)` on the tables layer does the same.
 - **A list of about 1,000 values or more on the key or a `Stat` column** raised
   `Expression tree is too large`: the search of `index.db` by bounds joined the values in one
   chain of ORs, as deep as the list. Any list, and any long run of `|` or `&`, is now joined as a

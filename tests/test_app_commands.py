@@ -133,3 +133,19 @@ def test_an_outside_issuer(environ: dict[str, str], capsys: pytest.CaptureFixtur
     assert run(capsys, outside, 'token', 'ada')[0] == 78
     both = {**outside, 'APP_SERVER_PUBLIC_KEY': 'key.pem'}
     assert App.main(['serve'], environ=both) == 78
+
+
+def test_after_a_lost_index_db_db_refuses_until_rebuilt(
+    environ: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Opened with its models, the store refuses a table whose chunks index.db does not
+    register; `db rebuild` opens it without them and restores the table from its folder."""
+    site = Path(environ['APP_DATABASE_PATH'])
+    for name in ('index.db', 'index.db-wal', 'index.db-shm'):
+        (site / name).unlink(missing_ok=True)
+    status, out = run(capsys, environ, 'db', 'chunks', 'task')
+    assert status == 65
+    status, out = run(capsys, environ, 'db', 'rebuild', 'Task')  # by the model's name
+    assert status == 0 and out.strip() == 'task: registered 4 chunks'
+    status, out = run(capsys, environ, 'db', 'chunks', 'task')
+    assert status == 0 and out.splitlines()[-1] == 'task: 4 chunks'

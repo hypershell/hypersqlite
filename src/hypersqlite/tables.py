@@ -756,6 +756,16 @@ class Store:
         )
         return [row[0] for row in rows]
 
+    def rebuild_index(self, name: str) -> list[uuid.UUID]:
+        """`table(name).rebuild_index()`, and for a hyper table index.db no longer registers
+        (index.db was lost) whose folder still holds its chunks, the same from the folder: the
+        table's registration is restored from its newest chunk. Returns the chunks added."""
+        if name in self.tables():
+            return self.table(name).rebuild_index()
+        if name.startswith('_') or not (self.site.path / name).is_dir():
+            raise KeyError(f'no table {name!r}, and no folder of its chunks')
+        return self.site.rebuild_index(name)
+
     def new_id(self) -> uuid.UUID:
         """A uuid7 at the store's clock, increasing within this process."""
         return self.site.new_id()

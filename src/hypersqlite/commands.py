@@ -57,6 +57,7 @@ from hypersqlite.backup import (
     restore,
     verify,
 )
+from hypersqlite.errors import HyperError
 from hypersqlite.ids import id_floor, id_time
 from hypersqlite.model import info_of
 from hypersqlite.tables import Store, describe
@@ -128,13 +129,16 @@ class Database(Options):
         """The typed store over the application's models, with its roles (opened on first use)."""
         from hypersqlite.store import Store as TypedStore
 
-        db = TypedStore(
-            self.database_path,
-            *models_of(self),
-            clock=type(self).database_clock,  # pyright: ignore[reportAttributeAccessIssue]
-            busy_timeout=self.database_timeout,
-            roles=roles_of(self),
-        )
+        try:
+            db = TypedStore(
+                self.database_path,
+                *models_of(self),
+                clock=type(self).database_clock,  # pyright: ignore[reportAttributeAccessIssue]
+                busy_timeout=self.database_timeout,
+                roles=roles_of(self),
+            )
+        except HyperError as error:  # a table's chunks index.db does not register, say
+            raise Failure(str(error), ExitStatus.DATA) from error
         return self.exit_stack.enter_context(db)
 
     @cached_property
@@ -431,7 +435,13 @@ class DbDrop(Application, Database):
 
 
 class DbRebuild(Application, Database):
-    """Register chunk files a hyper table's tracking rows have lost (from the files)."""
+    """
+    Register chunk files a hyper table's tracking rows have lost (from the files).
+
+    After index.db is lost, this restores a hyper table from its folder: run it for each hyper
+    table before the application opens the store. It opens the store without the application's
+    models, since opening with them would register each table afresh, with none of its chunks.
+    """
 
     name = 'rebuild'
 
@@ -440,9 +450,24 @@ class DbRebuild(Application, Database):
         """Hyper table."""
         ...
 
+    @cached_property
+    def store(self) -> Store:
+        """The store without the application's models (see the command's help)."""
+        store = Store(
+            self.database_path,
+            clock=type(self).database_clock,  # pyright: ignore[reportAttributeAccessIssue]
+            busy_timeout=self.database_timeout,
+        )
+        return self.exit_stack.enter_context(store)
+
     def run(self) -> None:
-        (name,) = self.hyper_tables((self.table,))
-        print(f'{name}: registered {len(self.store.table(name).rebuild_index())} chunks')
+        models = {m.__name__.lower(): info_of(m).table for m in models_of(self)}
+        name = models.get(self.table.lower(), self.table)
+        if name in self.store.tables():
+            (name,) = hyper_tables(self.store, (name,))
+        elif name.startswith('_') or not (self.database_path / name).is_dir():
+            raise Failure(f'not hyper tables: {name}', ExitStatus.USAGE)
+        print(f'{name}: registered {len(self.store.rebuild_index(name))} chunks')
 
 
 class DbChunks(Application, Database):

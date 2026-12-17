@@ -88,3 +88,20 @@ def test_a_plain_function_clock_is_not_bound(site: dict[str, str], clock: Clock,
 def test_the_group_help_names_the_commands_that_take_the_lease() -> None:
     assert '``maintain``, ``seal`` and ``warm``' in (DbCommand.__doc__ or '')
     assert 'background' not in (DbCommand.__doc__ or '')
+
+
+def test_db_rebuild_restores_a_table_after_a_lost_index_db(
+    site: dict[str, str], clock: Clock, tmp_path, capsys
+) -> None:
+    assert App.main(['serve'], environ=site) == 0
+    clock.advance(hours=2)
+    assert App.main(['db', 'maintain'], environ=site) == 0
+    for name in ('index.db', 'index.db-wal', 'index.db-shm'):
+        (tmp_path / 'site' / name).unlink(missing_ok=True)
+    capsys.readouterr()
+    assert App.main(['db', 'rebuild', 'nothing'], environ=site) == 2
+    assert App.main(['db', 'rebuild', 'task'], environ=site) == 0
+    assert 'task: registered 2 chunks' in capsys.readouterr().out
+    with Store(tmp_path / 'site', clock=clock) as store:
+        rows = store.table('task').plan().query('SELECT count(*) FROM task WHERE {where}')
+        assert sum(n for (n,) in rows) == 3

@@ -145,6 +145,9 @@ class Store:
         `maps=False` reads every query as if no column were Mapped (the maps are still kept by
         maintenance): the same rows in the same order, without them. Set `store.maps` to
         change it on an open store.
+        A hyper model's table that index.db does not register, whose folder holds chunks with
+        rows (index.db was lost, or a restore did not finish), raises HyperError before any table
+        is created: registered afresh, it would hold none of them. `db rebuild` restores it.
         """
         self.engine = tables.Store(
             path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode
@@ -165,6 +168,11 @@ class Store:
         self._owner = True
         self._block = None
         try:
+            known = self.engine.tables()
+            for model in models:  # every model, before any is created: refused, none is
+                info = info_of(model)
+                if info.hyper and info.table not in known:
+                    self.engine.site.refuse_unregistered(info.table)
             for model in models:
                 self.create(model)
         except BaseException:
@@ -181,6 +189,8 @@ class Store:
         if model not in self.models:
             self.models.append(model)
         if info.table not in self.engine.tables():
+            if info.hyper:  # before the DDL, so a refused open registers nothing
+                self.engine.site.refuse_unregistered(info.table)
             for statement in info.ddl():
                 self.engine.index.execute(statement)
             if info.hyper:

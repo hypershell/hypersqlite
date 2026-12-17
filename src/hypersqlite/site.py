@@ -795,6 +795,51 @@ class Site:
 
     # ---------------------------------------------------------------- make_hyper
 
+    def unregistered(self, table: str) -> Path | None:
+        """A chunk file in `table`'s folder that names `table` in its _meta and holds a row, or
+        None. Asked only where index.db registers no hyper table of that name: such a file is
+        a sign that index.db was lost, or a restore did not finish, and registering the table
+        afresh would leave every such chunk out of it (`_belongs`). A file that holds no row,
+        such as the first chunk of an earlier make_hyper of the same name that did not commit,
+        loses nothing, as today. Hidden names (a chunk being made) are passed over. Files are
+        read newest first, and the first that holds a row ends the search."""
+        folder = self.path / table
+        try:
+            names = [
+                entry.name
+                for entry in os.scandir(folder)
+                if entry.name.endswith('.db') and not entry.name.startswith('.')
+            ]
+        except FileNotFoundError, NotADirectoryError:
+            return None
+        for name in sorted(names, reverse=True):
+            path = folder / name
+            try:
+                with closing(
+                    sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
+                ) as conn:
+                    meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
+                    if meta.get('table') != table:
+                        continue
+                    if conn.execute(f'SELECT 1 FROM {quote(table)} LIMIT 1').fetchone():
+                        return path
+            except sqlite3.DatabaseError:
+                continue
+        return None
+
+    def refuse_unregistered(self, table: str) -> None:
+        """Raise HyperError, naming `db rebuild`, if `table`'s folder holds chunks with rows
+        that index.db does not register (`unregistered`)."""
+        found = self.unregistered(table)
+        if found is not None:
+            raise HyperError(
+                f'{table!r}: {found.parent} holds chunks with rows, and index.db registers no '
+                f'such table (index.db was lost, or a restore did not finish). Nothing was '
+                f'registered. After a restore that did not finish, restore again into an empty '
+                f'folder. Otherwise run `db rebuild {table}`, or rebuild_index({table!r}) on a '
+                f'store opened with no models, for each hyper table, then open it as before.'
+            )
+
     def make_hyper(
         self,
         table: str,
@@ -818,6 +863,7 @@ class Site:
         """
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', table):
             raise ValueError(f'hyper table names are letters, digits and _: {table!r}')
+        self.refuse_unregistered(table)
         made: list[Path] = []
         try:
             with immediate(self.index):

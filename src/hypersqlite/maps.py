@@ -27,7 +27,8 @@ values were read from. So a mark is never set before its pairs are safe on disk.
 the chunks in batches (up to 256 chunks or 10,000 pairs a commit), since a synced commit costs a
 few milliseconds where the sync reaches the drive.
 
-The read (`walk` for newest N, `chunks` for every other read of rows): in one read of index.db,
+The read (`walk` for newest N, `chunks` for every other read of rows), for one value or a list of
+them (`==` or `isin`; each map chunk is asked once for the whole list): in one read of index.db,
 the chunks the map cannot vouch for (active, closing, dirty, and sealed ones whose mark is not
 their version) and the map's own chunks with their bounds. The first are always read. The map's
 chunks are asked newest bound first, and the chunks they name are read only while the table still
@@ -74,6 +75,7 @@ __all__ = [
     'maps_of',
     'map_of',
     'map_due',
+    'longest',
     'walk',
     'chunks',
 ]
@@ -85,6 +87,7 @@ TOP = 'top'
 _BATCH = 500  # chunk ids per tracking-table search
 _PAIRS = 10_000  # a pass commits its pairs once this many are read (or _CHUNKS chunks)
 _CHUNKS = 256  # each commit is synced, which costs milliseconds where fsync reaches the disk
+LIST_MAX = 10_000  # the most values a condition read through a map holds, in all
 
 
 @dataclass(frozen=True)
@@ -231,6 +234,14 @@ def _map_one(site: Site, m: MapInfo, limit: int | None = None) -> list[uuid.UUID
 # ---------------------------------------------------------------- the read
 
 
+def longest(index: sqlite3.Connection) -> int:
+    """The most values a condition read through a map may hold, in all: `LIST_MAX`, or half
+    SQLite's limit on the values one statement binds where that is lower (a build older than
+    3.32 binds 999). Under it, the same condition read without the map binds no more than the
+    limit either, so a read through the map never succeeds where the read without it fails."""
+    return min(LIST_MAX, index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 2)
+
+
 @dataclass
 class _Snapshot:
     """What one read of index.db found: the chunks every read keeps, and the map's chunks."""
@@ -280,11 +291,13 @@ def _snapshot(site: Site, m: MapInfo) -> _Snapshot:
 
 
 def _ask(
-    site: Site, executor: Executor, m: MapInfo, chunk: uuid.UUID, value: Any
+    site: Site, executor: Executor, m: MapInfo, chunk: uuid.UUID, values: tuple[Any, ...]
 ) -> list[tuple[bytes, bytes]]:
-    """One map chunk's pairs for a value, (chunk, top), newest top first: one index search."""
-    sql = f'SELECT chunk, {TOP} FROM main.{quote(m.map)} WHERE value = ?'
-    rows = executor.fetch(Fragment(chunk, chunk_path(site.path, m.map, chunk), sql, (value,)))
+    """One map chunk's pairs for any of the values, (chunk, top), each once, newest top first:
+    one statement, a search of the index for each value."""
+    marks = ', '.join('?' * len(values))
+    sql = f'SELECT DISTINCT chunk, {TOP} FROM main.{quote(m.map)} WHERE value IN ({marks})'
+    rows = executor.fetch(Fragment(chunk, chunk_path(site.path, m.map, chunk), sql, values))
     rows.sort(key=itemgetter(1), reverse=True)
     return rows
 
@@ -303,23 +316,26 @@ def _tracked(site: Site, table: str, ids: list[bytes]) -> dict[bytes, ChunkRef]:
     return found
 
 
-def chunks(site: Site, executor: Executor, m: MapInfo, value: Any) -> list[ChunkRef]:
-    """Every chunk a read of rows with the column equal to `value` must read, by id: the
+def chunks(site: Site, executor: Executor, m: MapInfo, values: tuple[Any, ...]) -> list[ChunkRef]:
+    """Every chunk a read of rows with the column equal to one of `values` must read, by id: the
     chunks the map cannot vouch for, and every chunk the map names that the table tracks."""
     snap = _snapshot(site, m)
     refs = {ref.id.bytes: ref for ref in [*snap.live, *snap.unmarked]}
     named = {
         chunk
         for _, source in snap.sources
-        for chunk, _ in _ask(site, executor, m, source, value)
+        for chunk, _ in _ask(site, executor, m, source, values)
         if chunk not in refs
     }
     refs.update(_tracked(site, m.table, sorted(named)))
     return [refs[key] for key in sorted(refs)]
 
 
-def walk(site: Site, executor: Executor, m: MapInfo, value: Any) -> Iterator[ChunkRef | StandIn]:
-    """The chunks newest N reads for the column equal to `value`, in an order it may stop on.
+def walk(
+    site: Site, executor: Executor, m: MapInfo, values: tuple[Any, ...]
+) -> Iterator[ChunkRef | StandIn]:
+    """The chunks newest N reads for the column equal to one of `values`, in an order it may stop
+    on.
 
     First the live and dirty chunks (no reach: their rows may lie anywhere), then sealed chunks
     by largest key descending, each carrying it as its reach. One max-heap on a key holds three
@@ -370,7 +386,7 @@ def walk(site: Site, executor: Executor, m: MapInfo, value: Any) -> Iterator[Chu
             bound = item[2]
             if bound != ABOVE_EVERY_KEY:
                 yield StandIn(bound)
-            stream: Iterator[tuple[bytes, bytes]] = iter(_ask(site, executor, m, item[1], value))
+            stream: Iterator[tuple[bytes, bytes]] = iter(_ask(site, executor, m, item[1], values))
         else:
             stream = item[1]
         pair = next(stream, None)

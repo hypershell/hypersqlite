@@ -489,11 +489,14 @@ def test_where_the_map_prunes(world: World) -> None:
         Version.where((Version.thing == hot) & (Version.body != b'')).newest(2),
         Version.where((Version.id.since('1d')) & (Version.thing == hot)),
         Version.where(~(Version.thing != hot)).newest(1),  # normalized: thing = hot
+        Version.where(Version.thing.isin([hot, other])),
+        Version.where(Version.thing.isin([hot, other]) & (Version.body != b'')).newest(3),
     ]
     for query in through:
         assert 'through the map' in db.explain(query), query
     plain = [
-        Version.where(Version.thing.isin([hot, other])),
+        Version.where(~Version.thing.isin([hot, other])),  # not in
+        Version.where(Version.thing.isin([])),  # nothing to ask for: no chunk can hold a row
         Version.where(Version.thing != hot),
         Version.where(Version.thing == None),  # noqa: E711
         Version.where((Version.thing == hot) | (Version.thing == other)),
@@ -503,7 +506,8 @@ def test_where_the_map_prunes(world: World) -> None:
         assert 'through the map' not in db.explain(query), query
     scoped = db.scoped(Version.body != b'')
     assert 'through the map' not in scoped.explain(Version.where(Version.thing == hot))
-    for query in [*through, *plain[:4]]:
+    assert 'through the map' not in scoped.explain(Version.where(Version.thing.isin([hot])))
+    for query in [*through, *plain[:6]]:
         db.maps = False
         want = db.all(query)
         db.maps = True
@@ -531,11 +535,256 @@ def test_a_role_with_a_row_scope_reads_as_today(world: World) -> None:
     )
     db = Store(world.path, Version, clock=world.clock, roles=roles)
     who = Who(iss='iss', sub='sub')
-    query = Version.where(Version.thing == world.hot[0]).newest(3)
-    assert 'through the map' in db.as_role('reader', who).explain(query)
-    assert 'through the map' not in db.as_role('narrow', who).explain(query)
-    assert db.as_role('narrow', who).all(query) == db.all(query)
+    for query in (
+        Version.where(Version.thing == world.hot[0]).newest(3),
+        Version.where(Version.thing.isin(world.hot[:3])).newest(3),
+    ):
+        assert 'through the map' in db.as_role('reader', who).explain(query)
+        assert 'through the map' not in db.as_role('narrow', who).explain(query)
+        assert db.as_role('narrow', who).all(query) == db.all(query)
     db.close()
+
+
+# ---------------------------------------------------------------- a list of values
+
+
+def list_reads(things: list[uuid.UUID]) -> list[Any]:
+    where = Version.where(Version.thing.isin(things))
+    return [where.newest(1), where.newest(5), where.newest(ALL), where, where.limit(3)]
+
+
+def wrong_lists(db: Store, lists: list[list[uuid.UUID]]) -> list[str]:
+    """List reads whose rows or order differ with the map on and off."""
+    out = []
+    for things in lists:
+        for query in list_reads(things):
+            db.maps = False
+            want = db.all(query)
+            first_want = db.first(query)
+            db.maps = True
+            if db.all(query) != want or db.first(query) != first_want:
+                out.append(f'{len(things)} {query}')
+    return out
+
+
+def lists_of(world: World, rng: random.Random) -> list[list[uuid.UUID]]:
+    """Lists of every kind: one value, a few, many, the hot ones, repeats, a value never written."""
+    things = world.things
+    return [
+        [rng.choice(things)],
+        rng.sample(things, 3),
+        rng.sample(things, min(40, len(things))),
+        [*world.hot, rng.choice(things)],
+        [world.hot[0], world.hot[0], rng.choice(things), world.hot[0]],
+        [world.new(), rng.choice(things)],
+        [world.new()],
+    ]
+
+
+def test_lists_read_as_without_the_map(world: World) -> None:
+    rng = random.Random(11)
+    assert wrong_lists(world.db, lists_of(world, rng)) == []
+    for _ in range(3):  # writes into sealed chunks, then the pass, then more chunks
+        rows = world.db.all(Version.where(Version.thing.isin(world.hot)).newest(ALL))
+        for row in rng.sample(rows, 6):
+            world.db.set(Version, row.id, thing=rng.choice(world.things))
+        assert wrong_lists(world.db, lists_of(world, rng)) == []
+        world.due()
+        world.grow(3)
+        world.seal()
+        assert wrong_lists(world.db, lists_of(world, rng)) == []
+
+
+@pytest.mark.parametrize('seed', range(6))
+def test_random_histories_read_alike_with_the_map_on_and_off(tmp_path: Path, seed: int) -> None:
+    """Rotations, seals, passes into one or several map chunks, writes into sealed chunks,
+    drops and rebuilds in a random order, with every read of one value and of a list compared
+    with the map on and off after each step."""
+
+    class Small(Hyper, rotate='* * * * *', grace='1h', map_rotate='4K'):
+        thing: Mapped[uuid.UUID | None]
+        body: Col[bytes]
+
+    rng = random.Random(seed)
+    clock = Clock()
+    db = Store(tmp_path / 'site', Small, clock=clock)
+    site = db.engine.site
+    things = [uuid.UUID(int=rng.getrandbits(128)) for _ in range(6)]
+    minute = 0
+    wrong_reads = []
+    for step in range(50):
+        op = rng.random()
+        if op < 0.45:
+            clock.now = START + timedelta(minutes=minute, seconds=1)
+            minute += 1
+            n = rng.choice([0, 1, 3, 6])
+            if n:
+                db.insert_many([
+                    Small(thing=rng.choice([*things, None]), body=b'x') for _ in range(n)
+                ])  # fmt: skip
+            site.rotate_due('small')
+        elif op < 0.6:
+            clock.now += timedelta(hours=2)
+            site.seal_due('small')
+            clock.now -= timedelta(hours=2)
+        elif op < 0.72:
+            site.map_due('small')
+            if rng.random() < 0.5:
+                site.rotate('_map_small_thing')
+                site.seal_due('_map_small_thing')
+        elif op < 0.82:
+            db.maps = False
+            rows = db.all(Small.where(Small.thing.isin(things)).newest(ALL))
+            if rows:
+                row = rng.choice(rows)
+                if rng.random() < 0.5:
+                    db.set(Small, row.id, thing=rng.choice(things))
+                else:
+                    db.delete(Small, row.id)
+        elif op < 0.86:
+            site.drop_before('small', START + timedelta(minutes=rng.randrange(max(minute, 1))))
+        elif op < 0.9:
+            site.rebuild_index('small')
+        lists = [[t] for t in things] + [rng.sample(things, k) for k in (2, 3, 6)]
+        lists.append([things[0], things[0], uuid.UUID(int=rng.getrandbits(128))])
+        for listed in lists:
+            for where in (
+                Small.where(Small.thing.isin(listed)),
+                Small.where(Small.thing == listed[0]),
+            ):
+                for query in (
+                    where.newest(1),
+                    where.newest(3),
+                    where.newest(ALL),
+                    where,
+                    where.limit(2),
+                ):
+                    db.maps = False
+                    want = db.all(query)
+                    db.maps = True
+                    if db.all(query) != want:
+                        wrong_reads.append(f'step {step}: {query}')
+    db.close()
+    assert wrong_reads == []
+
+
+def test_a_map_chunk_is_asked_once_for_a_whole_list(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[tuple[uuid.UUID, tuple[Any, ...]]] = []
+    real = maps_module._ask
+
+    def counted(site: Any, executor: Any, m: Any, chunk: uuid.UUID, values: Any) -> Any:
+        asked.append((chunk, values))
+        return real(site, executor, m, chunk, values)
+
+    for _ in range(3):  # three more map chunks
+        world.grow(2)
+        world.seal()
+        world.due()
+    map_chunks = world.site.index.execute(f'SELECT count(*) FROM "{MAP}"').fetchone()[0]
+    monkeypatch.setattr(maps_module, '_ask', counted)
+    listed = [*world.hot, *world.things[-20:], world.hot[1]]
+    for query in (Version.where(Version.thing.isin(listed)), *list_reads(listed)[2:]):
+        asked.clear()
+        world.db.all(query)
+        assert len(asked) == map_chunks  # each map chunk once, every value in one statement
+        assert len({chunk for chunk, _ in asked}) == map_chunks
+        assert all(values == tuple(dict.fromkeys(v.bytes for v in listed)) for _, values in asked)
+    rows = world.db.all(Version.where(Version.thing.isin(listed)))
+    assert len({row.id for row in rows}) == len(rows)  # a chunk named twice is read once
+
+
+def test_the_longest_list(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Up to `longest` values in the whole condition, through the map; more, read as today."""
+    longest = maps_module.longest(world.site.index)
+    limit = world.site.index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    assert longest == min(maps_module.LIST_MAX, limit // 2)
+    padding = [world.new() for _ in range(maps_module.LIST_MAX)]
+    full = Version.where(Version.thing.isin([world.hot[0], *padding[: longest - 1]]))
+    over = Version.where(Version.thing.isin([world.hot[0], *padding[:longest]]))
+    assert 'through the map' in world.db.explain(full.newest(2))
+    assert 'through the map' not in world.db.explain(over.newest(2))
+    for query in (full.newest(2), over.newest(2)):
+        world.db.maps = False
+        want = world.db.all(query)
+        world.db.maps = True
+        assert world.db.all(query) == want and want
+    # counted over the whole condition: another column's list counts too
+    beside = Version.where(
+        Version.thing.isin(world.hot[:1]) & Version.body.isin([b'%d' % i for i in range(longest)])
+    )
+    assert 'through the map' not in world.db.explain(beside)
+    # a build that binds fewer values takes half its limit
+    conn = sqlite3.connect(':memory:')
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    assert maps_module.longest(conn) == 499
+    conn.close()
+    monkeypatch.setattr(maps_module, 'LIST_MAX', 3)
+    assert 'through the map' in world.db.explain(Version.where(Version.thing.isin(world.hot[:3])))
+    assert 'through the map' not in world.db.explain(Version.where(Version.thing.isin(world.hot)))
+    many = Version.where(Version.thing.isin(world.hot)).newest(4)
+    world.db.maps = False
+    want = world.db.all(many)
+    world.db.maps = True
+    assert world.db.all(many) == want
+
+
+def test_repeats_and_an_empty_list(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[tuple[Any, ...]] = []
+    real = maps_module._ask
+
+    def counted(site: Any, executor: Any, m: Any, chunk: uuid.UUID, values: Any) -> Any:
+        asked.append(values)
+        return real(site, executor, m, chunk, values)
+
+    monkeypatch.setattr(maps_module, '_ask', counted)
+    hot = world.hot[2]
+    twice = Version.where(Version.thing.isin([hot, hot, hot]))
+    assert world.db.all(twice) == world.db.all(Version.where(Version.thing == hot))
+    assert asked and all(values == (hot.bytes,) for values in asked)
+    asked.clear()
+    assert world.db.all(Version.where(Version.thing.isin([])).newest(5)) == []
+    assert world.db.all(Version.where(Version.thing.isin([]))) == []
+    assert asked == []  # an empty list asks no map chunk
+    with pytest.raises(TypeError, match='compare with None'):
+        Version.thing.isin([hot, None])  # refused when built, with the map on or off
+
+
+def test_two_candidates_the_shorter_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Pair(Hyper, rotate='* * * * *', grace='0s'):
+        left: Mapped[int]
+        right: Mapped[int]
+
+    asked: list[tuple[str, tuple[Any, ...]]] = []
+    real = maps_module._ask
+
+    def counted(site: Any, executor: Any, m: Any, chunk: uuid.UUID, values: Any) -> Any:
+        asked.append((m.column, values))
+        return real(site, executor, m, chunk, values)
+
+    clock = Clock()
+    with Store(tmp_path / 'site', Pair, clock=clock) as db:
+        for minute in range(5):
+            clock.now = START + timedelta(minutes=minute, seconds=1)
+            db.insert_many([Pair(left=i % 5, right=i % 7) for i in range(20)])
+        clock.now += timedelta(minutes=1)
+        db.maintain()
+        monkeypatch.setattr(maps_module, '_ask', counted)
+        cases = {
+            (Pair.left.isin([1, 2, 3]) & Pair.right.isin([4, 5])): ('right', (4, 5)),
+            (Pair.left.isin([1, 2]) & Pair.right.isin([4, 5])): ('left', (1, 2)),  # a tie: first
+            (Pair.left.isin([1, 2, 3]) & (Pair.left == 2)): ('left', (2,)),
+            ((Pair.right == 3) & Pair.left.isin([1, 2])): ('right', (3,)),
+        }
+        for condition, chosen in cases.items():
+            asked.clear()
+            query = Pair.where(condition).newest(ALL)
+            got = db.all(query)
+            assert asked and set(asked) == {chosen}, condition
+            db.maps = False
+            assert db.all(query) == got and got
+            db.maps = True
 
 
 # ---------------------------------------------------------------- what else must hold

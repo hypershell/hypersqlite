@@ -62,7 +62,7 @@ from hypersqlite.errors import NotExactError, ScopeError, TransactionError
 from hypersqlite.execute import Executor, Fragment, StandIn
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
-from hypersqlite.predicate import And, Atom, Pred, _sqlite_value, keeps_all, row_sql, window
+from hypersqlite.predicate import And, Atom, Or, Pred, _sqlite_value, keeps_all, row_sql, window
 from hypersqlite.query import Query
 
 if TYPE_CHECKING:
@@ -361,11 +361,14 @@ def plan(
 
 def _mapped(
     store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None
-) -> tuple[maps.MapInfo, Any] | None:
-    """The map a read of rows goes through, and the value it asks for, or None.
+) -> tuple[maps.MapInfo, tuple[Any, ...]] | None:
+    """The map a read of rows goes through, and the values it asks for, or None.
 
     A read of rows (no aggregate, no join) of a hyper model the store does not scope, whose
-    condition holds a mapped column equal to one value at its top level (alone, or under AND).
+    condition holds a mapped column equal to one value, or in a list of them, at its top level
+    (alone, or under AND). Of two such items, the one with fewer values (the first on a tie).
+    A condition holding more values in all than `maps.longest(...)` reads without the map, as it
+    would today (past SQLite's limit on bound values, an error).
     """
     if not minfo.hyper or pred is None or query.is_aggregate or query.joined is not None:
         return None
@@ -373,12 +376,25 @@ def _mapped(
         return None  # a row scope (a role's, or scoped()): read as without a map
     from hypersqlite.predicate import _conjuncts, normalize
 
-    for item in _conjuncts(normalize(pred)):
-        if isinstance(item, Atom) and item.op == '=' and len(item.values) == 1:
+    normal = normalize(pred)
+    best: tuple[maps.MapInfo, tuple[Any, ...]] | None = None
+    for item in _conjuncts(normal):
+        if isinstance(item, Atom) and item.op in ('=', 'in') and item.values:
             found = store._map_for(minfo.table, item.column)
             if found is not None:
-                return found, _sqlite_value(item.values[0])
-    return None
+                values = tuple(dict.fromkeys(_sqlite_value(v) for v in item.values))
+                if best is None or len(values) < len(best[1]):
+                    best = found, values
+    if best is None or _count_values(normal) > maps.longest(store.engine.site.index):
+        return None
+    return best
+
+
+def _count_values(pred: Pred) -> int:
+    """The values a normalized condition binds, over all its atoms."""
+    if isinstance(pred, And | Or):
+        return sum(_count_values(item) for item in pred.items)
+    return len(pred.values) if isinstance(pred, Atom) else 0
 
 
 def _engine_plan(store: Store, minfo: ModelInfo, pred: Pred | None) -> SitePlan:
@@ -558,7 +574,7 @@ def _plan_sqlite(
     pred: Pred | None,
     *,
     route: bool = True,
-    mapped: tuple[maps.MapInfo, Any] | None = None,
+    mapped: tuple[maps.MapInfo, tuple[Any, ...]] | None = None,
 ) -> Planned:
     index = store.engine.path / 'index.db'
     planned: dict[str, Any] = {}

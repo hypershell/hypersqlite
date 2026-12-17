@@ -18,6 +18,16 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   or `db.maps = False` reads without the maps. No listing shows a map; check, backup, restore
   and `rebuild_index` cover it. A table without a `Mapped` column is unchanged. A TEXT column of
   a table that uses `COLLATE` is not mapped yet.
+- **A list of values through a map.** `isin` on a `Mapped` column prunes where `==` does, and
+  each map chunk is asked once for the whole list; `newest(n)` of a list is the newest n rows
+  among its values. A condition SQLite could refuse without the map (more than 10,000 values in
+  all, or a list of more than about 500 on the key or a `Stat` column) reads without it, as does
+  `|` of equalities (write `isin`). Of two items the map could take, it takes the one
+  with fewer values.
+- **The guide: what is current.** A section shows a head pointer on the application's own
+  table and a `parent` column on each version: a listing of what is current from `index.db`
+  alone, a conflict between two writers found when read, a writer that refuses one, and the
+  repair after a crash between a version and its pointer. Its example runs in the suite.
 - **E29 to E33:** a lookup through a map against the read without it, backups of a mapped table,
   the pass after a seal, what a map grows by, and what it holds after `rebuild_index`.
 - **Backup and restore** (`hypersqlite.backup`). `db.backup(target)` copies a store to a

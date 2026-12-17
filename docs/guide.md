@@ -311,12 +311,16 @@ one value then reads only the chunks the map names, and every chunk the map cann
 The rows are the same, in the same order, as without the map. `Mapped` takes `UUID`, `str`,
 `int` and `bytes`, and may be nullable; it is a flag too, as `Stat[T, Mapped]`.
 
-**When it prunes.** `first`, `all` and `newest` of rows, with the mapped column `==` one value,
-alone or under `&` with anything else, from the store or a role with no row scope on the model.
-Every other query reads as it would without the map: `isin`, any other operator, `== None` (the
-map holds no NULL), `|`, an aggregate, a join, a write by condition (`set_where`,
-`delete_where`), a scoped store and a role with a row scope. `db.explain(query)` says
-`through the map of artifact` when it prunes.
+**When it prunes.** `first`, `all` and `newest` of rows, with the mapped column `==` one value
+or `isin` a list of them, alone or under `&` with anything else, from the store or a role with no
+row scope on the model. A list asks each map chunk once for all its values, and `newest(n)` of a
+list is the newest n rows among the listed values, as without the map. Every other query reads as
+it would without the map: `~isin`, any other operator, `== None` (the map holds no NULL), `|`
+(even of equalities on the mapped column: write `isin`), an aggregate, a join, a write by
+condition (`set_where`, `delete_where`), a scoped store, a role with a row scope, and a condition
+SQLite could refuse without the map: more than 10,000 values in all, or a list of more than about
+500 on the key or a `Stat` column (the [reference](reference.md) says why). `db.explain(query)`
+says `through the map of artifact` when it prunes.
 
 **What it costs.** The map is its own hyper table: its chunks rotate at `64M` unless the model
 sets `map_rotate=`, and its bytes are backed up like any chunk's, so a backup carries the map's
@@ -345,6 +349,107 @@ Test mode (below) turns them off as well.
 A table gets its maps when it is made. A model that later gains `Mapped` on an existing table
 gets no map, and one that loses it keeps the map its table was made with: as for every other
 difference between a model and its table, the table's registration wins.
+
+## What is current: a head pointer and a `parent` column
+
+Through the map, the latest version of one thing costs about a millisecond however old it is
+(E29), so the library keeps no pointer to it. Two things the map does not give: a listing of
+what is current, read from `index.db` with no chunk opened, and a way to see that two writers
+each made a version from the same one. Both are the application's, on the surface as it stands:
+a `head` column on its own ordinary table, and a `parent` column on each version.
+
+```python
+from uuid import UUID, uuid4
+
+from hypersqlite import Col, Hyper, Key, Mapped, Store, Table
+
+
+class Artifact(Table):  # yours, ordinary, in index.db
+    locator: Key[str]
+    id: Col[UUID]  # the stable id
+    head: Col[UUID | None]  # the key of its latest version: a copy, for listings
+
+
+class Version(Hyper, rotate='64M'):
+    artifact: Mapped[UUID]
+    parent: Col[UUID | None]  # the version this one was made from
+    body: Col[bytes]
+
+
+def save(db, art, body):
+    """The version first, then the pointer."""
+    version = db.insert(Version(artifact=art.id, parent=art.head, body=body))
+    db.set(Artifact, art.locator, head=version.id)
+    return version
+
+
+def save_unless_moved(db, art, parent, body):
+    """The same, refused if another writer moved the pointer since `parent` was read."""
+    version = db.insert(Version(artifact=art.id, parent=parent, body=body))
+    moved = db.set_where(
+        Artifact.where((Artifact.locator == art.locator) & (Artifact.head == parent)),
+        head=version.id,
+    )
+    if moved.rows:
+        return version
+    db.delete(Version, version.id)  # refused: the pointer had moved
+    return None
+
+
+def conflicts(db, art):
+    """Versions made from one parent: each group is a conflict, and none of them is lost."""
+    made = {}
+    for version in db.all(Version.where(Version.artifact == art.id)):
+        made.setdefault(version.parent, []).append(version)
+    return [versions for versions in made.values() if len(versions) > 1]
+
+
+def repair(db, art):
+    """After a crash between a version and its pointer: the map's latest version is the truth."""
+    latest = db.first(Version.where(Version.artifact == art.id).newest(1))
+    if latest is not None and latest.id != art.head:
+        db.set(Artifact, art.locator, head=latest.id)
+
+
+db = Store('data/site', Artifact, Version)
+page = db.insert(Artifact(locator='wiki://project/home', id=uuid4(), head=None))
+save(db, page, b'first draft')
+page = db.get(Artifact, page.locator)
+mine = save(db, page, b'my edit')
+theirs = save(db, page, b'their edit')  # from the same head: both kept, the pointer names theirs
+assert conflicts(db, page) == [[mine, theirs]]
+
+current = db.all(Artifact.where(Artifact.locator.startswith('wiki://project/')))
+heads = db.all(Version.where(Version.id.isin([art.head for art in current if art.head])))
+assert [version.body for version in heads] == [b'their edit']
+db.close()
+```
+
+`head` is a copy of what the map answers, kept for listings: `current` reads `index.db` alone,
+and the versions it names are then read by key in one query, which the key's bounds prune to the
+chunks that hold them. (`isin` on the key, not on `artifact`: a list read through the map gives
+every version of each thing, not the latest of each.) The latest version by the map is the
+truth. `save` writes the version and then the pointer. They are in two files, and
+`db.transaction()` does not cover a hyper table, so a crash between them leaves a version the
+pointer does not name; `repair` compares `head` with the map's answer and moves it. Run it over
+what a writer was saving when it stopped, or over every `Artifact` after a crash.
+
+`parent` lets two writers both succeed. Two `save` calls that started from the same `head` make
+two versions with the same `parent`: the pointer names whichever set it last, both versions are
+kept, and `conflicts` finds them when the versions are read. It costs no write to `index.db`.
+
+A writer that must refuse a conflict instead moves the pointer only if it still names the
+version the writer started from, as `save_unless_moved` does: `set_where` on an ordinary table is
+one transaction, so the comparison and the set are one step, and `moved.rows` says which way it
+went. The version is written before the check, so a refused one is deleted after it; a crash
+between the two leaves it as a sibling, which `conflicts` finds. With such writers, `repair`
+should move `head` only to a version made from it (`latest.parent == art.head`), since the
+newest version may be one that was refused.
+
+What each costs: `head` is one more write to `index.db` for every version, under its one writer,
+where a version alone writes only to the table's active chunk; `parent` is one more column. Use
+neither when the application asks only for the latest version of one thing, or its history, at a
+time: the map alone gives those.
 
 ## Scoped stores
 

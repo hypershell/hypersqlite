@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: 2026 HyperSQLite Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The README's quickstart runs as written."""
+"""The README's quickstart, and the guide's example of a head pointer, run as written."""
 
 import os
 import re
 from pathlib import Path
 
 README = Path(__file__).parent.parent / 'README.md'
+GUIDE = Path(__file__).parent.parent / 'docs' / 'guide.md'
 
 
 def test_readme_quickstart_runs(tmp_path: Path, monkeypatch) -> None:
@@ -16,3 +17,29 @@ def test_readme_quickstart_runs(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     exec(compile(code.group(1), str(README), 'exec'), {})  # noqa: S102 - our own README
     assert (tmp_path / 'data' / 'site' / 'index.db').exists() and os.listdir(tmp_path / 'data')
+
+
+def test_guide_head_pointer_example_runs(tmp_path: Path, monkeypatch) -> None:
+    text = GUIDE.read_text()
+    section = text[text.index('## What is current: a head pointer') :]
+    section = section[: section.index('\n## ', 1)]
+    code = re.search(r'```python\n(.*?)```', section, re.S)
+    assert code is not None
+    monkeypatch.chdir(tmp_path)
+    found: dict = {}
+    exec(compile(code.group(1), str(GUIDE), 'exec'), found)  # noqa: S102 - our own guide
+    db = found['Store']('data/site', found['Artifact'], found['Version'])
+    try:
+        page = db.get(found['Artifact'], 'wiki://project/home')
+        theirs = db.get(found['Version'], page.head)
+        assert theirs.body == b'their edit'
+        assert found['save_unless_moved'](db, page, theirs.parent, b'stale') is None  # refused
+        kept = found['save_unless_moved'](db, page, page.head, b'from the head')
+        assert kept is not None and db.get(found['Artifact'], page.locator).head == kept.id
+        page = db.get(found['Artifact'], page.locator)
+        Version = found['Version']
+        lost = db.insert(Version(artifact=page.id, parent=page.head, body=b'no pointer yet'))
+        found['repair'](db, page)
+        assert db.get(found['Artifact'], page.locator).head == lost.id
+    finally:
+        db.close()

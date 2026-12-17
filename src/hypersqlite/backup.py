@@ -939,13 +939,19 @@ def _not_empty(path: Path) -> str:
     )
     shown = ', '.join(held[:6]) + (f' and {len(held) - 6} more' if len(held) > 6 else '')
     message = f'{path} is not empty (it holds {shown}); restore goes only into an empty folder'
-    if any((left / INDEX).exists() for left in path.glob('.restore-*')):
+    if _half_restored(path):
         message += (
             '. It looks like a restore that did not finish: its table folders are in place and '
-            'its index.db is not, so there is no store here. Move those folders aside (the '
-            'backup still holds them) and restore again'
+            'its index.db is not, so there is no store here. Move what it holds aside (the '
+            'backup still holds the tables) and restore again'
         )
     return message
+
+
+def _half_restored(path: Path) -> bool:
+    """A restore stopped after it moved the table folders into place and before index.db: a
+    hidden .restore-* folder holds that index.db still."""
+    return any((left / INDEX).exists() for left in path.glob('.restore-*'))
 
 
 def _unseal(conn: sqlite3.Connection) -> None:
@@ -981,6 +987,8 @@ def restore(
     target = as_target(target)
     site_path = Path(path).expanduser()
     if (site_path / INDEX).exists():
+        if _half_restored(site_path):
+            raise BackupError(_not_empty(site_path))
         raise BackupError(f'{site_path} holds a site; restore goes only into an empty one')
     if not _empty(site_path):
         raise BackupError(_not_empty(site_path))

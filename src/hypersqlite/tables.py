@@ -569,8 +569,9 @@ class Table:
         """(conn, ids in that chunk) per chunk, each under one write transaction.
 
         Every id is found before anything is written: an unknown id raises KeyError, and
-        nothing changes. Leaving the loop early rolls back the chunk in hand; chunks already
-        done stay committed.
+        nothing changes. As in update(), each chunk's rows change in place: an insert or a key
+        change raises HyperError at the statement. Leaving the loop early rolls back the chunk
+        in hand; chunks already done stay committed.
         """
         if not self.is_hyper:
             raise TypeError(f'{self.name!r} is an ordinary table: use batch()')
@@ -596,7 +597,7 @@ class Table:
                 f'{len(missing)} ids not in {self.name!r}, such as {as_uuid(min(missing))}'
             )
         for chunk_id, hits in found.items():
-            with self.store.site.write_chunk(self.name, chunk_id) as conn:
+            with self.store.site.write_chunk(self.name, chunk_id, guard=True) as conn:
                 yield conn, hits
 
     # ------------------------------------------------------------ reading

@@ -409,13 +409,9 @@ print(json.dumps(counts))
 
 
 def test_a_reader_in_another_process_while_passes_run(tmp_path: Path) -> None:
-    """Another process reads through the map, and compares each answer with the map off and with
-    the rows, which no write here changes, while this one seals, writes (a cycle that changes
-    no row), runs the passes and rotates the map. Every read through the map gives the rows.
-
-    The read without the map is counted, not asserted: newest N without a map walks index.db in
-    separate reads, so a chunk sealed between two of them can be read twice, and one a write
-    makes dirty between them can be missed (test_newest_without_a_map_while_another_writes)."""
+    """Another process reads through the map, and with the map off, while this one seals,
+    writes (a cycle that changes no row), runs the passes and rotates the map. No write here
+    changes a row, so every read, with the map and without it, gives the rows."""
     import json
     import subprocess
     import sys
@@ -477,17 +473,18 @@ def test_a_reader_in_another_process_while_passes_run(tmp_path: Path) -> None:
     assert child.returncode == 0, err
     found = json.loads(out)
     assert found['map_wrong'] == 0, found
-    assert found['differ'] <= found['off_wrong'], found  # where they differ, the map is right
+    assert found['off_wrong'] == 0 and found['differ'] == 0, found
     assert found['reads'] > 0 and found['through'] == found['reads']
     assert counts['seals'] > 0 and counts['cycles'] > 0 and counts['passes'] > 0
 
 
 def test_newest_without_a_map_while_another_writes(tmp_path: Path) -> None:
     """Newest N without a map, while another connection seals chunks and opens write cycles
-    that change no row: its live chunks and its pages of sealed ones are separate reads of
-    index.db, so a chunk sealed between them is read twice and one made dirty between them is
-    read by neither. A fault that predates the map, on any hyper table; it fails now and then,
-    about one read in a thousand here, so it is marked, not asserted."""
+    that change no row: the walk's live chunks and its pages of sealed ones are separate reads
+    of index.db, so a chunk sealed between them comes up twice and one made dirty between them
+    is not live in the first read. The pages take a dirty chunk too, and a chunk already read
+    is skipped, so every read gives the rows. Before the fix about one read in a thousand here
+    repeated or missed a row."""
 
     class Plain(Hyper, rotate='* * * * *', grace='1h'):
         thing: Indexed[int]
@@ -541,8 +538,7 @@ def test_newest_without_a_map_while_another_writes(tmp_path: Path) -> None:
     finally:
         stop.set()
         thread.join()
-    if any(wrong):
-        pytest.xfail(f'newest N without a map read {sum(wrong)} of {len(wrong)} wrong')
+    assert wrong and not any(wrong), f'{sum(wrong)} of {len(wrong)} reads wrong'
 
 
 # ---------------------------------------------------------------- the rules

@@ -50,6 +50,7 @@ from hypersqlite.catalog import (
     tracking_ddl,
 )
 from hypersqlite.chunk import (
+    GUARD,
     Bounds,
     ChunkCache,
     chunk_path,
@@ -65,6 +66,7 @@ from hypersqlite.chunk import (
     replica_version,
     seal,
     second_names,
+    update_refused,
 )
 from hypersqlite.errors import HyperError, IdRangeError
 from hypersqlite.ids import (
@@ -108,7 +110,6 @@ RETRIES = 10
 ID_TOLERANCE = 300.0  # seconds: the default for how far from now an inserted id may lie
 LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
 BACKUP_LEASE = 'backup'  # held by a running backup (hypersqlite.backup); gc waits
-GUARD = 'hypersqlite: key refused by the write guard'
 CACHE_SIZE = 32
 # A connection whose commits are on disk when they return: the WAL synced at every commit, with
 # F_FULLFSYNC on macOS (where a plain fsync leaves the drive's cache), checkpoints likewise.
@@ -624,6 +625,65 @@ class Writer:
         raise HyperError(f'could not find a writable active chunk for {self.table!r}')
 
 
+def unregistered(
+    path: Path, table: str, *, busy_timeout: float = 30.0, index: Path | None = None
+) -> Path | None:
+    """A chunk file in the site's `table` folder that names `table` in its _meta and holds a
+    row, or None: a sign that index.db was lost, or a restore did not finish, since
+    registering the table afresh would leave every such chunk out of it (`_belongs`). A file
+    that holds no row, such as the first chunk of an earlier make_hyper of the same name that
+    did not commit, loses nothing, as today; with `index` (an index.db holding `table` as an
+    ordinary table), neither does one whose every key that table holds. Hidden names (a
+    chunk being made) are passed over. Files are read newest first, and the first that holds
+    a row the search counts ends it."""
+    folder = path / table
+    try:
+        names = [
+            entry.name
+            for entry in os.scandir(folder)
+            if entry.name.endswith('.db') and not entry.name.startswith('.')
+        ]
+    except FileNotFoundError, NotADirectoryError:
+        return None
+    for name in sorted(names, reverse=True):
+        found = folder / name
+        try:
+            with closing(
+                sqlite3.connect(chunk_uri(found, 'ro'), uri=True, timeout=busy_timeout)
+            ) as conn:
+                meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
+                if meta.get('table') != table:
+                    continue
+                if index is None:
+                    if conn.execute(f'SELECT 1 FROM {quote(table)} LIMIT 1').fetchone():
+                        return found
+                    continue
+                (key,) = conn.execute(
+                    'SELECT name FROM pragma_table_info(?) WHERE pk > 0', (table,)
+                ).fetchone()
+                conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(index, 'ro'),))
+                extra = conn.execute(
+                    f'SELECT 1 FROM main.{quote(table)} AS c WHERE NOT EXISTS (SELECT 1 FROM '
+                    f'idx.{quote(table)} AS i WHERE i.{quote(key)} = c.{quote(key)}) LIMIT 1'
+                ).fetchone()
+                if extra:
+                    return found
+        except sqlite3.DatabaseError:
+            continue
+    return None
+
+
+def unregistered_error(table: str, found: Path) -> HyperError:
+    """The refusal for a table whose folder holds chunks index.db does not register."""
+    return HyperError(
+        f'{table!r}: {found.parent} holds chunks with rows, and index.db registers no '
+        f'such table (index.db was lost, or a restore did not finish). Nothing was '
+        f'registered. After a restore that did not finish, restore again into an empty '
+        f'folder. Otherwise run `db rebuild {table}`, or rebuild_index({table!r}) on a '
+        f'store opened with no models, for each hyper table, then open it as before.'
+    )
+
+
 class Site:
     """A database directory: index.db plus one folder of chunk files per hyper table."""
 
@@ -799,49 +859,25 @@ class Site:
     # ---------------------------------------------------------------- make_hyper
 
     def unregistered(self, table: str) -> Path | None:
-        """A chunk file in `table`'s folder that names `table` in its _meta and holds a row, or
-        None. Asked only where index.db registers no hyper table of that name: such a file is
-        a sign that index.db was lost, or a restore did not finish, and registering the table
-        afresh would leave every such chunk out of it (`_belongs`). A file that holds no row,
-        such as the first chunk of an earlier make_hyper of the same name that did not commit,
-        loses nothing, as today. Hidden names (a chunk being made) are passed over. Files are
-        read newest first, and the first that holds a row ends the search."""
-        folder = self.path / table
-        try:
-            names = [
-                entry.name
-                for entry in os.scandir(folder)
-                if entry.name.endswith('.db') and not entry.name.startswith('.')
-            ]
-        except FileNotFoundError, NotADirectoryError:
-            return None
-        for name in sorted(names, reverse=True):
-            path = folder / name
-            try:
-                with closing(
-                    sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
-                ) as conn:
-                    meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
-                    if meta.get('table') != table:
-                        continue
-                    if conn.execute(f'SELECT 1 FROM {quote(table)} LIMIT 1').fetchone():
-                        return path
-            except sqlite3.DatabaseError:
-                continue
-        return None
+        """A chunk file in `table`'s folder whose rows index.db does not hold (`unregistered`),
+        or None. Asked only where index.db registers no hyper table of that name. Where
+        index.db holds `table` as an ordinary table, a file whose every row it holds too is the
+        copy of an earlier make_hyper that did not commit, and loses nothing, as today."""
+        ordinary = self.index.execute(
+            "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return unregistered(
+            self.path, table, busy_timeout=self.busy_timeout,
+            index=self.path / INDEX if ordinary else None,
+        )  # fmt: skip
 
     def refuse_unregistered(self, table: str) -> None:
         """Raise HyperError, naming `db rebuild`, if `table`'s folder holds chunks with rows
         that index.db does not register (`unregistered`)."""
         found = self.unregistered(table)
         if found is not None:
-            raise HyperError(
-                f'{table!r}: {found.parent} holds chunks with rows, and index.db registers no '
-                f'such table (index.db was lost, or a restore did not finish). Nothing was '
-                f'registered. After a restore that did not finish, restore again into an empty '
-                f'folder. Otherwise run `db rebuild {table}`, or rebuild_index({table!r}) on a '
-                f'store opened with no models, for each hyper table, then open it as before.'
-            )
+            raise unregistered_error(table, found)
 
     def make_hyper(
         self,
@@ -1135,13 +1171,9 @@ class Site:
         try:
             with self.write_chunk(table, chunk_id, guard=True) as conn:
                 yield conn
-        except sqlite3.IntegrityError as error:
+        except sqlite3.IntegrityError as error:  # a cursor the caller made itself
             if GUARD in str(error):
-                raise HyperError(
-                    f'an update context on {table!r} changes rows in place: it cannot insert '
-                    f'rows or change a key (insert new rows with the writer, which routes them '
-                    f'to the active chunk)'
-                ) from error
+                raise update_refused(table) from error
             raise
 
     @contextmanager
@@ -1410,8 +1442,14 @@ class Site:
         is at or after a chunk's reach, no chunk still to come holds a newer key (reach is a
         running maximum of key maximums), so it stops and the rest of the tracking table is
         never read. Without pruning (test mode) every chunk comes by id descending, with no
-        reach, so nothing stops early. Pages are separate reads: a chunk rotated in after the
-        walk starts is not seen, and one dropped during it comes back with no file (no rows).
+        reach, so nothing stops early. The live list and every page are read in one read
+        transaction of index.db, on a connection of the walk's own (`_walk_reader`), so
+        another connection's seal, claim or release between two pages changes nothing the walk
+        sees: a seal can raise the reach of chunks not yet read (where key ranges overlap), and
+        a page read afresh would pass them over. The pages
+        take sealed chunks that are dirty too, as a plan does, and a chunk already given is
+        skipped. A chunk rotated in after the walk starts is not seen, and one dropped during
+        it comes back with no file (no rows).
         """
         info = self.info(table)
         name = quote(table)
@@ -1420,7 +1458,45 @@ class Site:
             for row in self.index.execute(f'SELECT {columns} FROM {name} ORDER BY id DESC'):
                 yield self._ref(table, row)
             return
-        live = self.index.execute(
+        with self._walk_reader() as index:
+            yield from self._walk_pages(index, table, info, predicate, columns)
+
+    @contextmanager
+    def _walk_reader(self) -> Iterator[sqlite3.Connection]:
+        """A connection to index.db of the walk's own, in a read transaction until the walk
+        ends, is dropped or raises. Taken from this thread's spares, or opened, and given back:
+        so this thread's own connection stays free for every other call while a walk is open,
+        and a walk that is never closed holds only its own snapshot."""
+        spares = getattr(self._local, 'walkers', None)
+        if spares is None:
+            spares = self._local.walkers = []
+        held = spares.pop() if spares else self._hold(
+            connect(self.path / INDEX, busy_timeout=self.busy_timeout)
+        )  # fmt: skip
+        conn = held.conn
+        conn.execute('BEGIN')
+        try:
+            yield conn
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute('COMMIT')
+            except sqlite3.ProgrammingError:  # the site was closed first: so is this
+                pass
+            else:
+                spares.append(held)
+
+    def _walk_pages(
+        self,
+        index: sqlite3.Connection,
+        table: str,
+        info: HyperInfo,
+        predicate: Pred | None,
+        columns: str,
+    ) -> Iterator[ChunkRef]:
+        """walk's live list, then its pages, all read in `index`'s one read transaction."""
+        name = quote(table)
+        live = index.execute(
             f'SELECT {columns} FROM {name} {LIVE_WHERE} '
             f'UNION ALL SELECT {columns} FROM {name} {DIRTY_WHERE}'
         ).fetchall()
@@ -1435,14 +1511,17 @@ class Site:
         low = quote(bound_columns(info.key)[0])
         query = (
             f'SELECT {columns}, {REACH} FROM {name} '
-            f"WHERE state = 'sealed' AND dirty = 0 AND ({REACH}, {low}, id) < (?, ?, ?) "
-            f'AND ({bounds}) ORDER BY {REACH} DESC, {low} DESC, id DESC LIMIT ?'
+            f"WHERE state = 'sealed' AND ({REACH}, {low}, id) < (?, ?, ?) "
+            f'AND (dirty > 0 OR ({bounds})) ORDER BY {REACH} DESC, {low} DESC, id DESC LIMIT ?'
         )
         last: tuple[Any, ...] = (ABOVE_EVERY_KEY, ABOVE_EVERY_KEY, ABOVE_EVERY_KEY)
         page = 8
         while True:
-            rows = self.index.execute(query, [*last, *params, page]).fetchall()
+            rows = index.execute(query, [*last, *params, page]).fetchall()
             for row in rows:
+                if row[0] in seen:
+                    continue
+                seen.add(row[0])
                 ref = self._ref(table, row[:-1])
                 ref.reach = row[-1]
                 yield ref

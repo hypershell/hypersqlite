@@ -6,11 +6,13 @@
 import sqlite3
 import threading
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from conftest import Clock
 
 from hypersqlite import IdRangeError, PlanMismatchError
+from hypersqlite.errors import HyperError
 from hypersqlite.ids import new_id
 from hypersqlite.predicate import Col
 from hypersqlite.tables import Store, describe
@@ -124,6 +126,44 @@ def test_update_many_finds_every_id_first(store: Store, clock: Clock) -> None:
         conn.executemany("UPDATE task SET status = 'x' WHERE id = ?", [(h,) for h in hits])
     found = tasks.plan().query("SELECT count(*) FROM task WHERE {where} AND status = 'x'")
     assert sum(n for (n,) in found) == len(ids[::7])
+
+
+def test_update_many_refuses_an_insert_and_a_key_change_as_update_does(
+    store: Store, clock: Clock
+) -> None:
+    """update_many changes rows in place, as update() does: on an active chunk and on a sealed
+    one, an insert and a key change raise update's own error, and the chunk keeps its rows."""
+    ids = fill(store, clock)
+    tasks = store.table('task')
+    (late,) = tasks.insert([{'label': 'a', 'status': 'done', 'exit_code': 0}])
+
+    def state(row_id: Any) -> str:  # the state of the chunk that holds the row
+        for ref in tasks.plan(Col('id') == row_id):
+            with ref as conn:
+                if conn.execute('SELECT 1 FROM task WHERE id = ?', (row_id.bytes,)).fetchone():
+                    return ref.state
+        raise KeyError(row_id)
+
+    assert (state(ids[0]), state(late)) == ('sealed', 'active')
+    moved = new_id(clock())
+    statements = {
+        'key': ('UPDATE task SET id = ? WHERE id = ?', lambda row: (moved.bytes, row)),
+        'insert': (
+            'INSERT INTO task SELECT ?, label, status, exit_code FROM task WHERE id = ?',
+            lambda row: (moved.bytes, row),
+        ),
+    }
+    before = sorted(tasks.plan().query('SELECT id FROM task WHERE {where}'))
+    for row_id in (ids[0], late):  # a sealed chunk's row, the active chunk's row
+        for sql, params in statements.values():
+            with pytest.raises(HyperError) as by_update, tasks.update(row_id) as conn:
+                conn.execute(sql, params(row_id.bytes))
+            with pytest.raises(HyperError) as by_many:
+                for conn, hits in tasks.update_many([row_id]):
+                    conn.execute(sql, params(hits[0]))
+            assert str(by_many.value) == str(by_update.value)
+            assert 'cannot insert rows or change a key' in str(by_many.value)
+    assert sorted(tasks.plan().query('SELECT id FROM task WHERE {where}')) == before
 
 
 def test_ordinary_tables_are_plain(store: Store) -> None:

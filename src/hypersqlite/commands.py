@@ -468,7 +468,11 @@ class DbRebuild(Application, Database):
             (name,) = hyper_tables(self.store, (name,))
         elif name.startswith('_') or not (self.database_path / name).is_dir():
             raise Failure(f'not hyper tables: {name}', ExitStatus.USAGE)
-        print(f'{name}: registered {len(self.store.rebuild_index(name))} chunks')
+        try:
+            found = self.store.rebuild_index(name)
+        except KeyError:  # a folder that holds no chunk of that name
+            raise Failure(f'not hyper tables: {name}', ExitStatus.USAGE) from None
+        print(f'{name}: registered {len(found)} chunks')
 
 
 class DbChunks(Application, Database):

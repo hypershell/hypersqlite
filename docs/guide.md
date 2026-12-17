@@ -267,6 +267,16 @@ checked when `into` is called. Without it, aggregate rows are dicts.
 and the chunks kept; for a split, why, how many chunks each part reads, and the DuckDB
 partials.
 
+**While others write.** A read asks `index.db` which chunks to read in one read transaction, so
+what other processes seal, rotate or write meanwhile cannot make it repeat a row or miss one.
+Newest N without a map reads `index.db` a page at a time as it goes, and holds that transaction
+until it stops: a seal that raises the reach of chunks it has not yet read (where key ranges
+overlap) changes nothing it sees. Each chunk's rows are read as the chunk stands when the read
+reaches it, so a row another process changes during the read comes back as it was or as it is.
+A chunk made after the read began is not read, and one dropped during it gives no rows. The cost:
+`index.db` cannot be checkpointed past a read's snapshot, so a checkpoint waits for the walk and
+the write-ahead log grows until the read ends.
+
 Each thread keeps at most `connections` read connections to chunk files (64 by default), the
 least recently used closed first, and they close when the thread ends. A query holds them for
 the first `connections` chunks it reads and opens the rest for one read each, so a query over
@@ -430,8 +440,20 @@ db.close()
 `head` is a copy of what the map answers, kept for listings: `current` reads `index.db` alone,
 and the versions it names are then read by key in one query, which the key's bounds prune to the
 chunks that hold them. (`isin` on the key, not on `artifact`: a list read through the map gives
-every version of each thing, not the latest of each.) The latest version by the map is the
-truth. `save` writes the version and then the pointer. They are in two files, and
+every version of each thing, not the latest of each.) One read takes up to 16,381 keys (497 where
+SQLite binds 999 values in a statement: [reference](reference.md#conditions)), and SQLite takes
+time to plan a long list, growing with its square: 0.02 s for 1,000 keys, 4.6 s for 16,000. A
+longer listing, or a faster one, reads in parts:
+
+```python
+keys = [art.head for art in current if art.head]
+heads = []
+for start in range(0, len(keys), 1_000):
+    heads += db.all(Version.where(Version.id.isin(keys[start : start + 1_000])))
+```
+
+It holds the same versions as one read, in key order within each part. The latest version by
+the map is the truth. `save` writes the version and then the pointer. They are in two files, and
 `db.transaction()` does not cover a hyper table, so a crash between them leaves a version the
 pointer does not name; `repair` compares `head` with the map's answer and moves it. Run it over
 what a writer was saving when it stopped, or over every `Artifact` after a crash.
@@ -575,6 +597,22 @@ process at a time does it. Run it from a timer, or the `db maintain` command fro
 One host: many processes may share a store, with many readers and one writer at a time per
 chunk, on a local filesystem.
 
+**After a lost `index.db`.** Each chunk records its table, its state, its bounds and the table's
+registration, so the hyper tables come back from their folders; the ordinary tables lived in
+`index.db` alone, and come back only from a backup. A store opened with its models where
+`index.db` is gone refuses, before it registers anything, for each hyper table whose folder holds
+chunks with rows: registered afresh, the table would hold none of them. Run `db rebuild TABLE`
+for each hyper table first (it opens the store without the models), or in Python:
+
+```python
+with Store('data/site') as bare:  # no models
+    for table in ('task',):
+        bare.engine.rebuild_index(table)
+```
+
+Then open the store as before. Each restored table's chunks have new versions, so the next backup
+copies every sealed chunk once, and its maps start again from their next pass.
+
 ## Backup and restore
 
 A backup copies a store to a second place, a directory or a bucket on an S3-compatible store,
@@ -619,8 +657,8 @@ old store holds anything in it. It checks every table, and only then does the st
 `index.db` last. Until then there is no store at that path, and a restore that fails leaves the
 folder as it found it. A restore killed after it moved the table folders into place, before
 `index.db`, leaves those folders and no store: the next restore refuses, naming what the folder
-holds, and so does a store opened there. Move the folders aside (the backup still holds them)
-and restore again.
+holds, and so does a store opened there. Move what the folder holds aside (the backup still
+holds the tables) and restore again.
 
 **The commands and settings.** `DatabaseCommand` has `backup`, `backups`, `verify`, `restore`
 and `probe`, which read the `backup` settings:

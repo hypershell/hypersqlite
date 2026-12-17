@@ -100,6 +100,9 @@ def test_db_rebuild_restores_a_table_after_a_lost_index_db(
         (tmp_path / 'site' / name).unlink(missing_ok=True)
     capsys.readouterr()
     assert App.main(['db', 'rebuild', 'nothing'], environ=site) == 2
+    (tmp_path / 'site' / 'notes').mkdir()  # a folder that holds no chunk of that name
+    assert App.main(['db', 'rebuild', 'notes'], environ=site) == 2
+    assert 'not hyper tables: notes' in capsys.readouterr().err
     assert App.main(['db', 'rebuild', 'task'], environ=site) == 0
     assert 'task: registered 2 chunks' in capsys.readouterr().out
     with Store(tmp_path / 'site', clock=clock) as store:

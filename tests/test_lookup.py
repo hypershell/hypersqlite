@@ -140,12 +140,14 @@ def test_walk_reads_live_chunks_then_sealed_by_reach(site: Site, many: list[list
 
 def test_walk_stops_reading_when_its_reader_stops(site: Site, many: list[list[bytes]]) -> None:
     statements: list[str] = []
-    site.index.set_trace_callback(statements.append)
+    list(site.walk('events'))  # a walk reads on a connection of its own, kept for the next
+    (reader,) = site._local.walkers
+    reader.conn.set_trace_callback(statements.append)
     try:
         walk = site.walk('events')
         [next(walk) for _ in range(3)]
         walk.close()
     finally:
-        site.index.set_trace_callback(None)
+        reader.conn.set_trace_callback(None)
     pages = [sql for sql in statements if 'ORDER BY reach DESC' in sql]
     assert len(pages) == 1  # the first page of eight; the other 33 sealed chunks never read

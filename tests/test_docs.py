@@ -23,7 +23,7 @@ def test_guide_head_pointer_example_runs(tmp_path: Path, monkeypatch) -> None:
     text = GUIDE.read_text()
     section = text[text.index('## What is current: a head pointer') :]
     section = section[: section.index('\n## ', 1)]
-    code, latest = re.findall(r'```python\n(.*?)```', section, re.S)
+    code, parts, latest = re.findall(r'```python\n(.*?)```', section, re.S)
     monkeypatch.chdir(tmp_path)
     found: dict = {}
     exec(compile(code, str(GUIDE), 'exec'), found)  # noqa: S102 - our own guide
@@ -40,6 +40,11 @@ def test_guide_head_pointer_example_runs(tmp_path: Path, monkeypatch) -> None:
         lost = db.insert(Version(artifact=page.id, parent=page.head, body=b'no pointer yet'))
         found['repair'](db, page)
         assert db.get(found['Artifact'], page.locator).head == lost.id
+        current = db.all(found['Artifact'].where())
+        one = db.all(Version.where(Version.id.isin([art.head for art in current])))
+        read = {'db': db, 'Version': Version, 'current': current}
+        exec(compile(parts, str(GUIDE), 'exec'), read)  # noqa: S102 - a listing in parts
+        assert read['heads'] == one == [lost]
         listed = {'db': db, 'Version': Version, 'ids': [page.id]}
         exec(compile(latest, str(GUIDE), 'exec'), listed)  # noqa: S102 - the list read
         assert listed['latest'] == {page.id: lost}

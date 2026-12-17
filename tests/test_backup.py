@@ -714,9 +714,15 @@ def test_a_restore_that_did_not_finish_is_named(
     assert 'it holds task/' in str(raised.value) and 'restore again' in str(raised.value)
     with pytest.raises(HyperError, match='a restore did not finish'):
         opened(half, world)
+    assert not (half / 'index.db').exists()  # the refused open made nothing
+    with Store(half):  # a store opened with no models makes an index.db
+        pass
+    with pytest.raises(BackupError, match='did not finish') as raised:
+        restore(target, half)
+    assert 'index.db' in str(raised.value) and 'restore again' in str(raised.value)
     aside = tmp_path / 'aside'
     aside.mkdir()
-    for path in half.iterdir():
+    for path in half.iterdir():  # what the message says: move what it holds aside
         if not path.name.startswith('.restore-'):
             shutil.move(path, aside / path.name)
     restore(target, half)

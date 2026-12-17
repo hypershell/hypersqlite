@@ -95,10 +95,12 @@ map when its model loses it ([guide](guide.md#versions-under-a-stable-id-mapped)
 
 **The longest list.** SQLite binds a limited number of values in one statement: 32,766 from
 version 3.32, 999 before. A read binds each value of a list once on the rows, and on the key or a
-`Stat` column twice more, to search `index.db` by each chunk's bounds. So one read takes a list of
-up to 32,766 values on another column, and up to 16,381 on the key or a `Stat` column (497 where
-SQLite binds 999); a longer one raises `sqlite3.OperationalError` ("too many SQL variables"),
-with a map or without. Read a longer list in parts
+`Stat` column twice more, to search `index.db` by each chunk's bounds. So a read with no other
+condition takes a list of up to 32,766 values on another column, and up to 16,381 on the key or a
+`Stat` column (497 where SQLite binds 999); a longer one raises `sqlite3.OperationalError` ("too
+many SQL variables"), with a map or without. Whatever else the read binds counts too: another
+condition, a page's cursor or a store's scope leaves room for a list a little shorter. A read
+that goes to DuckDB binds the list there and takes a longer one. Read a longer list in parts
 ([guide](guide.md#what-is-current-a-head-pointer-and-a-parent-column)). SQLite's time to plan
 that search grows with the square of the list: about 0.02 s for 1,000 values on the key and
 4.6 s for 16,000 on a laptop, so parts of a few thousand read sooner.

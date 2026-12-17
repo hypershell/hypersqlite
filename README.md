@@ -78,6 +78,7 @@ Server (`hypersqlite[server]`).
   script.
 - [interfaces/][interfaces] holds the interface proposals and prototypes that preceded the
   library, kept as the record of the choice.
+- [docs/later.md][later] lists possible later features, unscheduled.
 - [CHANGELOG.md][changelog] lists what each release holds.
 
 [guide]: https://github.com/hypershell/hypersqlite/blob/main/docs/guide.md
@@ -90,6 +91,7 @@ Server (`hypersqlite[server]`).
 [examples]: https://github.com/hypershell/hypersqlite/tree/main/examples
 [experiments]: https://github.com/hypershell/hypersqlite/tree/main/experiments
 [interfaces]: https://github.com/hypershell/hypersqlite/tree/main/interfaces
+[later]: https://github.com/hypershell/hypersqlite/blob/main/docs/later.md
 [changelog]: https://github.com/hypershell/hypersqlite/blob/main/CHANGELOG.md
 
 ## Requirements

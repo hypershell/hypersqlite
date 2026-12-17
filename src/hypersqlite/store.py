@@ -51,6 +51,7 @@ from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import And, Pred, row_sql
 from hypersqlite.query import Query
 from hypersqlite.scope import columns, equalities, holds
+from hypersqlite.site import INDEX, unregistered, unregistered_error
 
 if TYPE_CHECKING:
     from hypersqlite.aio import Store as AsyncStore
@@ -148,7 +149,15 @@ class Store:
         A hyper model's table that index.db does not register, whose folder holds chunks with
         rows (index.db was lost, or a restore did not finish), raises HyperError before any table
         is created: registered afresh, it would hold none of them. `db rebuild` restores it.
+        Where there is no index.db yet, that is checked before one is made, so a refused open
+        leaves nothing behind.
         """
+        site = Path(path)
+        if not (site / INDEX).exists():
+            for model in models:
+                info = info_of(model)
+                if info.hyper and (found := unregistered(site, info.table)) is not None:
+                    raise unregistered_error(info.table, found)
         self.engine = tables.Store(
             path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode
         )

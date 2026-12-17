@@ -23,6 +23,8 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   among its values. A condition holding more than 10,000 values in all reads without it, as
   does `|` of equalities (write `isin`). Of two items the map could take, it takes the one
   with fewer values.
+- **Possible later features** (`docs/later.md`): compaction, a store rewritten to its settings
+  through backup and restore, recorded as an unscheduled idea.
 - **The guide: what is current.** A section shows a head pointer on the application's own
   table and a `parent` column on each version: a listing of what is current from `index.db`
   alone, a conflict between two writers found when read, a writer that refuses one, and the
@@ -64,6 +66,15 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Fixed
 
+- **`newest(n)` without a map could repeat a row or miss one** while another connection wrote:
+  a chunk sealed during the read came up twice; one a write cycle opened during it, or one whose
+  reach a seal raised (where key ranges overlap), was not read at all. The walk now reads
+  `index.db` in one read transaction, on a connection of its own, until it stops; the guide
+  says what a read promises while others write, and what it costs. `0.1.0a1` has the fault.
+- **`update_many` did not refuse an insert or a key change,** as `update` did and the engine
+  guide said it would; a key moved during a read could be missed by `newest(n)`. It now raises
+  `update`'s `HyperError`, at the statement, on an active chunk and on a sealed one; so does
+  `update`, which raised it at the end of its context. `0.1.0a1` has the fault.
 - **A process killed while it made a chunk, after the link,** left the hidden name as a second
   name of the chunk's file, holding its rows, and nothing removed it. `gc` removes it with the
   chunk's file, and `check(repair=True)` at once; either only when it is the same file as the
@@ -71,19 +82,25 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 - **Making a chunk on a filesystem that refuses to sync a folder** failed. A chunk's folder is
   now synced as a backup's is, where the filesystem allows it.
 - **A restore killed before `index.db` was in place** left table folders that the next restore
-  refused only as "not empty". It now names what the folder holds and what to do.
+  refused only as "not empty". It now names what the folder holds and what to do, also after
+  a store opened there with no models made an `index.db`.
 - **A store opened with its models after `index.db` was lost** registered each hyper table
   afresh, and `rebuild_index` then left every old chunk out as another registration's: the rows
   stayed on disk but out of the store. Opening now refuses, before anything is registered, when
   a hyper table's folder holds chunks with rows that `index.db` does not register, and the error
-  names `db rebuild`. `db rebuild` opens the store without the application's models and restores
+  names `db rebuild`. Where there is no `index.db`, it refuses before making one, so it leaves
+  nothing behind. A `make_hyper` killed while it copied a table's rows leaves a chunk whose rows
+  `index.db` still holds; that loses nothing, and `make_hyper` again goes ahead, as in
+  `0.1.0a1`, which has the fault this entry fixes but not this refusal.
+  `db rebuild` opens the store without the application's models and restores
   such a table from its folder; `Store.rebuild_index(name)` on the tables layer does the same.
+  The guide says what to do after a lost `index.db`.
 - **A list of about 1,000 values or more on the key or a `Stat` column** raised
   `Expression tree is too large`: the search of `index.db` by bounds joined the values in one
   chain of ORs, as deep as the list. Any list, and any long run of `|` or `&`, is now joined as a
   tree of short chains, the same condition no more than about 140 deep, so any list SQLite binds
   reads (16,381 values on the key or a `Stat` column, 32,766 on another). The reference gives the
-  longest list one read takes.
+  longest list one read takes, and the guide's listing by `head` reads a longer one in parts.
 - **A read could fail with `no such table`** while another connection made a new chunk's file:
   the file existed before its table did. A new chunk is now made whole under a hidden name and
   linked to its own name, so a reader sees no file or a whole one (`docs/layout.md`, A chunk).

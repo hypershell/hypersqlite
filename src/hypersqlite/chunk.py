@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from hypersqlite.catalog import HyperInfo, immediate, quote, registration, table_columns
+from hypersqlite.errors import HyperError
 from hypersqlite.ids import register_functions
 
 __all__ = [
@@ -146,6 +147,59 @@ def _create(path: Path, info: HyperInfo, chunk_id: uuid.UUID, busy_timeout: floa
             temp.with_name(temp.name + suffix).unlink(missing_ok=True)
 
 
+GUARD = 'hypersqlite: key refused by the write guard'
+
+
+def update_refused(table: str) -> HyperError:
+    """The error of an update context whose guard refused an insert or a key change."""
+    return HyperError(
+        f'an update context on {table!r} changes rows in place: it cannot insert rows or '
+        f'change a key (insert new rows with the writer, which routes them to the active chunk)'
+    )
+
+
+class ChunkConnection(sqlite3.Connection):
+    """A chunk's write connection. A statement that an update context's write guard refuses
+    (an insert, or a key change) raises that context's HyperError at the statement, wherever
+    the connection is handed out: update(), update_many(). Any other refusal of the guard (a
+    writer's id outside its window) stays sqlite3.IntegrityError, for the writer to name."""
+
+    table = ''
+
+    def _refused(self, error: sqlite3.IntegrityError) -> HyperError | None:
+        if GUARD not in str(error):
+            return None
+        try:
+            row = super().execute('SELECT armed, refuse FROM temp._hsq_guard').fetchone()
+        except sqlite3.Error:
+            return None
+        return update_refused(self.table) if row is not None and row[0] and row[1] else None
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        try:
+            return super().execute(sql, parameters)
+        except sqlite3.IntegrityError as error:
+            if (found := self._refused(error)) is not None:
+                raise found from error
+            raise
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        try:
+            return super().executemany(sql, parameters)
+        except sqlite3.IntegrityError as error:
+            if (found := self._refused(error)) is not None:
+                raise found from error
+            raise
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        try:
+            return super().executescript(sql_script)
+        except sqlite3.IntegrityError as error:
+            if (found := self._refused(error)) is not None:
+                raise found from error
+            raise
+
+
 def open_chunk(
     path: Path, info: HyperInfo, chunk_id: uuid.UUID, *, busy_timeout: float = 30.0
 ) -> sqlite3.Connection:
@@ -161,8 +215,13 @@ def open_chunk(
             if error.errno not in _NO_LINKS:  # no hard links here: made in place, below
                 raise
     conn = sqlite3.connect(
-        str(path), timeout=busy_timeout, isolation_level=None, check_same_thread=False
+        str(path),
+        timeout=busy_timeout,
+        isolation_level=None,
+        check_same_thread=False,
+        factory=ChunkConnection,
     )
+    conn.table = info.name
     conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')
     if conn.execute('PRAGMA page_count').fetchone()[0] == 0:
         # Only takes effect before any table. On an existing file the pragma writes the

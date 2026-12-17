@@ -28,6 +28,8 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   table and a `parent` column on each version: a listing of what is current from `index.db`
   alone, a conflict between two writers found when read, a writer that refuses one, and the
   repair after a crash between a version and its pointer. Its example runs in the suite.
+- **E34:** the latest version of each of many things, one lookup at a time or one list read,
+  through 1, 16 and 64 map chunks and with maps off.
 - **E29 to E33:** a lookup through a map against the read without it, backups of a mapped table,
   the pass after a seal, what a map grows by, and what it holds after `rebuild_index`.
 - **Backup and restore** (`hypersqlite.backup`). `db.backup(target)` copies a store to a

@@ -340,7 +340,9 @@ newest N of it stops after a few chunks; through the map, it first takes every p
 from the map chunk that names its newest chunk, so the larger that map chunk, the slower (E29:
 the latest five of a value in each of 100,000 chunks, 0.7 ms without the map, 62 ms through one
 map chunk, 2 ms through 64). Map such a column only if most of its values are written rarely, or
-read it with `db.maps = False`.
+read it with `db.maps = False`. A list (`isin`) asks each map chunk once for all its values, so
+it costs about what one lookup costs in map chunks, plus the data chunks its values are in
+([below](#what-is-current-a-head-pointer-and-a-parent-column), E34).
 
 `Store(path, ..., maps=False)`, or `db.maps = False` on an open store, reads every query without
 the maps (maintenance still keeps them): the same rows, read the way they would be without them.
@@ -450,6 +452,24 @@ What each costs: `head` is one more write to `index.db` for every version, under
 where a version alone writes only to the table's active chunk; `parent` is one more column. Use
 neither when the application asks only for the latest version of one thing, or its history, at a
 time: the map alone gives those.
+
+Without a `head`, the latest version of each of many things is one list read through the map,
+keeping the newest of each:
+
+```python
+latest = {}
+for version in db.all(Version.where(Version.artifact.isin(ids))):
+    if version.artifact not in latest or version.id > latest[version.artifact].id:
+        latest[version.artifact] = version
+```
+
+It asks each map chunk once, where a lookup at a time asks them all again for each thing, and it
+reads every version of each listed thing, so it suits things with few versions. For the latest
+version of each of 1,000 things written once or twice, long ago: 136 to 199 ms as one list
+through 1 to 64 map chunks, against 0.3 s, 0.5 s and 19 s a lookup at a time through 1, 16 and
+64; for 10 things, 1.3 to 18 ms against 3.6 to 186 ms; the same at 1,000 chunks and 100,000
+(E34). With maps off, the list read reads every chunk once, and a lookup at a time reads back
+through them for each thing.
 
 ## Scoped stores
 

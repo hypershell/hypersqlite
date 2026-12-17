@@ -18,7 +18,7 @@ the library's chunk URI and SQL functions); E4, E6 and E12 measure the library i
 (not the API) and the `orm` dependency group (`uv sync --group orm`). Shared helpers (scratch space, DuckDB connections that never install or autoload,
 the task-chunk fixture, timing, result writing) live in `_common.py`. E26–E28 probe a chunk map
 for lookups by a stable id in an append-only store of versions: they use the prototype in
-`chunk_map.py` (not the API), built on the library. E29–E33 measure the map the library builds
+`chunk_map.py` (not the API), built on the library. E29–E34 measure the map the library builds
 for a `Mapped` column; their shared store and helpers are in `_maps.py`. Large fixtures are built
 once under `$HYPERSQLITE_SCRATCH/fixtures/` and reused; delete that directory to rebuild them.
 `HYPERSQLITE_STORAGE` sets the disk description printed in each result's environment table.
@@ -59,5 +59,6 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e31_map_pass.py` | The pass after a seal for chunks of 100,000 versions: listing, writing the pairs (synced), marking, and the locks each holds; and what the sync costs | `E31_ROWS`, `E31_CHUNKS`, `E31_BODY`, `E31_SHAPES` |
 | `e32_map_growth.py` | What does a map grow by when rows change in sealed chunks, and what would a pass that skipped pairs already held save? | `E32_CHUNKS`, `E32_ROWS`, `E32_ROUNDS`, `E32_TOUCH`, `E32_EDITS`, `E32_SHAPES` |
 | `e33_map_rebuild.py` | What does a map hold after `rebuild_index` and after a lost `index.db`, what does a lookup read before the next pass, and what does that pass write again? | `E33_CHUNKS`, `E33_MAPS`, `E33_LOST` |
+| `e34_map_lists.py` | For the latest version of each of many things, what does one list read through the map save over a lookup at a time, and what do both cost with maps off? | `E34_CHECKPOINTS`, `E34_MAPS`, `E34_COUNTS`, `E34_OFF_BUDGET` |
 
 `e3_uuid_order.py` is also a property test: `.venv/bin/pytest experiments/e3_uuid_order.py`.

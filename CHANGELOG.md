@@ -54,6 +54,8 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Changed
 
+- `maintain()` and `check()` name a map by its table and column, `task (map of thing)`, as the
+  `db` commands do, never by the name of the map's own table.
 - `gc` deletes nothing while a backup of the store runs.
 - `index.db` gains a `_backup` table for the backup this store made, or was restored from,
   last. An existing store gets it when it next opens; nothing is needed by hand.
@@ -62,6 +64,14 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Fixed
 
+- **A process killed while it made a chunk, after the link,** left the hidden name as a second
+  name of the chunk's file, holding its rows, and nothing removed it. `gc` removes it with the
+  chunk's file, and `check(repair=True)` at once; either only when it is the same file as the
+  chunk's, never while its maker may still be at work.
+- **Making a chunk on a filesystem that refuses to sync a folder** failed. A chunk's folder is
+  now synced as a backup's is, where the filesystem allows it.
+- **A restore killed before `index.db` was in place** left table folders that the next restore
+  refused only as "not empty". It now names what the folder holds and what to do.
 - **A store opened with its models after `index.db` was lost** registered each hyper table
   afresh, and `rebuild_index` then left every old chunk out as another registration's: the rows
   stayed on disk but out of the store. Opening now refuses, before anything is registered, when

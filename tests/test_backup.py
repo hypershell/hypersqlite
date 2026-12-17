@@ -686,6 +686,45 @@ def test_restore_goes_only_into_an_empty_folder(world: World, tmp_path: Path) ->
         restore(tmp_path / 'nothing', tmp_path / 'y')
 
 
+def test_a_restore_that_did_not_finish_is_named(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restore killed after it moved the table folders into place, before index.db: the next
+    restore says what the folder holds and what to do, a store opened there refuses, and once
+    the folders are moved aside a restore goes in as before."""
+    import shutil
+
+    from hypersqlite.errors import HyperError
+
+    target = tmp_path / 'target'
+    assert world.db.backup(target) is not None
+    half = tmp_path / 'half'
+
+    def killed(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt  # stands in for a kill: below, nothing is cleaned up
+
+    with monkeypatch.context() as patched:
+        patched.setattr(backup_module.os, 'link', killed)
+        patched.setattr(backup_module.shutil, 'rmtree', lambda *args, **kwargs: None)
+        with pytest.raises(KeyboardInterrupt):
+            restore(target, half)
+    assert (half / 'task').is_dir() and not (half / 'index.db').exists()
+    with pytest.raises(BackupError, match='did not finish') as raised:
+        restore(target, half)
+    assert 'it holds task/' in str(raised.value) and 'restore again' in str(raised.value)
+    with pytest.raises(HyperError, match='a restore did not finish'):
+        opened(half, world)
+    aside = tmp_path / 'aside'
+    aside.mkdir()
+    for path in half.iterdir():
+        if not path.name.startswith('.restore-'):
+            shutil.move(path, aside / path.name)
+    restore(target, half)
+    with opened(half, world) as db:
+        assert db.all(Task.where()) == world.db.all(Task.where())
+    assert not [p for p in half.iterdir() if p.name.startswith('.restore-')]
+
+
 def test_a_damaged_object_is_caught_and_nothing_appears(world: World, tmp_path: Path) -> None:
     target = tmp_path / 'target'
     report = world.db.backup(target)

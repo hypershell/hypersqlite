@@ -64,6 +64,7 @@ from hypersqlite.chunk import (
     replica_path,
     replica_version,
     seal,
+    second_names,
 )
 from hypersqlite.errors import HyperError, IdRangeError
 from hypersqlite.ids import (
@@ -92,6 +93,7 @@ from hypersqlite.maps import (
     maps_of,
     mark_ddl,
     mark_name,
+    report_name,
 )
 from hypersqlite.predicate import CANDIDATE, Col, Pred, bounds_sql, key_range, prune_sql, row_sql
 from hypersqlite.replica import convert, duckdb_connect, remove_database, snapshot
@@ -438,6 +440,7 @@ class CheckReport:
     unclaimed: list[uuid.UUID] = field(default_factory=list)  # dirty beyond their claims
     missing: list[uuid.UUID] = field(default_factory=list)
     repaired: list[uuid.UUID] = field(default_factory=list)
+    removed: list[Path] = field(default_factory=list)  # second names, under repair (_create)
 
     @property
     def ok(self) -> bool:
@@ -1679,7 +1682,8 @@ class Site:
         Per hyper table: rotate what is due (an idle schedule table never rotates on the
         insert path), seal what grace allows, write the pairs of a table's maps for the chunks
         sealed since (map_due), and warm the replicas columnar_after makes due.
-        Then collect deferred files. Returns what it did per table, plus 'gc'. A step that
+        Then collect deferred files. Returns what it did per table (a map's under its table
+        and column, `task (map of thing)`: `maps.report_name`), plus 'gc'. A step that
         fails (a chunk busy past the timeout, a file gone) is recorded under the table's
         'errors' and the pass goes on; the next pass tries again. The lease is renewed
         between chunks within a step once a fifth of its expiry has passed, and after each
@@ -1703,7 +1707,7 @@ class Site:
                         except (sqlite3.Error, duckdb.Error, OSError, HyperError, KeyError) as e:
                             done[label] = []
                             done.setdefault('errors', []).append(f'{label}: {e}')
-                    report[table] = done
+                    report[report_name(self.index, table)] = done
                     self._beat(force=True)
                 try:
                     report['gc'] = self.gc()
@@ -2026,13 +2030,25 @@ class Site:
             )
         finally:
             self.index.execute('COMMIT')
+        # A second name left on a chunk's file would keep its rows on disk (chunk._create):
+        # found before any file goes, one listing of each folder.
+        chunks: dict[Path, list[str]] = {}
+        for (relative,) in due:
+            if relative.endswith('.db'):
+                path = self.path / relative
+                chunks.setdefault(path.parent, []).append(path.name)
+        seconds: dict[Path, list[Path]] = {}
+        for folder, names in chunks.items():
+            for hidden in second_names(folder, names):
+                seconds.setdefault(folder / hidden.name[1:].rsplit('.', 2)[0], []).append(hidden)
         removed = []
         for (relative,) in due:
             self._beat()
             path = self.path / relative
             self._chunks.discard(path)
-            for suffix in ('', '-wal', '-shm'):
-                Path(f'{path}{suffix}').unlink(missing_ok=True)
+            for found in (*seconds.get(path, ()), path):
+                for suffix in ('', '-wal', '-shm'):
+                    Path(f'{found}{suffix}').unlink(missing_ok=True)
             with immediate(self.index):
                 self.index.execute('DELETE FROM "_deferred" WHERE path = ?', (relative,))
             removed.append(path)
@@ -2111,6 +2127,10 @@ class Site:
         }
         deferred = {row[0] for row in self.index.execute('SELECT path FROM "_deferred"')}
         folder = self.path / table
+        if repair:  # a second name of a chunk's file, left by a maker that died after the link
+            for path in second_names(folder, known_files):
+                path.unlink(missing_ok=True)
+                report.removed.append(path)
         for path in sorted(folder.iterdir()) if folder.exists() else []:
             if path.name.endswith(('-wal', '-shm', '-journal')) or creating(path):
                 continue  # a chunk being made: it appears under its own name when whole

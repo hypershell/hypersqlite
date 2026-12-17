@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -91,3 +93,59 @@ def test_check_leaves_a_chunk_being_made_alone(tmp_path: Path) -> None:
         report = db.engine.site.check('ev')
         assert report.orphans == []
         assert report.ok
+
+
+def test_a_filesystem_that_refuses_to_sync_a_folder_still_makes_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder's sync is passed over where the filesystem refuses it, for a chunk's folder as
+    for a backup's: one rule (chunk.sync_folder)."""
+    real_open, real_fsync = os.open, os.fsync
+
+    def refusing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if flags == os.O_RDONLY and not kwargs and os.path.isdir(path):  # type: ignore[arg-type]
+            raise OSError(errno.EACCES, 'no folders opened here')
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    def refusing_fsync(fd: int) -> None:  # of a folder: a file's is still synced
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, 'no fsync of a folder here')
+        real_fsync(fd)
+
+    for name, patch in (('open', refusing_open), ('fsync', refusing_fsync)):
+        with monkeypatch.context() as patched:
+            patched.setattr(os, name, patch)
+            with Store(tmp_path / name, Ev) as db:
+                db.engine.site.rotate('ev')
+                db.insert(Ev(tag='a', n=1))
+                assert [ev.n for ev in db.all(Ev.where(Ev.tag == 'a'))] == [1]
+                assert db.backup(tmp_path / f'{name}-backups') is not None
+
+
+def test_a_second_name_left_after_the_link_is_removed_where_safe(tmp_path: Path) -> None:
+    """A maker that dies after the link and before it removes the hidden name leaves a second
+    name of the chunk's file, holding its rows. check(repair=True) removes it, and gc removes
+    it with the chunk; a hidden name that is not the chunk's file, whose maker may be at work
+    still, is left alone."""
+    with Store(tmp_path / 'site', Ev) as db:
+        site = db.engine.site
+        db.insert(Ev(tag='a', n=1))
+        (chunk,) = (tmp_path / 'site' / 'ev').glob('*.db')
+        folder = chunk.parent
+        second = folder / f'.{chunk.name}.0a1b2c3d4e5f.creating'
+        os.link(chunk, second)
+        at_work = folder / f'.{chunk.name}.ffeeddccbbaa.creating'
+        at_work.write_bytes(b'')
+        report = site.check('ev')
+        assert report.ok and report.orphans == [] and report.removed == []
+        assert second.exists() and at_work.exists()
+        report = site.check('ev', repair=True)
+        assert report.removed == [second] and not second.exists() and at_work.exists()
+        os.link(chunk, second)  # left again, then the chunk is dropped
+        site.rotate('ev')
+        db.maintain()
+        site.drop_before('ev', datetime.now(UTC) + timedelta(hours=1))
+        site.gc()
+        assert not chunk.exists() and not second.exists()
+        assert at_work.exists()  # not the chunk's file: it holds no rows (layout.md)
+        assert [ev.n for ev in db.all(Ev.where(Ev.n >= 0))] == []

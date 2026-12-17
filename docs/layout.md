@@ -72,11 +72,16 @@ A chunk is an ordinary SQLite database in WAL mode with `auto_vacuum = INCREMENT
 
 A new chunk's file is made whole under a hidden name in the table's folder
 (`.{uuid}.db.{random}.creating`), with its table, indexes and `_meta`, then linked to its own
-name. A reader sees no file, which reads as an empty chunk, or a whole one, never a file without
+name, and the folder synced where the filesystem allows it (the rule for every folder the library
+syncs). A reader sees no file, which reads as an empty chunk, or a whole one, never a file without
 its table. If two processes make the same chunk, the first link wins and the other uses that
 file. On a filesystem without hard links the file is made in place, and a reader may still meet
-it before its table. `check` does not count a file being made as an orphan; one left by a process that died while making it
-holds no rows and may be deleted.
+it before its table. `check` does not count a file being made as an orphan. One left by a
+process that died before the link holds no rows and may be deleted. One left by a process that
+died after the link, before it removed the hidden name, is a second name of the chunk's file and
+holds its rows: `check(repair=True)` removes it, and `gc` removes it with the chunk's file. Each
+removes a hidden name only when it is the same file as the chunk's, so never while its maker may
+still be at work.
 
 ## A map
 

@@ -192,7 +192,7 @@ keeps: the same rows, in the same order. `db.maps` is the same switch on an open
 | `db.aio` | the same store, awaitable (`hypersqlite.aio.Store`) |
 | `db.as_role(name, who)` | a `RoleStore`: the store as role `name` sees it for identity `who` ([server.md](server.md)); ScopeError for an unknown role |
 | `db.members` | the membership table: `add(iss, sub, role)`, `drop(iss, sub, role=None)`, `of(iss, sub)`, `all()` |
-| `db.maintain(keep_lease=False)` | one maintenance pass (None: another process holds the lease) |
+| `db.maintain(keep_lease=False)` | one maintenance pass (None: another process holds the lease): what it did, by table, with a map named by its table and column, `'task (map of thing)'`, as `db maintain` and `db check` name it |
 | `db.backup(target, *, replicas=True)` | one backup to a directory (by its path) or a `hypersqlite.backup.Target`: a `BackupReport`, or None while another backup runs; a scoped store raises ScopeError ([guide](guide.md#backup-and-restore), [engine reference](engine-reference.md#backup-hypersqlitebackup)) |
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |

@@ -13,7 +13,7 @@ import threading
 import uuid
 import weakref
 from collections import Counter, OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,8 @@ __all__ = [
     'chunk_uri',
     'open_chunk',
     'creating',
+    'second_names',
+    'sync_folder',
     'ensure_schema',
     'live_size',
     'compute_bounds',
@@ -72,6 +74,45 @@ def chunk_uri(path: Path, mode: str = 'ro') -> str:
 CREATING = '.creating'  # the suffix of a chunk file being made (see _create)
 
 
+def sync_folder(folder: Path) -> None:
+    """Flush a folder's entries to disk, where the platform allows it: a filesystem that
+    refuses to open a folder, or to sync one, is passed over. One rule for every folder the
+    library syncs: a chunk's, a backup's, a restored table's."""
+    try:
+        handle = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(handle)
+    except OSError:
+        pass
+    finally:
+        os.close(handle)
+
+
+def second_names(folder: Path, names: Iterable[str]) -> list[Path]:
+    """Hidden names (`_create`) in a folder that are a second name of one of these chunk files:
+    left by a process that died after the link and before it removed the hidden name. Only the
+    same file counts, so a hidden name whose maker may still be at work, before its link, is
+    never among them; a chunk's file is never replaced by another, so it stays that file."""
+    wanted = set(names)
+    found = []
+    try:
+        entries = [entry for entry in os.scandir(folder) if creating(Path(entry.path))]
+    except FileNotFoundError, NotADirectoryError:
+        return []
+    for entry in entries:
+        own = entry.name[1:].rsplit('.', 2)[0]  # .{name}.{random}.creating -> {name}
+        if own not in wanted:
+            continue
+        try:
+            if os.path.samefile(entry.path, folder / own):
+                found.append(Path(entry.path))
+        except OSError:
+            continue
+    return found
+
+
 def creating(path: Path) -> bool:
     """Whether a file in a table's folder is a chunk being made (see _create)."""
     return path.name.startswith('.') and path.name.endswith(CREATING)
@@ -99,11 +140,7 @@ def _create(path: Path, info: HyperInfo, chunk_id: uuid.UUID, busy_timeout: floa
             os.link(temp, path)
         except FileExistsError:
             return
-        folder = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(folder)  # the name lasts as long as the rows committed to it
-        finally:
-            os.close(folder)
+        sync_folder(path.parent)  # the name lasts as long as the rows committed to it
     finally:
         for suffix in ('', '-wal', '-shm'):
             temp.with_name(temp.name + suffix).unlink(missing_ok=True)

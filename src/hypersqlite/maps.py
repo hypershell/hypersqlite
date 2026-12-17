@@ -77,6 +77,7 @@ __all__ = [
     'map_due',
     'longest',
     'deepest',
+    'report_name',
     'walk',
     'chunks',
 ]
@@ -159,6 +160,13 @@ def map_of(index: sqlite3.Connection, name: str) -> MapInfo | None:
     """A map by its table's name, or None if that is not a map."""
     row = index.execute('SELECT map, tbl, col, mark FROM "_map" WHERE map = ?', (name,)).fetchone()
     return None if row is None else MapInfo(*row)
+
+
+def report_name(index: sqlite3.Connection, name: str) -> str:
+    """A hyper table's name as reports give it: a map's as its table and column,
+    `task (map of thing)`, never by the name of its own table; any other table's as is."""
+    found = map_of(index, name)
+    return name if found is None else f'{found.table} (map of {found.column})'
 
 
 # ---------------------------------------------------------------- the pass

@@ -617,7 +617,10 @@ volume holding only `lost+found`. It downloads into a hidden folder inside it, c
 object against the backup's manifest, and makes the store the library's own: no process of the
 old store holds anything in it. It checks every table, and only then does the store appear,
 `index.db` last. Until then there is no store at that path, and a restore that fails leaves the
-folder as it found it.
+folder as it found it. A restore killed after it moved the table folders into place, before
+`index.db`, leaves those folders and no store: the next restore refuses, naming what the folder
+holds, and so does a store opened there. Move the folders aside (the backup still holds them)
+and restore again.
 
 **The commands and settings.** `DatabaseCommand` has `backup`, `backups`, `verify`, `restore`
 and `probe`, which read the `backup` settings:

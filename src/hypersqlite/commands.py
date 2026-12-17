@@ -264,6 +264,8 @@ class DbCheck(Application, Database):
             ]
             if report.repaired:
                 print(f'{name}: repaired {len(report.repaired)} chunks')
+            for path in report.removed:
+                print(f'{name}: removed {path.name}, a second name of a chunk')
             for line in problems:
                 print(f'{name}: {line}')
             if not problems:
@@ -298,14 +300,13 @@ class DbMaintain(Application, Database):
             if report is None and not self.loop:
                 print('another process holds the maintenance lease')
                 return ExitStatus.TEMPORARY
-            labels = {m.map: f'{m.table} (map of {m.column})' for m in self.store.site.maps()}
             for name, done in (report or {}).items():
                 if name == 'gc':
                     print(f'collected {len(done)} files')
                 else:
                     mapped = f', mapped {len(done["mapped"])}' if 'mapped' in done else ''
                     print(
-                        f'{labels.get(name, name)}: rotated {int(done["rotated"])}, '
+                        f'{name}: rotated {int(done["rotated"])}, '
                         f'sealed {len(done["sealed"])}{mapped}, warmed {len(done["warmed"])}'
                     )
             if not self.loop:

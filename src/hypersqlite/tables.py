@@ -38,7 +38,7 @@ from hypersqlite.chunk import chunk_uri
 from hypersqlite.duck import DuckSession
 from hypersqlite.errors import PlanMismatchError
 from hypersqlite.ids import as_blob, as_uuid
-from hypersqlite.maps import MAP_PREFIX
+from hypersqlite.maps import MAP_PREFIX, report_name
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
 from hypersqlite.site import CheckReport, DropReport, Site
 from hypersqlite.site import Plan as EnginePlan
@@ -838,8 +838,12 @@ class Store:
         return run_backup(self.site, target, replicas=replicas)
 
     def check(self, *, repair: bool = False) -> dict[str, CheckReport]:
-        """check() for every hyper table."""
-        return {name: self.site.check(name, repair=repair) for name in self.site.hyper_tables()}
+        """check() for every hyper table, a map's under its table and column
+        (`task (map of thing)`), as maintain() reports it."""
+        return {
+            report_name(self.site.index, name): self.site.check(name, repair=repair)
+            for name in self.site.hyper_tables()
+        }
 
     def info(self) -> list[dict[str, Any]]:
         """info() for every table."""

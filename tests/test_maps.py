@@ -376,6 +376,175 @@ def test_seals_writes_and_passes_while_another_thread_reads(tmp_path: Path) -> N
     assert counts['reads'] > 0 and counts['seals'] > 0 and counts['passes'] > 0
 
 
+READER = """
+import json, sys, uuid
+from pathlib import Path
+from hypersqlite import Col, Hyper, Mapped, Store
+
+
+class Version(Hyper, rotate='* * * * *', grace='1h'):
+    thing: Mapped[uuid.UUID | None]
+    body: Col[bytes]
+
+
+path, truth, stop = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text()), Path(sys.argv[3])
+counts = {'reads': 0, 'through': 0, 'differ': 0, 'map_wrong': 0, 'off_wrong': 0}
+with Store(path, Version) as db:
+    while not stop.exists():
+        for text, wanted in truth.items():
+            where = Version.where(Version.thing == uuid.UUID(text))
+            queries = (where.newest(1), where.newest(5), where, where.limit(3))
+            for query, want in zip(queries, wanted):
+                db.maps = False
+                off = [str(v.id) for v in db.all(query)]
+                db.maps = True
+                on = [str(v.id) for v in db.all(query)]
+                counts['reads'] += 1
+                counts['through'] += 'through the map' in db.explain(query)
+                counts['differ'] += on != off
+                counts['map_wrong'] += on != want
+                counts['off_wrong'] += off != want
+print(json.dumps(counts))
+"""
+
+
+def test_a_reader_in_another_process_while_passes_run(tmp_path: Path) -> None:
+    """Another process reads through the map, and compares each answer with the map off and with
+    the rows, which no write here changes, while this one seals, writes (a cycle that changes
+    no row), runs the passes and rotates the map. Every read through the map gives the rows.
+
+    The read without the map is counted, not asserted: newest N without a map walks index.db in
+    separate reads, so a chunk sealed between two of them can be read twice, and one a write
+    makes dirty between them can be missed (test_newest_without_a_map_while_another_writes)."""
+    import json
+    import subprocess
+    import sys
+
+    world = World(tmp_path / 'site', chunks=24, seed='process')
+    world.grow(24)
+    path, clock = world.path, world.clock
+    truth = {}
+    for thing in world.sample()[:8]:
+        where = Version.where(Version.thing == thing)
+        queries = (where.newest(1), where.newest(5), where, where.limit(3))
+        truth[str(thing)] = [[str(v.id) for v in world.db.all(q)] for q in queries]
+    world.db.close()
+    (tmp_path / 'truth.json').write_text(json.dumps(truth))
+    stop = tmp_path / 'stop'
+    script = tmp_path / 'reader.py'
+    script.write_text(READER)
+    child = subprocess.Popen(
+        [sys.executable, str(script), str(path), str(tmp_path / 'truth.json'), str(stop)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    counts = {'seals': 0, 'cycles': 0, 'passes': 0}
+    try:
+        with Store(path, Version, clock=clock) as wdb:
+            site = wdb.engine.site
+            rng = random.Random(5)
+            closing = [
+                r[0]
+                for r in site.index.execute(
+                    "SELECT id FROM version WHERE state = 'closing' ORDER BY id"
+                )
+            ]
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and child.poll() is None:
+                if closing:
+                    site.index.execute(
+                        "UPDATE version SET closing = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+                        (closing.pop(0),),
+                    )
+                    site.seal_due('version')
+                    counts['seals'] += 1
+                sealed = site.index.execute(
+                    "SELECT id FROM version WHERE state = 'sealed' ORDER BY random() LIMIT 1"
+                ).fetchone()
+                rows = wdb.all(Version.where(Version.id >= uuid.UUID(bytes=sealed[0])).limit(1))
+                if rows:
+                    wdb.set(Version, rows[0].id, body=rows[0].body)
+                    counts['cycles'] += 1
+                site.map_due('version')
+                if rng.random() < 0.2:
+                    site.rotate(MAP)
+                    site.seal_due(MAP)
+                counts['passes'] += 1
+    finally:
+        stop.touch()
+        out, err = child.communicate(timeout=120)
+    assert child.returncode == 0, err
+    found = json.loads(out)
+    assert found['map_wrong'] == 0, found
+    assert found['differ'] <= found['off_wrong'], found  # where they differ, the map is right
+    assert found['reads'] > 0 and found['through'] == found['reads']
+    assert counts['seals'] > 0 and counts['cycles'] > 0 and counts['passes'] > 0
+
+
+def test_newest_without_a_map_while_another_writes(tmp_path: Path) -> None:
+    """Newest N without a map, while another connection seals chunks and opens write cycles
+    that change no row: its live chunks and its pages of sealed ones are separate reads of
+    index.db, so a chunk sealed between them is read twice and one made dirty between them is
+    read by neither. A fault that predates the map, on any hyper table; it fails now and then,
+    about one read in a thousand here, so it is marked, not asserted."""
+
+    class Plain(Hyper, rotate='* * * * *', grace='1h'):
+        thing: Indexed[int]
+        body: Col[bytes]
+
+    clock = Clock()
+    path = tmp_path / 'site'
+    with Store(path, Plain, clock=clock) as db:
+        rng = random.Random(1)
+        for minute in range(72):
+            clock.now = START + timedelta(minutes=minute, seconds=1)
+            db.insert_many([Plain(thing=rng.randrange(4), body=b'x') for _ in range(8)])
+            if minute == 47:
+                clock.now += timedelta(hours=2)
+                db.engine.site.seal_due('plain')
+        truth = {t: db.all(Plain.where(Plain.thing == t).newest(5)) for t in range(4)}
+    stop = threading.Event()
+    wrong: list[int] = []
+
+    def writer() -> None:
+        with Store(path, Plain, clock=clock) as w:
+            site = w.engine.site
+            closing = [
+                r[0]
+                for r in site.index.execute(
+                    "SELECT id FROM plain WHERE state = 'closing' ORDER BY id"
+                )
+            ]
+            while not stop.is_set():
+                if closing:
+                    site.index.execute(
+                        "UPDATE plain SET closing = '2000-01-01T00:00:00.000Z' WHERE id = ?",
+                        (closing.pop(0),),
+                    )
+                    site.seal_due('plain')
+                found = site.index.execute(
+                    "SELECT id FROM plain WHERE state = 'sealed' ORDER BY random() LIMIT 1"
+                ).fetchone()
+                rows = w.all(Plain.where(Plain.id >= uuid.UUID(bytes=found[0])).limit(1))
+                if rows:
+                    w.set(Plain, rows[0].id, body=rows[0].body)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        with Store(path, Plain, clock=clock) as r:
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                for t, want in truth.items():
+                    wrong.append(r.all(Plain.where(Plain.thing == t).newest(5)) != want)
+    finally:
+        stop.set()
+        thread.join()
+    if any(wrong):
+        pytest.xfail(f'newest N without a map read {sum(wrong)} of {len(wrong)} wrong')
+
+
 # ---------------------------------------------------------------- the rules
 
 
@@ -1079,9 +1248,16 @@ def test_a_model_that_gains_or_loses_the_marker(tmp_path: Path) -> None:
         assert 'through the map' in db.explain(Before.where(Before.thing == uuid.uuid4()))
 
 
-def test_check_covers_the_map(world: World) -> None:
+def test_check_and_maintain_name_a_map_by_its_table_and_column(world: World) -> None:
     reports = world.db.engine.check()
-    assert reports[MAP].ok and reports['version'].ok
+    assert set(reports) == {'version', 'version (map of thing)'}
+    assert all(report.ok for report in reports.values())
+    world.clock.now += timedelta(minutes=5)
+    done = world.db.maintain()
+    assert done is not None
+    assert set(done) == {'version', 'version (map of thing)', 'gc'}
+    assert 'mapped' in done['version'] and 'sealed' in done['version (map of thing)']
+    assert not any(name.startswith('_map_') for name in [*reports, *done])
 
 
 def test_backup_while_passes_run_restores_no_mark_without_its_pairs(tmp_path: Path) -> None:
@@ -1145,7 +1321,7 @@ def test_backup_while_passes_run_restores_no_mark_without_its_pairs(tmp_path: Pa
         assert again.wrong(again.sample()) == []
         again.due()
         assert again.wrong(again.sample()) == []
-        assert again.db.engine.check()[MAP].ok
+        assert again.db.engine.check()['version (map of thing)'].ok
     finally:
         again.db.close()
     shutil.rmtree(restored)

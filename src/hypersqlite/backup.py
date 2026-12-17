@@ -61,6 +61,7 @@ from hypersqlite.chunk import (
     rebound,
     replica_path,
     seal,
+    sync_folder,
     trigger_ddl,
 )
 from hypersqlite.errors import HyperError
@@ -160,9 +161,9 @@ class Directory:
             os.replace(staged, final)
         finally:
             staged.unlink(missing_ok=True)
-        _sync_folder(final.parent)
+        sync_folder(final.parent)
         for folder in made:  # a new folder's entry, in its parent, is on disk too
-            _sync_folder(folder.parent)
+            sync_folder(folder.parent)
 
     def get(self, key: str, into: Path) -> None:
         with self._file(key).open('rb') as reader, into.open('wb') as writer:
@@ -193,20 +194,6 @@ class Directory:
 
     def delete(self, key: str) -> None:
         self._file(key).unlink(missing_ok=True)
-
-
-def _sync_folder(folder: Path) -> None:
-    """Flush a folder's entries to disk, where the platform allows it."""
-    try:
-        handle = os.open(folder, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(handle)
-    except OSError:
-        pass
-    finally:
-        os.close(handle)
 
 
 def as_target(target: Target | str | os.PathLike[str]) -> Target:
@@ -941,6 +928,26 @@ def _empty(path: Path) -> bool:
     )
 
 
+def _not_empty(path: Path) -> str:
+    """Why a restore refuses `path`: what it holds, and, where a restore stopped after it moved
+    the table folders into place and before index.db (a hidden .restore-* folder holds that
+    index.db still), what to do."""
+    held = sorted(
+        entry.name + ('/' if entry.is_dir() else '')
+        for entry in path.iterdir()
+        if entry.name != 'lost+found' and not entry.name.startswith('.restore-')
+    )
+    shown = ', '.join(held[:6]) + (f' and {len(held) - 6} more' if len(held) > 6 else '')
+    message = f'{path} is not empty (it holds {shown}); restore goes only into an empty folder'
+    if any((left / INDEX).exists() for left in path.glob('.restore-*')):
+        message += (
+            '. It looks like a restore that did not finish: its table folders are in place and '
+            'its index.db is not, so there is no store here. Move those folders aside (the '
+            'backup still holds them) and restore again'
+        )
+    return message
+
+
 def _unseal(conn: sqlite3.Connection) -> None:
     """Make a sealed chunk file active again: no bounds, no triggers (its row says live)."""
     with immediate(conn):
@@ -976,7 +983,7 @@ def restore(
     if (site_path / INDEX).exists():
         raise BackupError(f'{site_path} holds a site; restore goes only into an empty one')
     if not _empty(site_path):
-        raise BackupError(f'{site_path} is not empty; restore goes only into an empty folder')
+        raise BackupError(_not_empty(site_path))
     name = _named(target, name)
     created = not site_path.exists()
     site_path.mkdir(parents=True, exist_ok=True)
@@ -999,8 +1006,8 @@ def restore(
             if (staging / table).exists():
                 (staging / table).rename(site_path / table)
                 moved.append(site_path / table)
-                _sync_folder(site_path / table)
-        _sync_folder(site_path)
+                sync_folder(site_path / table)
+        sync_folder(site_path)
         with closing(sqlite3.connect(staging / INDEX)) as conn:
             conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         if Path(f'{staging / INDEX}-wal').exists():  # every connection closed checkpoints
@@ -1013,7 +1020,7 @@ def restore(
             if (site_path / INDEX).exists():
                 raise BackupError(f'a site appeared at {site_path} during the restore') from None
             (staging / INDEX).rename(site_path / INDEX)
-        _sync_folder(site_path)
+        sync_folder(site_path)
     except BaseException:
         if not (site_path / INDEX).exists():
             for folder in moved:

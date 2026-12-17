@@ -25,6 +25,7 @@ from hypersqlite.chunk import chunk_path, chunk_uri
 from hypersqlite.errors import HyperError
 from hypersqlite.execute import Executor, Fragment, StandIn
 from hypersqlite.ids import new_id
+from hypersqlite.predicate import Col as Pick
 
 START = datetime(2026, 1, 5, 0, 0, tzinfo=UTC)
 ALL = 1 << 40
@@ -738,47 +739,154 @@ def outcome(db: Store, query: Any) -> Any:
         return str(error)
 
 
-def test_a_list_sqlite_would_refuse_without_the_map(tmp_path: Path) -> None:
-    """Without the map a read searches index.db by each bounded column's bounds, where a list is
-    a chain of ORs as deep as it is long, and binds two values of each: a condition SQLite would
-    refuse there reads without the map, so the map never answers where the read without it
-    fails."""
+class Counted(Hyper, rotate='* * * * *', grace='0s'):
+    thing: Stat[int, Mapped]
+    other: Mapped[int]
 
-    class Counted(Hyper, rotate='* * * * *', grace='0s'):
-        thing: Stat[int, Mapped]
-        other: Mapped[int]
 
+class Plain(Hyper, rotate='* * * * *', grace='0s'):
+    thing: Stat[int]
+    other: int
+
+
+def counted_store(path: Path) -> None:
+    """Four sealed chunks of each model, and a fifth open, the maps' passes done."""
     clock = Clock()
-    with Store(tmp_path / 'site', Counted, clock=clock) as db:
-        for minute in range(4):
+    with Store(path, Counted, Plain, clock=clock) as db:
+        for minute in range(5):
             clock.now = START + timedelta(minutes=minute, seconds=1)
             db.insert_many([Counted(thing=i, other=i) for i in range(10)])
-        clock.now += timedelta(minutes=2)
+            db.insert_many([Plain(thing=i, other=i) for i in range(10)])
+        clock.now += timedelta(seconds=30)
         db.maintain()
         db.maintain()
+
+
+def test_a_long_list_on_the_key_or_a_stat_reads(tmp_path: Path) -> None:
+    """Without the map a read searches index.db by the bounds of the key and each Stat, where a
+    list is a join of ORs, two values bound for each: any list SQLite binds there reads, on a
+    table with a map or without one, with the map on or off, in test mode and on DuckDB's
+    route, and a longer list raises as SQLite does. (SQLite takes time to plan a long OR, about
+    the square of its length: the longest list is read once of each kind.)"""
+    counted_store(tmp_path / 'site')
+    for test_mode in (False, True):
+        with Store(tmp_path / 'site', Counted, Plain, clock=Clock(), test_mode=test_mode) as db:
+            binds = db.engine.site.index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            longest = (binds - 4) // 2  # two of each value, and a page or a key range
+            for model in (Counted, Plain):
+                rows = db.all(model.where(model.thing >= 0))
+                assert len(rows) == 50
+                some = rows[::7]
+                for n in (2000, longest):
+                    keys = [*(row.id for row in some), *(new_id() for _ in range(n - len(some)))]
+                    things = [3, 8, *range(100, 100 + n - 2)]
+                    cases = [
+                        (model.id.isin(keys), some)
+                        if model is Counted or n < longest
+                        else (model.thing.isin(things), [r for r in rows if r.thing in (3, 8)])
+                    ]
+                    if n < longest:
+                        cases.append(
+                            (model.thing.isin(things), [r for r in rows if r.thing in (3, 8)])
+                        )
+                        cases += [
+                            (~model.thing.isin(things), [r for r in rows if r.thing not in (3, 8)]),
+                            (
+                                model.id.isin(keys) & (model.other == 3),
+                                [row for row in some if row.other == 3],
+                            ),
+                        ]
+                    for condition, want in cases:
+                        for maps in (True, False):
+                            db.maps = maps
+                            assert db.all(model.where(condition)) == want, (model, n, maps)
+                        if n < longest:
+                            newest = sorted(want, key=lambda row: row.id, reverse=True)[:3]
+                            assert db.all(model.where(condition).newest(3)) == newest
+                            found = db.all(model.where(condition), engine='duckdb')
+                            assert sorted(found, key=lambda row: row.id) == want
+                over = [*(row.id for row in rows), *(new_id() for _ in range(binds))]
+                for maps in (True, False):
+                    db.maps = maps
+                    with pytest.raises(sqlite3.OperationalError, match='too many SQL variables'):
+                        db.all(model.where(model.id.isin(over)))
+
+
+def test_a_long_list_keeps_the_chunks_each_of_its_values_keeps(tmp_path: Path) -> None:
+    """A list's search of index.db keeps every chunk one of its values keeps, and no other; a
+    list's negation keeps the chunks every value's negation keeps."""
+    counted_store(tmp_path / 'site')
+    with Store(tmp_path / 'site', Counted, Plain, clock=Clock(), test_mode=False) as db:
+        site = db.engine.site
+        for model, table in ((Counted, 'counted'), (Plain, 'plain')):
+            keys = [row.id for row in db.all(model.where())]
+            lists = {
+                'id': [*keys[::5], *(new_id() for _ in range(300))],
+                'thing': [*range(-50, 0), 3, 8, *range(1000, 1300)],
+            }
+            for column, values in lists.items():
+                each = [
+                    {ref.id for ref in site.plan(table, Pick(column) == v).chunks} for v in values
+                ]
+                kept = {ref.id for ref in site.plan(table, Pick(column).isin(values)).chunks}
+                assert kept == set().union(*each), (table, column)
+                not_each = [
+                    {ref.id for ref in site.plan(table, Pick(column) != v).chunks} for v in values
+                ]
+                kept = {ref.id for ref in site.plan(table, ~Pick(column).isin(values)).chunks}
+                assert kept == set.intersection(*not_each), (table, column)
+
+
+def test_a_condition_deeper_than_the_search_takes_reads_without_the_map(tmp_path: Path) -> None:
+    """Where SQLite would refuse the search of index.db without the map as too deep, the read
+    goes without the map and fails as it would; just under, it goes through the map."""
+    counted_store(tmp_path / 'site')
+    with Store(tmp_path / 'site', Counted, Plain, clock=Clock(), test_mode=False) as db:
         index = db.engine.site.index
-        deepest = maps_module.deepest(index)
+        limit = index.getlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH)
+        index.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 40)
+        try:
+            for n, through in ((20, True), (64, False)):
+                condition = (Counted.other == 3) & Counted.thing.isin(range(n))
+                query = Counted.where(condition)
+                db.maps = False
+                want = outcome(db, query)
+                db.maps = True
+                try:
+                    shown = 'through the map' in db.explain(query)
+                except sqlite3.OperationalError:
+                    shown = False
+                assert shown is through, n
+                assert outcome(db, query) == want
+                assert isinstance(want, list) is through
+        finally:
+            index.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, limit)
+
+
+def test_a_list_sqlite_would_refuse_without_the_map(tmp_path: Path) -> None:
+    """Without the map a read binds two values of each in its search of index.db: a list too
+    long for that reads without the map, so the map never answers where the read without it
+    fails."""
+    counted_store(tmp_path / 'site')
+    with Store(tmp_path / 'site', Counted, Plain, clock=Clock(), test_mode=False) as db:
+        index = db.engine.site.index
         keys = [row.id for row in db.all(Counted.where(Counted.thing == 3))]
         cases = [
-            (Counted.thing.isin(range(deepest - 3)), True),  # a bounded list within the depth
-            (Counted.thing.isin(range(2000)), False),  # too deep without the map: an error
-            (Counted.other.isin(range(2000)), True),  # no bounds on other: no chain
+            (Counted.thing.isin(range(2000)), True),
+            (Counted.other.isin(range(2000)), True),
             (
-                (Counted.other == 3) & Counted.id.isin([*keys, *(new_id() for _ in range(1200))]),
-                False,
+                Counted.other.isin([3])
+                & Counted.id.isin([*keys, *(new_id() for _ in range(1200))]),
+                True,
             ),
         ]
         for condition, through in cases:
             for query in (Counted.where(condition), Counted.where(condition).newest(3)):
-                try:
-                    shown = 'through the map' in db.explain(query)
-                except sqlite3.OperationalError:
-                    shown = False  # planned without the map, as SQLite refuses it
-                assert shown is through, condition
+                assert ('through the map' in db.explain(query)) is through, condition
                 db.maps = False
                 want = outcome(db, query)
                 db.maps = True
-                assert outcome(db, query) == want
+                assert outcome(db, query) == want and isinstance(want, list)
         index.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)  # a build that binds 999
         try:
             longest = maps_module.longest(index)

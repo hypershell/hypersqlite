@@ -90,6 +90,7 @@ _PAIRS = 10_000  # a pass commits its pairs once this many are read (or _CHUNKS 
 _CHUNKS = 256  # each commit is synced, which costs milliseconds where fsync reaches the disk
 LIST_MAX = 10_000  # the most values a condition read through a map holds, in all
 _SPARE = 16  # values the search of index.db binds beyond its condition's (a page, a key range)
+_AROUND = 8  # levels the search of index.db puts above its condition on bounds
 
 
 @dataclass(frozen=True)
@@ -246,12 +247,12 @@ def longest(index: sqlite3.Connection) -> int:
 
 
 def deepest(index: sqlite3.Connection) -> int:
-    """The deepest condition a read through a map may hold, as `planner` estimates it: half
-    SQLite's limit on the depth of an expression (1000 by default). The read without the map
-    searches index.db with a condition on the bounds of each column that keeps them (the key and
-    each Stat), in which a list of n values is a chain n deep, so a long list there fails without
-    the map; under this, it does not."""
-    return index.getlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH) // 2
+    """The deepest condition a read through a map may hold, as `planner` estimates its search of
+    index.db without the map: SQLite's limit on the depth of an expression (1000 by default),
+    less `_AROUND` for the terms that search puts around it. Lists and runs of `|` or `&` are
+    rendered as trees of short chains (`predicate.join_depth`), so only a condition nested
+    hundreds of levels deep comes near it; under it, the read without the map does not fail."""
+    return index.getlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH) - _AROUND
 
 
 @dataclass

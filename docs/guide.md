@@ -318,8 +318,8 @@ list is the newest n rows among the listed values, as without the map. Every oth
 it would without the map: `~isin`, any other operator, `== None` (the map holds no NULL), `|`
 (even of equalities on the mapped column: write `isin`), an aggregate, a join, a write by
 condition (`set_where`, `delete_where`), a scoped store, a role with a row scope, and a condition
-SQLite could refuse without the map: more than 10,000 values in all, or a list of more than about
-500 on the key or a `Stat` column (the [reference](reference.md) says why). `db.explain(query)`
+holding more than 10,000 values in all, which reads as it would without the map (the
+[reference](reference.md#conditions) gives the longest list one read takes). `db.explain(query)`
 says `through the map of artifact` when it prunes.
 
 **What it costs.** The map is its own hyper table: its chunks rotate at `64M` unless the model

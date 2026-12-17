@@ -49,11 +49,9 @@ store or a role with no row scope on the model, reads the chunks the map names a
 cannot vouch for: the active, closing and dirty chunks, and the sealed ones not marked since their
 last write. Each map chunk is asked once for the whole list. It gives the same rows, in the same
 order, as the read without the map. Every other query reads as without it: `~col.isin(...)`, `|`
-of equalities, `== None`, and a condition SQLite could refuse without the map: one holding more
-than 10,000 values in all (fewer where SQLite binds fewer than 32,766 in one statement), or a
-list of more than about 500 values on the key or a `Stat` column, which the read without the map
-searches by bounds with a chain of ORs as deep as the list (past SQLite's limits that read raises
-`sqlite3.OperationalError`, and so does this one). An empty list asks no map chunk,
+of equalities, `== None`, and a condition holding more than 10,000 values in all (fewer where
+SQLite binds fewer than 32,766 in one statement), which reads as without the map so that SQLite's
+limits refuse it, or not, as they would there. An empty list asks no map chunk,
 and a list holding `None` is a `TypeError` when built. Of two items the map could take (two
 `Mapped` columns, or `==` and `isin` on one), it takes the one with fewer distinct values, the
 first on a tie. A table made without a map gains none when its model gains `Mapped`, and keeps its
@@ -94,6 +92,16 @@ map when its model loses it ([guide](guide.md#versions-under-a-stable-id-mapped)
 | `col.startswith(prefix)` | text columns only: `prefix <= col < after(prefix)`, where `after` advances the last character by one code point (past the surrogates; a last U+10FFFF is dropped and the one before advanced; none past U+10FFFF alone). `''` is `col IS NOT NULL` |
 | `a & b`, `a \| b`, `~a` | and, or, not. `a and b` raises TypeError |
 | `Task.id.since(ago)`, `Task.id.window(start, end)` | a time window on a `Hyper` key: CmdKit lengths (`'2h'`), `timedelta` or `datetime`, resolved against the store's clock when the query is planned |
+
+**The longest list.** SQLite binds a limited number of values in one statement: 32,766 from
+version 3.32, 999 before. A read binds each value of a list once on the rows, and on the key or a
+`Stat` column twice more, to search `index.db` by each chunk's bounds. So one read takes a list of
+up to 32,766 values on another column, and up to 16,381 on the key or a `Stat` column (497 where
+SQLite binds 999); a longer one raises `sqlite3.OperationalError` ("too many SQL variables"),
+with a map or without. Read a longer list in parts
+([guide](guide.md#what-is-current-a-head-pointer-and-a-parent-column)). SQLite's time to plan
+that search grows with the square of the list: about 0.02 s for 1,000 values on the key and
+4.6 s for 16,000 on a laptop, so parts of a few thousand read sooner.
 
 `col.to(v)` is an assignment for `set` (typed). `col.asc()`, `col.desc()` are orders; a bare
 column orders ascending.

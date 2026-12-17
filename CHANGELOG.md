@@ -20,9 +20,8 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   a table that uses `COLLATE` is not mapped yet.
 - **A list of values through a map.** `isin` on a `Mapped` column prunes where `==` does, and
   each map chunk is asked once for the whole list; `newest(n)` of a list is the newest n rows
-  among its values. A condition SQLite could refuse without the map (more than 10,000 values in
-  all, or a list of more than about 500 on the key or a `Stat` column) reads without it, as does
-  `|` of equalities (write `isin`). Of two items the map could take, it takes the one
+  among its values. A condition holding more than 10,000 values in all reads without it, as
+  does `|` of equalities (write `isin`). Of two items the map could take, it takes the one
   with fewer values.
 - **The guide: what is current.** A section shows a head pointer on the application's own
   table and a `parent` column on each version: a listing of what is current from `index.db`
@@ -63,6 +62,12 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Fixed
 
+- **A list of about 1,000 values or more on the key or a `Stat` column** raised
+  `Expression tree is too large`: the search of `index.db` by bounds joined the values in one
+  chain of ORs, as deep as the list. Any list, and any long run of `|` or `&`, is now joined as a
+  tree of short chains, the same condition no more than about 140 deep, so any list SQLite binds
+  reads (16,381 values on the key or a `Stat` column, 32,766 on another). The reference gives the
+  longest list one read takes.
 - **A read could fail with `no such table`** while another connection made a new chunk's file:
   the file existed before its table did. A new chunk is now made whole under a hidden name and
   linked to its own name, so a reader sees no file or a whole one (`docs/layout.md`, A chunk).

@@ -62,7 +62,18 @@ from hypersqlite.errors import NotExactError, ScopeError, TransactionError
 from hypersqlite.execute import Executor, Fragment, StandIn
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
-from hypersqlite.predicate import And, Atom, Or, Pred, _sqlite_value, keeps_all, row_sql, window
+from hypersqlite.predicate import (
+    And,
+    Atom,
+    Or,
+    Pred,
+    _sqlite_value,
+    flat_items,
+    join_depth,
+    keeps_all,
+    row_sql,
+    window,
+)
 from hypersqlite.query import Query
 
 if TYPE_CHECKING:
@@ -397,14 +408,16 @@ def _mapped(
 
 
 def _depth(pred: Pred, bounded: Collection[str]) -> int:
-    """An over-estimate of the depth of the condition on chunk bounds that `bounds_sql` builds
-    from a normalized condition: a list on a column with bounds is a chain of ORs, one deep for
-    each value; AND and OR of k items are a chain k deep above the deepest item."""
+    """The depth of the condition on chunk bounds that `bounds_sql` builds from a normalized
+    condition, as SQLite counts it, or a little over: an atom is at most four deep (a comparison
+    of both bounds under NOT), a list on a column with bounds is a join of ORs (`join_depth`)
+    above such atoms, and AND and OR are a join above their deepest item."""
     if isinstance(pred, And | Or):
-        return len(pred.items) + max((_depth(item, bounded) for item in pred.items), default=0)
+        items = flat_items(pred)
+        return join_depth(len(items)) + max((_depth(item, bounded) for item in items), default=0)
     if isinstance(pred, Atom) and pred.op in ('in', 'not in') and pred.column in bounded:
-        return len(pred.values) + 2
-    return 2
+        return join_depth(len(pred.values)) + 4
+    return 4
 
 
 def _count_values(pred: Pred) -> int:

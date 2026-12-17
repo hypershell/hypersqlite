@@ -218,3 +218,52 @@ def test_read_attaches_index(site: Site, chunks: list[uuid.UUID]) -> None:
 def test_atom_rejects_unknown_operator() -> None:
     with pytest.raises(ValueError):
         Atom('x', '~', (1,))
+
+
+def test_a_long_join_is_a_tree_of_short_chains(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long list, or a long run of `|` or `&`, renders as chains of 64 joined in turn: true,
+    false and NULL just where one flat chain is, and only as deep as the planner estimates."""
+    import random
+
+    from hypersqlite import predicate
+    from hypersqlite.planner import _depth
+    from hypersqlite.predicate import bounds_sql, join_depth
+
+    rng = random.Random(7)
+    with closing(sqlite3.connect(':memory:')) as conn:
+        conn.execute('CREATE TABLE t (x_min, x_max, x_nulls, y_min, y_max, y_nulls)')
+        for _ in range(300):
+            x = None if rng.random() < 0.2 else rng.randrange(400)
+            y = rng.choice([None, 1, 2])
+            conn.execute(
+                'INSERT INTO t VALUES (?, ?, 0, ?, ?, 0)',
+                (x, None if x is None else x + rng.randrange(3), y, y),
+            )
+        x, y = Col('x'), Col('y')
+        values = rng.sample(range(400), 150)
+        chain = y == 1
+        for value in values:
+            chain = chain | (x == value)
+        both = x >= 0
+        for value in values:
+            both = both & (x != value)
+        for pred in (x.isin(values), ~x.isin(values), chain, ~chain & (y == 2) | (x < 9), both):
+            sql, params = bounds_sql(pred, ['x', 'y'])
+            assert '(' + ' OR '.join(['?'] * 65) not in sql
+            with monkeypatch.context() as patched:
+                patched.setattr(predicate, '_FLAT', 1000)  # one flat chain, 150 deep
+                flat, flat_params = bounds_sql(pred, ['x', 'y'])
+            assert flat != sql and flat_params == params
+            query = 'SELECT ({}) FROM t ORDER BY rowid'
+            got = conn.execute(query.format(sql), params).fetchall()
+            want = conn.execute(query.format(flat), params).fetchall()
+            assert got == want and {row[0] for row in want} == {0, 1, None}, pred
+        assert join_depth(32766) == 133  # the most values SQLite binds, 133 deep
+        for n in (1, 2, 64, 65, 4096, 4097):
+            pred = x.isin(range(n))
+            sql, params = bounds_sql(pred, ['x'])
+            deep = _depth(normalize(pred), ['x'])
+            assert deep == join_depth(n) + 4 and deep < 140
+            conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, deep)
+            conn.execute(f'SELECT {n} FROM t WHERE {sql}', params)  # within the estimate
+            conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 1000)

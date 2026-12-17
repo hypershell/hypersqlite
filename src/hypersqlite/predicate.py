@@ -196,19 +196,53 @@ def normalize(pred: Pred, negate: bool = False) -> Pred:
     raise TypeError(f'not a predicate: {pred!r}')
 
 
-def _join(parts: list[Rendered], word: str) -> Rendered:
+# The longest chain of one connective rendered flat. SQLite and DuckDB each refuse an
+# expression deeper than a limit (1000 by default), and `a OR b OR c` is a chain as deep as its
+# terms, so a longer join is rendered as a tree of such chains: 32,766 terms are 133 deep.
+_FLAT = 64
+
+
+def _chain(parts: list[Rendered], word: str) -> Rendered:
     sql = '(' + f' {word} '.join(part[0] for part in parts) + ')'
     return sql, [param for part in parts for param in part[1]]
+
+
+def _join(parts: list[Rendered], word: str) -> Rendered:
+    """Parts joined by AND or OR: one flat chain up to `_FLAT` of them, else chains of `_FLAT`
+    joined in turn (the same condition, as AND and OR are associative in SQL's logic)."""
+    while len(parts) > _FLAT:
+        parts = [_chain(parts[i : i + _FLAT], word) for i in range(0, len(parts), _FLAT)]
+    return _chain(parts, word)
+
+
+def join_depth(count: int) -> int:
+    """How deep `_join` makes the joins of `count` parts, above its deepest part."""
+    depth = 0
+    while count > _FLAT:
+        depth += _FLAT - 1
+        count = -(-count // _FLAT)
+    return depth + max(count - 1, 0)
+
+
+def flat_items(pred: And | Or) -> list[Pred]:
+    """The items of an AND or an OR, with the items of any nested AND (or OR) in their place:
+    `a | b | c` builds Or(Or(a, b), c), which renders as one join of three, not two deep."""
+    found: list[Pred] = []
+    for item in pred.items:
+        if type(item) is type(pred):
+            found += flat_items(item)  # type: ignore[arg-type]
+        else:
+            found.append(item)
+    return found
 
 
 def _render(pred: Pred, atom: Callable[[Atom], Rendered]) -> Rendered:
     match pred:
         case Atom():
             return atom(pred)
-        case And(items):
-            return _join([_render(item, atom) for item in items], 'AND')
-        case Or(items):
-            return _join([_render(item, atom) for item in items], 'OR')
+        case And() | Or():
+            word = 'AND' if isinstance(pred, And) else 'OR'
+            return _join([_render(item, atom) for item in flat_items(pred)], word)
     raise TypeError(f'not a normalized predicate: {pred!r}')
 
 

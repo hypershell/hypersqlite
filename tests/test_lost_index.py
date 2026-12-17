@@ -162,3 +162,13 @@ def test_make_hyper_again_after_one_killed_on_its_copy(tmp_path: Path) -> None:
         conn.commit()
     with Site.open(site) as other, pytest.raises(HyperError, match=r'db rebuild more'):
         other.make_hyper('more', rotation='1G')
+    with Site.open(site) as other:  # an ordinary table keyed otherwise: no way to compare
+        other.index.execute('CREATE TABLE renamed (uid BLOB PRIMARY KEY, x INTEGER) STRICT')
+        (site / 'renamed').mkdir()
+    shutil.copy(tmp_path / 'leftover.db', site / 'renamed' / leftover.name)
+    with closing(sqlite3.connect(site / 'renamed' / leftover.name)) as conn:
+        conn.execute('ALTER TABLE events RENAME TO renamed')
+        conn.execute("UPDATE _meta SET value = 'renamed' WHERE key = 'table'")
+        conn.commit()
+    with Site.open(site) as other, pytest.raises(HyperError, match=r'db rebuild renamed'):
+        other.make_hyper('renamed', rotation='1G', key='uid')

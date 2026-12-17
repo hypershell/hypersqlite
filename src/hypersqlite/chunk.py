@@ -16,7 +16,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from hypersqlite.catalog import HyperInfo, immediate, quote, registration, table_columns
 from hypersqlite.errors import HyperError
@@ -196,6 +196,42 @@ class ChunkConnection(sqlite3.Connection):
             return super().executescript(sql_script)
         except sqlite3.IntegrityError as error:
             if (found := self._refused(error)) is not None:
+                raise found from error
+            raise
+
+    def cursor(self, factory: Any = None) -> sqlite3.Cursor:  # type: ignore[override]
+        """A cursor that names the guard's refusal as the connection does."""
+        return super().cursor(factory or ChunkCursor)
+
+
+class ChunkCursor(sqlite3.Cursor):
+    """A cursor on a ChunkConnection: an update context's refusal is its HyperError here too."""
+
+    def _translate(self, error: sqlite3.IntegrityError) -> HyperError | None:
+        connection = self.connection
+        return connection._refused(error) if isinstance(connection, ChunkConnection) else None
+
+    def execute(self, sql: str, parameters: Any = (), /) -> Self:
+        try:
+            return super().execute(sql, parameters)
+        except sqlite3.IntegrityError as error:
+            if (found := self._translate(error)) is not None:
+                raise found from error
+            raise
+
+    def executemany(self, sql: str, parameters: Any, /) -> Self:
+        try:
+            return super().executemany(sql, parameters)
+        except sqlite3.IntegrityError as error:
+            if (found := self._translate(error)) is not None:
+                raise found from error
+            raise
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        try:
+            return super().executescript(sql_script)
+        except sqlite3.IntegrityError as error:
+            if (found := self._translate(error)) is not None:
                 raise found from error
             raise
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import uuid
 from collections.abc import Iterator
@@ -729,6 +730,11 @@ def test_a_restore_that_did_not_finish_is_named(
     with opened(half, world) as db:
         assert db.all(Task.where()) == world.db.all(Task.where())
     assert not [p for p in half.iterdir() if p.name.startswith('.restore-')]
+    staged = half / '.restore-000000000000'  # a restore that finished, stopped before its
+    staged.mkdir()  # cleanup: the same index.db under both names, a whole store
+    os.link(half / 'index.db', staged / 'index.db')
+    with pytest.raises(BackupError, match='holds a site'):
+        restore(target, half)
 
 
 def test_a_damaged_object_is_caught_and_nothing_appears(world: World, tmp_path: Path) -> None:

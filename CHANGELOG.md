@@ -70,11 +70,14 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   a chunk sealed during the read came up twice; one a write cycle opened during it, or one whose
   reach a seal raised (where key ranges overlap), was not read at all. The walk now reads
   `index.db` in one read transaction, on a connection of its own, until it stops; the guide
-  says what a read promises while others write, and what it costs. `0.1.0a1` has the fault.
+  says what a read promises while others write, and what it costs. In test mode the walk
+  reads the tracking table at once, so one left open holds nothing on the thread's connection.
+  `0.1.0a1` has the fault.
 - **`update_many` did not refuse an insert or a key change,** as `update` did and the engine
   guide said it would; a key moved during a read could be missed by `newest(n)`. It now raises
-  `update`'s `HyperError`, at the statement, on an active chunk and on a sealed one; so does
-  `update`, which raised it at the end of its context. `0.1.0a1` has the fault.
+  `update`'s `HyperError`, at the statement, on an active chunk and on a sealed one, through
+  the connection or a cursor made on it; so does `update`, which raised it at the end of its
+  context. `0.1.0a1` has the fault.
 - **A process killed while it made a chunk, after the link,** left the hidden name as a second
   name of the chunk's file, holding its rows, and nothing removed it. `gc` removes it with the
   chunk's file, and `check(repair=True)` at once; either only when it is the same file as the

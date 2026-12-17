@@ -156,7 +156,10 @@ class Store:
         if not (site / INDEX).exists():
             for model in models:
                 info = info_of(model)
-                if info.hyper and (found := unregistered(site, info.table)) is not None:
+                if not info.hyper:
+                    continue
+                found = unregistered(site, info.table, busy_timeout=busy_timeout)
+                if found is not None:
                     raise unregistered_error(info.table, found)
         self.engine = tables.Store(
             path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode

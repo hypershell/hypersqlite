@@ -470,7 +470,9 @@ class DbRebuild(Application, Database):
             raise Failure(f'not hyper tables: {name}', ExitStatus.USAGE)
         try:
             found = self.store.rebuild_index(name)
-        except KeyError:  # a folder that holds no chunk of that name
+        except KeyError as error:  # a folder that holds no chunk of that name
+            if 'no chunk records one' not in str(error):
+                raise
             raise Failure(f'not hyper tables: {name}', ExitStatus.USAGE) from None
         print(f'{name}: registered {len(found)} chunks')
 

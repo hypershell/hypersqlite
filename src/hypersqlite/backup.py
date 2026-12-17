@@ -950,8 +950,15 @@ def _not_empty(path: Path) -> str:
 
 def _half_restored(path: Path) -> bool:
     """A restore stopped after it moved the table folders into place and before index.db: a
-    hidden .restore-* folder holds that index.db still."""
-    return any((left / INDEX).exists() for left in path.glob('.restore-*'))
+    hidden .restore-* folder holds that index.db still, and the folder's own index.db, if any,
+    is another file (one that finished and was stopped before its cleanup left the same file
+    under both names: a whole store)."""
+    own = path / INDEX
+    for left in path.glob('.restore-*'):
+        staged = left / INDEX
+        if staged.exists() and not (own.exists() and os.path.samefile(own, staged)):
+            return True
+    return False
 
 
 def _unseal(conn: sqlite3.Connection) -> None:

@@ -658,14 +658,20 @@ def unregistered(
                     if conn.execute(f'SELECT 1 FROM {quote(table)} LIMIT 1').fetchone():
                         return found
                     continue
-                (key,) = conn.execute(
-                    'SELECT name FROM pragma_table_info(?) WHERE pk > 0', (table,)
-                ).fetchone()
-                conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(index, 'ro'),))
-                extra = conn.execute(
-                    f'SELECT 1 FROM main.{quote(table)} AS c WHERE NOT EXISTS (SELECT 1 FROM '
-                    f'idx.{quote(table)} AS i WHERE i.{quote(key)} = c.{quote(key)}) LIMIT 1'
-                ).fetchone()
+                if not conn.execute(f'SELECT 1 FROM {quote(table)} LIMIT 1').fetchone():
+                    continue
+                try:  # a row the ordinary table lacks, or no way to tell: counted
+                    (key,) = conn.execute(
+                        'SELECT name FROM pragma_table_info(?) WHERE pk > 0', (table,)
+                    ).fetchone()
+                    conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(index, 'ro'),))
+                    extra = conn.execute(
+                        f'SELECT 1 FROM main.{quote(table)} AS c WHERE NOT EXISTS (SELECT 1 '
+                        f'FROM idx.{quote(table)} AS i WHERE i.{quote(key)} = c.{quote(key)}) '
+                        f'LIMIT 1'
+                    ).fetchone()
+                except sqlite3.DatabaseError, TypeError, ValueError:
+                    return found
                 if extra:
                     return found
         except sqlite3.DatabaseError:
@@ -1455,7 +1461,8 @@ class Site:
         name = quote(table)
         columns = self._ref_columns(info)
         if not prune:
-            for row in self.index.execute(f'SELECT {columns} FROM {name} ORDER BY id DESC'):
+            listed = self.index.execute(f'SELECT {columns} FROM {name} ORDER BY id DESC')
+            for row in listed.fetchall():  # read at once: nothing held between chunks
                 yield self._ref(table, row)
             return
         with self._walk_reader() as index:

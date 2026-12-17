@@ -163,6 +163,10 @@ def test_update_many_refuses_an_insert_and_a_key_change_as_update_does(
                     conn.execute(sql, params(hits[0]))
             assert str(by_many.value) == str(by_update.value)
             assert 'cannot insert rows or change a key' in str(by_many.value)
+            with pytest.raises(HyperError) as by_cursor:  # a cursor the caller makes
+                for conn, hits in tasks.update_many([row_id]):
+                    conn.cursor().execute(sql, params(hits[0]))
+            assert str(by_cursor.value) == str(by_update.value)
     assert sorted(tasks.plan().query('SELECT id FROM task WHERE {where}')) == before
 
 

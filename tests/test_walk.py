@@ -227,3 +227,22 @@ def test_a_quiet_walk_reads_live_chunks_then_sealed_ones_by_reach(
         ]
         assert [ref.id.bytes for ref in site.walk('ev')] == live + sealed
         assert len(live) == 2 and len(sealed) > 16  # more than one page
+
+
+def test_an_unpruned_walk_holds_nothing_on_the_threads_connection(
+    tmp_path: Path, clock: Clock
+) -> None:
+    """In test mode every chunk comes by id, read from the tracking table at once: a walk left
+    open holds no read on this thread's connection, so its later reads and writes go on."""
+    path = tmp_path / 'site'
+    overlapping(path, clock)
+    with Store(path, Ev, clock=clock) as db, Store(path, Ev, clock=clock) as other:
+        site = db.engine.site
+        walk = site.walk('ev', prune=False)
+        next(walk)
+        assert not site.index.in_transaction
+        other.engine.site.rotate('ev')
+        assert len(site.plan('ev').chunks) == 22
+        clock.advance(minutes=1)
+        site.rotate('ev')
+        walk.close()

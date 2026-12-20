@@ -128,6 +128,7 @@ class Store:
         busy_timeout: float = 30.0,
         test_mode: bool | None = None,
         maps: bool = True,
+        exclusive: bool = False,
     ) -> None:
         """Open (or create) the site at `path`, and create each model's table if missing.
 
@@ -151,6 +152,12 @@ class Store:
         is created: registered afresh, it would hold none of them. `db rebuild` restores it.
         Where there is no index.db yet, that is checked before one is made, so a refused open
         leaves nothing behind.
+        `exclusive=True` holds the store for this process alone until it closes, for a store on
+        a filesystem whose shared memory SQLite cannot trust (a network filesystem): every file
+        is opened with an exclusive lock and its write-ahead log's index kept in this process's
+        memory. Threads, the awaitable store, maintenance, replicas and backup work as always.
+        Another process that opens the store, either way, raises HyperError at once, naming the
+        process that holds it; it never waits.
         """
         site = Path(path)
         if not (site / INDEX).exists():
@@ -162,7 +169,7 @@ class Store:
                 if found is not None:
                     raise unregistered_error(info.table, found)
         self.engine = tables.Store(
-            path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode
+            path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode, exclusive=exclusive
         )
         self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
         self.engine.site.duckdb_threads = workers  # replica builds too: one thread maximum
@@ -447,21 +454,56 @@ class Store:
 
     @overload
     def insert_many[M](
-        self, model: type[M], data: Sequence[Mapping[str, Any] | msgspec.Struct], /
+        self,
+        model: type[M],
+        data: Sequence[Mapping[str, Any] | msgspec.Struct],
+        /,
+        *,
+        unless: Column[Any] | None = None,
     ) -> list[M]: ...
     @overload
-    def insert_many[M](self, rows: Sequence[M], /) -> list[M]: ...
-    def insert_many(self, rows: Any, data: Any = None, /) -> list[Any]:
+    def insert_many[M](
+        self, rows: Sequence[M], /, *, unless: Column[Any] | None = None
+    ) -> list[M]: ...
+    def insert_many(
+        self, rows: Any, data: Any = None, /, *, unless: Column[Any] | None = None
+    ) -> list[Any]:
         """Insert rows of one model in one transaction; the rows come back in order, minted keys
         filled in. `insert_many(Task, [{...}, ...])` builds each row as `insert` does. An empty
-        sequence inserts nothing and returns []."""
+        sequence inserts nothing and returns [].
+
+        `unless=Task.uid` (a hyper table's `Stat` and `Indexed` column, not None) writes only
+        the rows whose value there no row of the table holds yet, in any chunk, and the first of
+        several in the call that share one; the rows written come back, in order. The key is
+        still minted here. A batch that arrives twice writes nothing the second time, and two
+        writers that both name the column never both write a value. A scoped store refuses it:
+        whether a value is present outside the scope is not the caller's to learn."""
         if isinstance(rows, type):
-            return self._insert([self._build(rows, d) for d in _many(data)])
+            return self._insert([self._build(rows, d) for d in _many(data)], unless)
         if data is not None:
             raise TypeError('insert_many() takes a sequence of rows, or a model and a sequence')
-        return self._insert(_many(rows))
+        return self._insert(_many(rows), unless)
 
-    def _insert(self, batch: Sequence[Any]) -> list[Any]:
+    def _unless(self, model: type, unless: Column[Any]) -> str:
+        """The column insert unless present looks up, refused unless it can serve."""
+        column = getattr(unless, 'info', None)
+        if column is None or column.model is not model:
+            raise TypeError(f'unless= takes a column of {model.__name__}, not {unless!r}')
+        if not info_of(model).hyper:
+            raise TypeError(f'unless= is for a hyper table: {model.__name__} is not one')
+        if not (column.stats and column.indexed) or column.nullable or column.key:
+            raise TypeError(
+                f'unless={column.qualname}: the column must be Stat and Indexed, and never None '
+                '(its bounds keep the lookup to a chunk or two, its index finds the value there)'
+            )
+        if self._scope_of(model) is not None:
+            raise ScopeError(
+                f'unless={column.qualname} on a scoped store: whether a value is present '
+                "outside the scope is not the caller's to learn"
+            )
+        return column.name
+
+    def _insert(self, batch: Sequence[Any], unless: Column[Any] | None = None) -> list[Any]:
         if not batch:
             return []
         model = type(batch[0])
@@ -469,6 +511,7 @@ class Store:
             raise TypeError('insert_many() takes rows of one model per call')
         self._writing(model)
         info = info_of(model)
+        named = None if unless is None else self._unless(model, unless)
         if info.hyper and any(row.id != MINT for row in batch):  # before anything is written
             raise TypeError(
                 f'{model.__name__} is a hyper table: its id is always minted, so a row cannot '
@@ -488,9 +531,12 @@ class Store:
             mappings.append(stored)
             out.append(values)
         if info.hyper:
-            ids = self.engine.table(info.table).insert(mappings)
+            check = self._scope_check(model, out)
+            ids = self.engine.table(info.table).insert(mappings, check=check, unless=named)
             for values, minted in zip(out, ids or [], strict=True):
                 values['id'] = minted
+            if named is not None:
+                out = [values for values in out if values['id'] is not None]
         else:
             names = list(mappings[0])
             marks = ', '.join('?' * len(names))
@@ -547,10 +593,27 @@ class Store:
             else:
                 raise ScopeError(f'{column.qualname}={values[name]!r} is out of scope ({scope})')
         if info.hyper and values[info.key] == MINT and info.key in columns(scope):
-            values[info.key] = self.engine.new_id()  # minted here, to check the scope, in order
+            return values  # checked with its key, minted under the write lock (_scope_check)
         if not holds(scope, values):
             raise ScopeError(f'{model.__name__} row is out of scope ({scope})')
         return values
+
+    def _scope_check(
+        self, model: type, rows: list[dict[str, Any]]
+    ) -> Callable[[list[Any]], None] | None:
+        """For a hyper model scoped on its key: a check of each row with the key minted for it,
+        inside the write (a row out of scope writes nothing)."""
+        scope = self._scope_of(model)
+        info = info_of(model)
+        if scope is None or info.key not in columns(scope):
+            return None
+
+        def check(ids: list[Any]) -> None:
+            for values, minted in zip(rows, ids, strict=True):
+                if not holds(scope, {**values, info.key: minted}):
+                    raise ScopeError(f'{model.__name__} row is out of scope ({scope})')
+
+        return check
 
     def set[M](self, model: type[M], key: Any, *assigns: Assign, **values: Any) -> M | None:
         """Update one row by key: `set(Task, k, status='done')`, or `Task.status.to('done')`.

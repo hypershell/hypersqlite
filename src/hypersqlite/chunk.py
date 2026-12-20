@@ -13,12 +13,20 @@ import threading
 import uuid
 import weakref
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Self
 
-from hypersqlite.catalog import HyperInfo, immediate, quote, registration, table_columns
+from hypersqlite.catalog import (
+    HyperInfo,
+    db_uri,
+    held_alone,
+    immediate,
+    quote,
+    registration,
+    table_columns,
+)
 from hypersqlite.errors import HyperError
 from hypersqlite.ids import register_functions
 
@@ -68,8 +76,8 @@ def replica_version(path: Path) -> tuple[uuid.UUID, int] | None:
 
 
 def chunk_uri(path: Path, mode: str = 'ro') -> str:
-    """A SQLite URI for a file, with an open mode."""
-    return f'{path.resolve().as_uri()}?mode={mode}'
+    """A SQLite URI for a file, with an open mode (and the VFS of a store held alone)."""
+    return db_uri(path, mode)
 
 
 CREATING = '.creating'  # the suffix of a chunk file being made (see _create)
@@ -129,7 +137,13 @@ def _create(path: Path, info: HyperInfo, chunk_id: uuid.UUID, busy_timeout: floa
     """
     temp = path.with_name(f'.{path.name}.{secrets.token_hex(6)}{CREATING}')
     try:
-        conn = sqlite3.connect(str(temp), timeout=busy_timeout, isolation_level=None)
+        alone = held_alone(temp)
+        conn = sqlite3.connect(
+            db_uri(temp) if alone else str(temp),
+            timeout=busy_timeout,
+            isolation_level=None,
+            uri=alone,
+        )
         try:
             conn.execute('PRAGMA auto_vacuum = INCREMENTAL')  # only before any table
             conn.execute('PRAGMA journal_mode = WAL')
@@ -162,9 +176,11 @@ class ChunkConnection(sqlite3.Connection):
     """A chunk's write connection. A statement that an update context's write guard refuses
     (an insert, or a key change) raises that context's HyperError at the statement, wherever
     the connection is handed out: update(), update_many(). Any other refusal of the guard (a
-    writer's id outside its window) stays sqlite3.IntegrityError, for the writer to name."""
+    writer's id outside its window) stays sqlite3.IntegrityError, for the writer to name.
+    Inside a writer's transaction, `mint` gives keys above every key the table holds."""
 
     table = ''
+    mint: Callable[[], uuid.UUID]
 
     def _refused(self, error: sqlite3.IntegrityError) -> HyperError | None:
         if GUARD not in str(error):
@@ -250,12 +266,14 @@ def open_chunk(
         except OSError as error:
             if error.errno not in _NO_LINKS:  # no hard links here: made in place, below
                 raise
+    alone = held_alone(path)
     conn = sqlite3.connect(
-        str(path),
+        db_uri(path) if alone else str(path),
         timeout=busy_timeout,
         isolation_level=None,
         check_same_thread=False,
         factory=ChunkConnection,
+        uri=alone,
     )
     conn.table = info.name
     conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')

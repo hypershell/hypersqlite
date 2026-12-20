@@ -286,12 +286,22 @@ class Gate:
 
 # ---------------------------------------------------------------- the filter grammar
 
+
+def _bool(text: str) -> bool:
+    """A bool in a query string: true or false (any case), 1 or 0."""
+    found = {'true': True, '1': True, 'false': False, '0': False}.get(text.lower())
+    if found is None:
+        raise ValueError(text)
+    return found
+
+
 PARSERS: dict[type, Callable[[str], Any]] = {
     str: str,
     int: int,
     float: float,
     uuid.UUID: uuid.UUID,
     datetime: datetime.fromisoformat,
+    bool: _bool,
 }
 
 

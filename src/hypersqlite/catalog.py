@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -111,10 +112,74 @@ def quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+# ---------------------------------------------------------------- a store held alone
+
+EXCLUSIVE_VFS = 'unix-excl'  # SQLite's: an exclusive lock on each file, its WAL index in memory
+_HELD: dict[Path, int] = {}  # resolved site folders this process holds alone, and their opens
+_OPEN: dict[Path, int] = {}  # resolved site folders this process has open the ordinary way
+_HELD_LOCK = threading.Lock()
+
+
+def _under(path: Path, roots: dict[Path, int]) -> bool:
+    return any(root == path or root in path.parents for root in roots)
+
+
+def held_alone(path: Path | str) -> bool:
+    """Whether a file lies in a site folder this process holds alone (Store(exclusive=True))."""
+    if not _HELD:
+        return False
+    return _under(Path(path).resolve(), _HELD)
+
+
+def hold(folder: Path, exclusive: bool) -> None:
+    """Count an open of a site folder in this process, in one mode or the other. The two never
+    mix in one process: SQLite would keep a file's WAL index in shared memory for one
+    connection and in this process's memory for another."""
+    root = folder.resolve()
+    with _HELD_LOCK:
+        mine, other = (_HELD, _OPEN) if exclusive else (_OPEN, _HELD)
+        if _under(root, other) or any(root in r.parents for r in other):
+            mode = 'the ordinary way' if exclusive else 'with exclusive=True'
+            raise ValueError(f'{folder} is open in this process {mode}: one mode per process')
+        mine[root] = mine.get(root, 0) + 1
+
+
+def release(folder: Path, exclusive: bool) -> None:
+    """The undoing of one `hold`."""
+    root = folder.resolve()
+    with _HELD_LOCK:
+        mine = _HELD if exclusive else _OPEN
+        if mine.get(root, 0) <= 1:
+            mine.pop(root, None)
+        else:
+            mine[root] -= 1
+
+
+def db_uri(path: Path | str, mode: str | None = None) -> str:
+    """A SQLite URI for a file: its open mode, if given, and the VFS of a store held alone.
+
+    In a store held alone a read opens the file read-write (and reads only): a read-only
+    connection cannot take the exclusive lock, and the first one in the process to open a file
+    in WAL mode would make and use a shared-memory file, the very thing the mode avoids.
+    """
+    alone = held_alone(path)
+    if alone and mode == 'ro':
+        mode = 'rw'
+    params = []
+    if mode is not None:
+        params.append(f'mode={mode}')
+    if alone:
+        params.append(f'vfs={EXCLUSIVE_VFS}')
+    uri = Path(path).resolve().as_uri()
+    return f'{uri}?{"&".join(params)}' if params else uri
+
+
 def connect(
     path: Path | str, *, busy_timeout: float = 30.0, uri: bool = False, wal: bool = True
 ) -> sqlite3.Connection:
     """Open a database in autocommit mode, WAL, with a busy timeout, and ts() registered."""
+    if not uri and held_alone(path):
+        path, uri = db_uri(path), True
     conn = sqlite3.connect(
         str(path), timeout=busy_timeout, isolation_level=None, uri=uri, check_same_thread=False
     )

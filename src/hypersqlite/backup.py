@@ -51,7 +51,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from hypersqlite.catalog import HyperInfo, immediate, load_hyper, open_index, quote
+from hypersqlite.catalog import HyperInfo, connect, immediate, load_hyper, open_index, quote
 from hypersqlite.chunk import (
     chunk_path,
     chunk_uri,
@@ -812,9 +812,7 @@ class _Heartbeat:
         while not self._stop.wait(LEASE_TTL / 5):
             expires = format_time(self.site.clock() + timedelta(seconds=LEASE_TTL))
             try:
-                with closing(
-                    sqlite3.connect(path, timeout=self.site.busy_timeout, isolation_level=None)
-                ) as conn:
+                with closing(connect(path, busy_timeout=self.site.busy_timeout, wal=False)) as conn:
                     renewed = conn.execute(
                         'UPDATE "_lease" SET expires = ? WHERE name = ? AND owner = ?',
                         (expires, LEASE, owner),

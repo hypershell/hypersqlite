@@ -18,6 +18,7 @@ import sqlite3
 import threading
 import uuid
 import weakref
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
@@ -40,12 +41,16 @@ from hypersqlite.catalog import (
     HyperInfo,
     bound_columns,
     connect,
+    db_uri,
     declared_types,
+    held_alone,
+    hold,
     immediate,
     load_hyper,
     open_index,
     quote,
     registration,
+    release,
     table_columns,
     tracking_ddl,
 )
@@ -53,6 +58,7 @@ from hypersqlite.chunk import (
     GUARD,
     Bounds,
     ChunkCache,
+    ChunkConnection,
     chunk_path,
     chunk_uri,
     compute_bounds,
@@ -72,6 +78,7 @@ from hypersqlite.errors import HyperError, IdRangeError
 from hypersqlite.ids import (
     MILLISECOND,
     IdMinter,
+    KeyRun,
     as_blob,
     as_uuid,
     format_time,
@@ -166,17 +173,60 @@ def _swap_active(
         raise HyperError(f'chunk {new} already exists in {table!r}')
 
 
-def _size_successor(conn: sqlite3.Connection, info: HyperInfo, now: datetime) -> uuid.UUID:
+def _size_successor(top: bytes, now: datetime) -> uuid.UUID:
     """The id for the chunk after a size-rotated one: fresh, and after every id it holds.
 
     Rows minted in the old chunk's last millisecond can sort after a fresh id at the same
     time; naming the new chunk after the largest keeps chunk ids in the order of their rows.
     """
     fresh = new_id(now)
-    (top,) = conn.execute(f'SELECT max({quote(info.key)}) FROM {quote(info.name)}').fetchone()
-    if top is not None and fresh.bytes <= top:
+    if fresh.bytes <= top:
         return id_after(top)
     return fresh
+
+
+def _newest_key(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID) -> bytes:
+    """The floor of the keys a live chunk's next transaction mints: the newest key it holds,
+    the floor its predecessor left it (`_set_floor`), or its own id, whichever is highest.
+
+    Read under the chunk's write lock, it is at or above every key committed to the table
+    before it (`_close`). A rotation names the next chunk above the old one's newest key
+    where it can (a size rotation always, a schedule one when the keys kept to their time),
+    and only otherwise records a floor in the new chunk's file.
+    """
+    (top,) = conn.execute(
+        f'SELECT max(coalesce((SELECT max({quote(info.key)}) FROM main.{quote(info.name)}), '
+        "x''), coalesce((SELECT value FROM main._meta WHERE key = 'floor'), x''), ?)",
+        (chunk_id.bytes,),
+    ).fetchone()
+    return top
+
+
+def _close(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID) -> bytes:
+    """Inside the chunk's write transaction: close it to writers; the floor of the next.
+
+    A writer reads the chunk's own state under the same lock before it writes (Writer.insert),
+    so once this commits no row lands in the chunk: its newest key is the floor of the next.
+    """
+    conn.execute("UPDATE _meta SET value = 'closing' WHERE key = 'state' AND value = 'active'")
+    return _newest_key(conn, info, chunk_id)
+
+
+def _reopen(conn: sqlite3.Connection) -> None:
+    """Undo `_close` when the rotation it began is refused: index.db still names the chunk
+    active (the caller holds index.db's lock), so writers may go on with it."""
+    with immediate(conn):
+        conn.execute("UPDATE _meta SET value = 'active' WHERE key = 'state' AND value = 'closing'")
+
+
+def _set_floor(conn: sqlite3.Connection, floor: bytes) -> None:
+    """Record the floor of a new chunk's keys: its predecessor's newest key (never lowered)."""
+    with immediate(conn):
+        conn.execute(
+            "INSERT INTO _meta (key, value) VALUES ('floor', ?) "
+            'ON CONFLICT (key) DO UPDATE SET value = max(value, excluded.value)',
+            (floor,),
+        )
 
 
 class _LeaseLost(Exception):  # noqa: N818 - internal signal, never escapes maintain()
@@ -271,11 +321,14 @@ def _arm(
 
 
 def _disarm(conn: sqlite3.Connection) -> None:
-    """Turn the write guard off (outside a transaction, after a COMMIT)."""
+    """Take the write guard off (outside a transaction, after a COMMIT): its triggers go, as a
+    trigger that never fires still costs every insert a statement journal (E35)."""
     try:
         conn.execute('UPDATE temp._hsq_guard SET armed = 0')
     except sqlite3.OperationalError:  # never armed on this connection, or the arming rolled back
         pass
+    conn.execute('DROP TRIGGER IF EXISTS temp._hsq_insert')
+    conn.execute('DROP TRIGGER IF EXISTS temp._hsq_rekey')
 
 
 def _alive(host: str, pid: int) -> bool:
@@ -471,6 +524,7 @@ class Writer:
         self.created: datetime | None = None
         self.deadline: datetime | None = None
         self._version: int | None = None
+        self._admit: tuple[tuple[bytes, Callable[[], bytes]], datetime]  # set by insert()
         # Every commit synced to the platform's storage before it returns (a map's pairs, which
         # must be safe on disk before the mark that vouches for them is set).
         self.durable = False
@@ -534,25 +588,55 @@ class Writer:
             boundary = following
         return boundary.replace(tzinfo=UTC)
 
-    def _rotate(self) -> None:
-        """Close the active chunk and register a new one, if still due and still ours."""
+    def _rotate(self, *, force: bool = False) -> None:
+        """Close the active chunk to writers, then register a new one: if still due (or, with
+        `force`, at once), and unless another process got there first.
+
+        Two steps, never one lock inside the other. Under the chunk's own write lock its state
+        becomes closing, so no writer commits to it after (Writer.insert reads that state under
+        the same lock), and its newest key is read. Then under index.db's lock the new chunk is
+        made with that key as the floor of its own, and becomes active. A writer that finds the
+        chunk closed while index.db still names it active (a rotation between its two steps, or
+        one that died there) finishes the rotation itself (`force`).
+        """
         now = self.site.clock()
+        seen = self.active
+        assert self.info is not None
+        with self._chunk() as conn, immediate(conn):
+            state = meta_state(conn)
+            if state == 'sealed':  # sealed under us: index.db has moved on
+                self._version = None
+                return
+            assert seen is not None
+            if state == 'active':
+                if not force and not self._due(now):
+                    return
+                top = _close(conn, self.info, seen)
+            else:
+                top = _newest_key(conn, self.info, seen)
         with immediate(self.index):
-            seen = self.active
             info = load_hyper(self.index, self.table)
             row = self._active_row()
             version = self._data_version()
-            self._adopt(info, row)
-            if as_uuid(row[0]) != seen or not self._due(now):  # adopted another's, or not due
+            if as_uuid(row[0]) != seen:  # another process registered the next chunk
                 self._version = version
+                self._adopt(info, row)
                 return
             if info.rotation.schedule is not None:
-                new = id_floor(self._boundary(now))
+                due = self.deadline is not None and now >= self.deadline
+                new = id_floor(self._boundary(now) if due else now)  # not due: as rotate() does
             else:
-                with self._chunk() as conn:
-                    new = _size_successor(conn, info, now)
+                new = _size_successor(top, now)
             stamp = format_time(now)
-            _swap_active(self.index, self.table, row[0], new, stamp)
+            try:
+                if top >= new.bytes:  # its id is not above every key: the floor goes in its file
+                    with self.site._chunk(info, new) as made:
+                        _set_floor(made, top)
+                _swap_active(self.index, self.table, row[0], new, stamp)
+            except BaseException:  # refused: the old chunk stays active, and open to writers
+                with self._chunk() as conn:
+                    _reopen(conn)
+                raise
         self._version = version
         self._adopt(info, (new.bytes, stamp))
 
@@ -576,17 +660,26 @@ class Writer:
         return low, lambda: id_floor(clock() + tolerance + MILLISECOND).bytes
 
     @contextmanager
-    def insert(self) -> Iterator[sqlite3.Connection]:
+    def insert(self, *, guard: bool = True) -> Iterator[sqlite3.Connection]:
         """The active chunk's connection inside BEGIN IMMEDIATE; commits on exit.
 
         Rows are routed by arrival: they land in the active chunk whatever their id. Every
         inserted or re-keyed id must be a UUIDv7 no further from now than the table's
         id_tolerance; one that is not raises IdRangeError, and nothing of the transaction is
         kept. `new_id()` is an SQL function on the connection, minting at the site's clock.
+
+        With `guard` (raw SQL), a trigger checks every key the statements write. Without it the
+        caller passes every key it writes to `admit` first, and the table has no trigger: a
+        trigger makes SQLite journal each statement's pages to a temporary file, which costs a
+        table with several indexes most of its insert rate (E35).
         """
-        for _ in range(RETRIES):
+        closed: uuid.UUID | None = None
+        stuck = 0  # tries that found no new chunk: a chunk another writer closed is progress
+        while stuck < RETRIES:
             self._refresh()
-            if self._due(self.site.clock()):
+            if closed is not None and closed == self.active:  # a rotation did not finish
+                self._rotate(force=True)
+            elif self._due(self.site.clock()):
                 self._rotate()
             assert self.info is not None
             with self._chunk() as conn:
@@ -594,25 +687,30 @@ class Writer:
                     for pragma in DURABLE:
                         conn.execute(pragma)
                 conn.execute('BEGIN IMMEDIATE')
-                if meta_state(conn) == 'sealed':  # sealed under us since we last looked
+                state = meta_state(conn)
+                if state != 'active':  # closed or sealed under us since we last looked
                     conn.execute('ROLLBACK')
                     self._version = None
+                    if state != 'closing' or self.active == closed:
+                        stuck += 1
+                    closed = self.active if state == 'closing' else None
                     continue
                 started = self.site.clock()
-                _arm(conn, self.info, window=self._window())
-                conn.create_function('new_id', 0, lambda: self.site.new_id().bytes)
+                window = self._window()
+                self._admit = window, started
+                if guard:
+                    _arm(conn, self.info, window=window)
+                assert isinstance(conn, ChunkConnection) and self.active is not None
+                mint = KeyRun(self.site.clock, _newest_key(conn, self.info, self.active))
+                conn.mint = mint
+                conn.create_function('new_id', 0, lambda mint=mint: mint().bytes)
                 try:
                     yield conn
                 except sqlite3.IntegrityError as error:
                     if conn.in_transaction:
                         conn.execute('ROLLBACK')
                     if GUARD in str(error):
-                        raise IdRangeError(
-                            f'an id inserted into {self.table!r} is not a UUIDv7 within '
-                            f'{timedelta(seconds=self.info.id_tolerance)} of '
-                            f'{format_time(started)} (rows are routed by arrival: let the '
-                            f'library mint ids)'
-                        ) from error
+                        raise self._out_of_range(started) from error
                     raise
                 except BaseException:
                     if conn.in_transaction:
@@ -620,9 +718,28 @@ class Writer:
                     raise
                 if conn.in_transaction:
                     conn.execute('COMMIT')
-                _disarm(conn)
+                if guard:
+                    _disarm(conn)
                 return
         raise HyperError(f'could not find a writable active chunk for {self.table!r}')
+
+    def admit(self, keys: Iterable[uuid.UUID]) -> None:
+        """Inside insert(guard=False): refuse, as the guard would, a key that is not a UUIDv7
+        within the table's id tolerance of now (IdRangeError, and the caller writes nothing)."""
+        (low, high), started = self._admit
+        top = high()
+        for key in keys:
+            raw = key.bytes
+            if (key.int >> 76) & 0xF != 7 or raw < low or raw >= top:
+                raise self._out_of_range(started)
+
+    def _out_of_range(self, started: datetime) -> IdRangeError:
+        assert self.info is not None
+        return IdRangeError(
+            f'an id inserted into {self.table!r} is not a UUIDv7 within '
+            f'{timedelta(seconds=self.info.id_tolerance)} of {format_time(started)} (rows are '
+            f'routed by arrival: let the library mint ids)'
+        )
 
 
 def unregistered(
@@ -690,6 +807,64 @@ def unregistered_error(table: str, found: Path) -> HyperError:
     )
 
 
+OWNER = '.held'  # a site held alone: which process holds it, for the refusal's message
+
+
+def _held_message(site: Path) -> str:
+    try:
+        owner = json.loads((site / OWNER).read_text())
+        who = f'process {owner["pid"]} on {owner["host"]}, since {owner["since"]}'
+    except OSError, ValueError, KeyError, TypeError:
+        who = 'another process'
+    return (
+        f'{site} is held by {who}: a site opened with exclusive=True admits one process, and '
+        'any other is refused at once (close it there first)'
+    )
+
+
+def _claim(site: Path, busy_timeout: float) -> sqlite3.Connection:
+    """Take index.db's exclusive lock for this process, or refuse at once; record the owner.
+
+    A write takes the lock (unix-excl holds it from the first write until the last connection
+    to the file in this process closes), so it is tried with no wait: a process that has the
+    site open either way holds a lock that refuses it.
+    """
+    conn = sqlite3.connect(
+        db_uri(site / INDEX), uri=True, timeout=0, isolation_level=None, check_same_thread=False
+    )
+    try:
+        conn.execute('PRAGMA journal_mode = WAL')
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('COMMIT')
+    except sqlite3.OperationalError as error:
+        conn.close()
+        if 'locked' in str(error) or 'busy' in str(error):
+            raise HyperError(_held_message(site)) from error
+        raise
+    conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')
+    record = {'host': HOST, 'pid': os.getpid(), 'since': format_time(datetime.now(UTC))}
+    staged = site / f'{OWNER}.{os.getpid()}'
+    staged.write_text(json.dumps(record))
+    staged.replace(site / OWNER)
+    return conn
+
+
+def _refuse_if_held(site: Path) -> None:
+    """Refuse at once a site another process holds alone. Its record says one may; a read with
+    no wait says whether that process still holds the lock (a record left by one that was
+    killed is removed). With no record, the site is opened as always."""
+    if not (site / OWNER).exists() or not (site / INDEX).exists():
+        return
+    try:
+        with closing(sqlite3.connect(site / INDEX, timeout=0, isolation_level=None)) as conn:
+            conn.execute('PRAGMA schema_version').fetchone()
+    except sqlite3.OperationalError as error:
+        if 'locked' in str(error) or 'busy' in str(error):
+            raise HyperError(_held_message(site)) from error
+        raise
+    (site / OWNER).unlink(missing_ok=True)  # its owner is gone
+
+
 class Site:
     """A database directory: index.db plus one folder of chunk files per hyper table."""
 
@@ -703,8 +878,13 @@ class Site:
         clock: Clock,
         cache_size: int = CACHE_SIZE,
         use_extension: bool = True,
+        exclusive: bool = False,
+        holder: sqlite3.Connection | None = None,
     ) -> None:
         self.path = path
+        self.exclusive = exclusive
+        self._holder = holder  # held alone: the connection that keeps index.db's lock
+        self._released = False
         self.busy_timeout = busy_timeout
         self.extension_directory = extension_directory
         self.use_extension = use_extension
@@ -737,6 +917,7 @@ class Site:
         clock: Clock | None = None,
         cache_size: int = CACHE_SIZE,
         use_extension: bool = True,
+        exclusive: bool = False,
     ) -> Self:
         """Open a site directory, creating it if allowed.
 
@@ -744,13 +925,31 @@ class Site:
         `extension_directory` is where DuckDB finds its sqlite extension, which converts
         snapshots to Parquet; without it (or with `use_extension=False`) rows stream through
         Python instead (E10). Nothing is ever installed.
+
+        `exclusive` holds the site for this process alone until it closes: every file is
+        opened with SQLite's unix-excl VFS, which takes an exclusive lock on it and keeps its
+        WAL index in this process's memory, so no shared memory is used. Another process that
+        opens the site, either way, is refused at once (HyperError) and never waits.
         """
         site = Path(path)
         if create:
             site.mkdir(parents=True, exist_ok=True)
         elif not (site / INDEX).exists():
             raise FileNotFoundError(f'no site at {site}')
-        index = open_index(site / INDEX, busy_timeout=busy_timeout)
+        hold(site, exclusive)
+        holder = None
+        try:
+            if exclusive:
+                holder = _claim(site, busy_timeout)
+            else:
+                _refuse_if_held(site)
+            index = open_index(site / INDEX, busy_timeout=busy_timeout)
+        except BaseException:
+            if holder is not None:
+                holder.close()
+                (site / OWNER).unlink(missing_ok=True)
+            release(site, exclusive)
+            raise
         return cls(
             site,
             index,
@@ -759,6 +958,8 @@ class Site:
             clock=clock or _utc_now,
             cache_size=cache_size,
             use_extension=use_extension,
+            exclusive=exclusive,
+            holder=holder,
         )
 
     def _hold(self, conn: sqlite3.Connection) -> _Held:
@@ -792,6 +993,12 @@ class Site:
         for held in indexes:
             held.close()
         self._local = threading.local()
+        if not self._released:
+            self._released = True
+            if self._holder is not None:
+                (self.path / OWNER).unlink(missing_ok=True)
+                self._holder.close()
+            release(self.path, self.exclusive)
 
     def __enter__(self) -> Self:
         return self
@@ -1010,7 +1217,11 @@ class Site:
         made += [temp, final]
         with closing(open_chunk(temp, info, chunk_id, busy_timeout=self.busy_timeout)) as conn:
             if copy:
-                conn.execute('ATTACH DATABASE ? AS src', (str(self.path / INDEX),))
+                source = self.path / INDEX
+                conn.execute(
+                    'ATTACH DATABASE ? AS src',
+                    (db_uri(source) if held_alone(source) else str(source),),
+                )
                 # Plain BEGIN: IMMEDIATE would also lock src, which idx already holds.
                 conn.execute('BEGIN')
                 conn.execute(f'INSERT INTO main.{name} SELECT * FROM src.{name}')
@@ -1126,23 +1337,42 @@ class Site:
         grace has passed) and a new one becomes active. A size-rotated table gets a fresh id.
         A schedule-rotated table names the new chunk id_floor(now): an off-schedule boundary,
         after which the schedule carries on from the next scheduled time.
+
+        The old chunk is closed to writers under its own lock first, as a policy rotation
+        does (Writer._rotate), so every key the new chunk takes is above every key the old one
+        holds. If another process registers a new chunk in between, that one is returned.
         """
         now = self.clock()
         stamp = format_time(now)
+        info = self.info(table)
+        (old,) = self._active(table)
+        with self._chunk(info, as_uuid(old)) as conn, immediate(conn):
+            top = _close(conn, info, as_uuid(old))
         with immediate(self.index):
             info = load_hyper(self.index, table)
-            row = self.index.execute(
-                f"SELECT id FROM {quote(table)} WHERE state = 'active'"
-            ).fetchone()
-            if row is None:
-                raise HyperError(f'hyper table {table!r} has no active chunk')
+            (active,) = self._active(table)
+            if active != old:
+                return as_uuid(active)
             if info.rotation.schedule is not None:
                 new = id_floor(now)
             else:
-                with self._chunk(info, as_uuid(row[0])) as conn:
-                    new = _size_successor(conn, info, now)
-            _swap_active(self.index, table, row[0], new, stamp)
+                new = _size_successor(top, now)
+            try:
+                if top >= new.bytes:  # as Writer._rotate
+                    with self._chunk(info, new) as made:
+                        _set_floor(made, top)
+                _swap_active(self.index, table, old, new, stamp)
+            except BaseException:  # refused: the old chunk stays active, and open to writers
+                with self._chunk(info, as_uuid(old)) as conn:
+                    _reopen(conn)
+                raise
         return new
+
+    def _active(self, table: str) -> tuple[bytes]:
+        row = self.index.execute(f"SELECT id FROM {quote(table)} WHERE state = 'active'").fetchone()
+        if row is None:
+            raise HyperError(f'hyper table {table!r} has no active chunk')
+        return row
 
     def rotate_due(self, table: str) -> bool:
         """Rotate the active chunk if its policy says it is due, with or without a writer.
@@ -1419,6 +1649,90 @@ class Site:
             index.execute('COMMIT')
         chunks = [self._ref(table, row) for row in rows]
         return Plan(self, table, info.key, predicate, prune, sql, params, chunks)
+
+    def unless_column(self, info: HyperInfo, column: str) -> None:
+        """Refuse a column that cannot say whether a row is present without reading every chunk:
+        it must keep bounds (a stats column), have an index of its own, and never be NULL."""
+        found = {c.name: c for c in table_columns(info.ddl[0])}
+        where = f'{info.name}.{column}'
+        if column not in found:
+            raise ValueError(f'no such column in {info.name!r}: {column!r}')
+        if column == info.key:
+            raise ValueError(f'{where} is the key: the library mints it, so no row has it yet')
+        if column not in info.stats:
+            raise ValueError(f'{where} keeps no bounds: finding a value would read every chunk')
+        if not any(_leads(statement, column) for statement in info.ddl[1:]):
+            raise ValueError(f'{where} needs an index of its own to find a value in a chunk')
+        if not found[column].notnull:
+            raise ValueError(f'{where} may be NULL, and a NULL is never present')
+        if found[column].type == 'TEXT' and COLLATE.search(info.ddl[0]):
+            raise ValueError(f'{where}: TEXT with a collation is not looked up yet')
+
+    def present(
+        self,
+        info: HyperInfo,
+        column: str,
+        values: Sequence[Any],
+        conn: sqlite3.Connection,
+        active: uuid.UUID,
+    ) -> set[Any]:
+        """Of these values (as stored), those a row of the table already holds in `column`.
+
+        The active chunk is read through `conn`, the writer's connection inside its write
+        transaction, so a row another writer committed before the lock was taken is seen. Every
+        other chunk is closed to writers, and is read if its bounds on the column may hold one
+        of the values: a plan by the values' range, then each sealed chunk only for the values
+        inside its own bounds. Values arriving near the order they were made (uuid7) keep a
+        chunk or two.
+        """
+        ordered = sorted(set(values))
+        if not ordered:
+            return set()
+        found: set[Any] = set()
+        name, col = quote(info.name), quote(column)
+
+        def probe(reader: sqlite3.Connection, wanted: list[Any]) -> None:
+            for start in range(0, len(wanted), 500):
+                part = wanted[start : start + 500]
+                marks = ', '.join('?' * len(part))
+                rows = reader.execute(
+                    f'SELECT {col} FROM main.{name} WHERE {col} IN ({marks})', part
+                )
+                found.update(value for (value,) in rows)
+
+        probe(conn, ordered)
+        plan = self.plan(info.name, Col(column).between(ordered[0], ordered[-1]))
+        sealed = [c.id for c in plan.chunks if c.state == 'sealed' and not c.dirty]
+        bounds = self._column_bounds(info, column, sealed)
+        for chunk in plan.chunks:
+            if chunk.id == active:
+                continue
+            wanted = ordered
+            if chunk.id in bounds:
+                low, high = bounds[chunk.id]
+                wanted = ordered[bisect_left(ordered, low) : bisect_right(ordered, high)]
+            wanted = [value for value in wanted if value not in found]
+            if wanted and chunk.path.exists():
+                with closing(chunk.read()) as reader:
+                    probe(reader, wanted)
+        return found
+
+    def _column_bounds(
+        self, info: HyperInfo, column: str, ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, tuple[Any, Any]]:
+        """The recorded bounds of a stats column on these sealed chunks (none if no row)."""
+        low, high, _ = (quote(n) for n in bound_columns(column))
+        out: dict[uuid.UUID, tuple[Any, Any]] = {}
+        for start in range(0, len(ids), 500):
+            part = ids[start : start + 500]
+            marks = ', '.join('?' * len(part))
+            for chunk_id, lo, hi in self.index.execute(
+                f'SELECT id, {low}, {high} FROM {quote(info.name)} WHERE id IN ({marks})',
+                [i.bytes for i in part],
+            ):
+                if lo is not None and hi is not None:
+                    out[as_uuid(chunk_id)] = (lo, hi)
+        return out
 
     def recorded(
         self, table: str, predicate: Pred | None, ids: Sequence[uuid.UUID]

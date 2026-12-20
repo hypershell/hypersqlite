@@ -25,9 +25,11 @@ A model is a `msgspec.Struct` subclass: the table (a STRICT `CREATE TABLE`), the
 returns and the type a service encodes. Fields are keyword-only on every model.
 
 `Table` is an ordinary table and needs one `Key[...]` column. `Hyper` is a hyper table: its key is
-`id: Key[UUID] = MINT`, declared by the base. Column types are `str`, `int`, `float`, `bytes`,
-`UUID` and `datetime` (stored as ISO text, in UTC when the value is aware, so the text orders
-as the instants do; conditions bind their values the same way), each optionally `| None`.
+`id: Key[UUID] = MINT`, declared by the base. Column types are `str`, `int`, `float`, `bool`,
+`bytes`, `UUID` and `datetime`, each optionally `| None`. A `datetime` is stored as ISO text,
+in UTC when the value is aware, so the text orders as the instants do, and conditions bind
+their values the same way. A `bool` is stored as INTEGER 0 or 1 and read back as `False` or
+`True` on every route.
 
 | Class keyword | Meaning |
 |---|---|
@@ -86,7 +88,7 @@ map when its model loses it ([guide](guide.md#versions-under-a-stable-id-mapped)
 
 | Form | Condition |
 |---|---|
-| `col == v`, `!=`, `<`, `<=`, `>`, `>=` | `v` must be a `T`: checked by the checker and when built (NaN, and a bool for an int, are refused) |
+| `col == v`, `!=`, `<`, `<=`, `>`, `>=` | `v` must be a `T`: checked by the checker and when built (NaN, a bool for an int and an int for a bool are refused) |
 | `col == None`, `col != None`, `col.is_null()`, `col.not_null()` | NULL tests |
 | `col.between(lo, hi)`, `col.isin(values)` | `lo <= col <= hi`; `col IN (...)` |
 | `col.startswith(prefix)` | text columns only: `prefix <= col < after(prefix)`, where `after` advances the last character by one code point (past the surrogates; a last U+10FFFF is dropped and the one before advanced; none past U+10FFFF alone). `''` is `col IS NOT NULL` |
@@ -128,8 +130,18 @@ short for `Model.where().newest(n)`. Each method returns a new query.
 | `.where(cond)` | and a condition (on the model's columns, or the joined table's) |
 | `.order(*orders)` | order; the key is appended, so a limit keeps the same rows on every route |
 | `.limit(n)` | the first n |
-| `.newest(n)`, `.oldest(n)` | by key, newest first or oldest first |
+| `.newest(n)`, `.oldest(n)` | by key, newest first or oldest first: on a `Hyper`, the last or first rows committed (below) |
 | `.page(Page(after=key, size=50))` | the rows older than `after`, newest first (a uuid7 cursor) |
+
+**Keys in commit order.** A `Hyper` key the library mints is a uuid7 at the store's clock, and
+within a table it is also in commit order, for every process and thread that writes it: once a
+read returns key K, no row of the table commits later with a key at or below K. A reader that
+asks `Model.where(Model.id > cursor).oldest(n)` and moves its cursor to the last key it got sees
+every row once, across rotations. When the clock is behind the newest key, the new key is the
+next one above it, so a key may name a time a little after its row was written. The promise
+covers `insert`, `insert_many`, the awaitable store, a role's store and `new_id()` in the
+engine's `table.batch()`; a key given to the engine (`table.insert` with an id, or raw SQL in a
+batch) is checked against `id_tolerance` only, and may fall below the newest.
 | `.join(Host)` | an inner join through the model's `Ref[Host]` (one join, to an ordinary table) |
 | `.group(*cols)` | group by |
 | `.agg(name=aggregate, ...)` | aggregates: a `Query[dict[str, Any]]`; a group, `min` or `max` of a `UUID` or `datetime` column comes back as that type on every route |
@@ -152,6 +164,7 @@ Store(
     busy_timeout=30.0,
     test_mode=None,
     maps=True,
+    exclusive=False,
 )
 ```
 
@@ -172,6 +185,11 @@ roles, for `as_role`. `busy_timeout` is how long, in seconds, to wait for a lock
 holds. `test_mode` (default: `HYPERSQLITE_TEST_MODE`) turns pruning off, maps included.
 `maps=False` reads every query without the maps of `Mapped` columns, which maintenance still
 keeps: the same rows, in the same order. `db.maps` is the same switch on an open store.
+`exclusive=True` holds the store for this process alone, from open to close: another process
+that opens it, either way, gets a `HyperError` at once that names the holder, and one that holds
+it refuses to open a store another process has open. Threads, the awaitable store,
+maintenance, replicas and backups work as before. A process opens a store in one mode only
+([guide](guide.md#a-store-one-process-holds)).
 
 | Call | Returns |
 |---|---|
@@ -182,6 +200,7 @@ keeps: the same rows, in the same order. `db.maps` is the same switch on an open
 | `db.explain(query)` | the route, the schedule, the predicate and the chunks kept |
 | `db.insert(row)`, `db.insert(Model, data)` | one row: the row back, a MINT key minted; `data` is a mapping or a Struct, and a column left out takes the scope's equality, else the model's default. A sequence is a TypeError that names `insert_many`. A hyper row's id is always minted: a row that gives one is a TypeError, and nothing is written |
 | `db.insert_many(rows)`, `db.insert_many(Model, [data, ...])` | rows of one model in one transaction: the rows back in order, MINT keys minted; an empty sequence returns `[]`. A batch with one hyper row that gives its id is refused whole |
+| `db.insert_many(rows, unless=Model.col)` | on a `Hyper`: only the rows whose value of `col` no row of the table holds, in any chunk, and the first of those a call gives twice; the rows written come back, in order, keys minted. `col` is the model's, `Stat` and `Indexed`, not the key and never `None`; any other is a TypeError when the call is made, before anything is read. A scoped store raises ScopeError. Two processes writing the same value at once write it once |
 | `db.set(Model, key, *assigns, **values)` | the updated row, or None when no row has the key |
 | `db.set_many(Model, {key: values, ...})` | a `WriteReport`; `values` is a mapping or a list of `.to()` assignments. Every row is checked and every key found before the first write; one transaction on an ordinary table, one per chunk on a hyper table, in order, stopping at the first failure |
 | `db.set_where(query, *assigns, **values)` | a `WriteReport`: one transaction per chunk with a row to set, in order (a chunk with none is not touched); stops at the first failure |

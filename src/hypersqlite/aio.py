@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, overload
 import msgspec
 
 from hypersqlite.block import as_caller, hold, owner
-from hypersqlite.expr import Assign, Where
+from hypersqlite.expr import Assign, Column, Where
 from hypersqlite.hatch import run
 from hypersqlite.planner import Planned
 from hypersqlite.query import Query
@@ -139,14 +139,23 @@ class Store:
 
     @overload
     async def insert_many[M](
-        self, model: type[M], data: Sequence[Mapping[str, Any] | msgspec.Struct], /
+        self,
+        model: type[M],
+        data: Sequence[Mapping[str, Any] | msgspec.Struct],
+        /,
+        *,
+        unless: Column[Any] | None = None,
     ) -> list[M]: ...
     @overload
-    async def insert_many[M](self, rows: Sequence[M], /) -> list[M]: ...
-    async def insert_many(self, rows: Any, data: Any = None, /) -> list[Any]:
+    async def insert_many[M](
+        self, rows: Sequence[M], /, *, unless: Column[Any] | None = None
+    ) -> list[M]: ...
+    async def insert_many(
+        self, rows: Any, data: Any = None, /, *, unless: Column[Any] | None = None
+    ) -> list[Any]:
         if data is None:
-            return await self._run(self.sync.insert_many, rows)
-        return await self._run(self.sync.insert_many, rows, data)
+            return await self._run(self.sync.insert_many, rows, unless=unless)
+        return await self._run(self.sync.insert_many, rows, data, unless=unless)
 
     async def set[M](self, model: type[M], key: Any, *assigns: Assign, **values: Any) -> M | None:
         return await self._run(self.sync.set, model, key, *assigns, **values)

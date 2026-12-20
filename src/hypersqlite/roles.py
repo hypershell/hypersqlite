@@ -512,8 +512,9 @@ class RoleStore:
         made: Any = self._store.insert(model, item)
         return self._project(model, made)
 
-    def insert_many(self, rows: Any, data: Any = None, /) -> list[Any]:
-        """Insert rows of one model in one transaction, as `insert` checks each."""
+    def insert_many(self, rows: Any, data: Any = None, /, *, unless: Any = None) -> list[Any]:
+        """Insert rows of one model in one transaction, as `insert` checks each; `unless` as the
+        store's (refused where the role's scope covers the model)."""
         from hypersqlite.store import _many
 
         if isinstance(rows, type):
@@ -528,7 +529,7 @@ class RoleStore:
         if not batch:
             return []
         self._may_insert(model, batch)
-        made: list[Any] = self._store.insert_many(model, batch)
+        made: list[Any] = self._store.insert_many(model, batch, unless=unless)
         return [self._project(model, row) for row in made]
 
     def _may_insert(self, model: type, batch: Sequence[Any]) -> None:

@@ -490,7 +490,11 @@ class Table:
     # ------------------------------------------------------------ writing
 
     def new_id(self) -> uuid.UUID:
-        """A fresh uuid7 key at the store's clock, after any minted before it in this process."""
+        """A fresh uuid7 key at the store's clock, after any minted before it in this process.
+
+        A key minted here, outside a write, is not in commit order: a row inserted with it can
+        commit after a row with a higher key. Leave the key out of `insert`, or call the SQL
+        function new_id() inside `batch()`, for a key minted under the write lock."""
         return self.store.new_id()
 
     def _writer_for(self) -> Any:
@@ -505,39 +509,104 @@ class Table:
 
         On a hyper table, new_id() is an SQL function on the connection, rows land in the
         active chunk whatever their id (routing by arrival), and an id further from now than
-        the table's id tolerance raises IdRangeError, rolling the whole batch back.
+        the table's id tolerance raises IdRangeError, rolling the whole batch back. A key
+        new_id() mints is above every key committed to the table before the batch began, so
+        keys it mints are in commit order across processes; a key the caller gives is not.
         """
         if not self.is_hyper:
             with immediate(self.store._write_index()) as conn:
                 yield conn
             return
         with self._writer_for().insert() as conn:
-            conn.create_function('new_id', 0, lambda: self.store.new_id().bytes)
             yield conn
 
-    def insert(self, rows: Iterable[Mapping[str, Any]]) -> list[uuid.UUID] | None:
+    @contextmanager
+    def _insert_batch(self) -> Iterator[sqlite3.Connection]:
+        """batch(), for insert(): every key is passed to the writer's admit() before it is
+        written, so the table needs no trigger to check them."""
+        if not self.is_hyper:
+            with immediate(self.store._write_index()) as conn:
+                yield conn
+            return
+        with self._writer_for().insert(guard=False) as conn:
+            yield conn
+
+    def insert(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+        *,
+        check: Callable[[list[uuid.UUID]], None] | None = None,
+        unless: str | None = None,
+    ) -> list[uuid.UUID | None] | None:
         """INSERT INTO t (keys) VALUES (?, ...) for each mapping, in one transaction.
 
         On a hyper table the library mints the key for rows without one and returns every
-        row's key, in order. Keys of the mappings must be columns of the table.
+        row's key, in order. A minted key is minted inside the write transaction, above every
+        key already committed to the table: within a table, the order of minted keys is the
+        order their rows commit in, for every process. A key a row gives is kept as given (it
+        must lie within the table's id tolerance) and is outside that promise. `check`, if
+        given, is called with the keys of the rows to be written once they are minted, before
+        any row is written; raising there writes nothing. Keys of the mappings must be columns
+        of the table.
+
+        `unless` (a hyper table's column) writes only the rows whose value in that column no
+        row of the table holds yet, in any chunk, and the first of several rows in the call
+        that share one: a skipped row's place in the list returned holds None. The lookup is
+        made under the active chunk's write lock, so two writers that both use `unless` on the
+        column never both write a value. The column must keep bounds (a stats column), have an
+        index of its own, and never be NULL; any other is refused before anything is read.
         """
         hyper, key = self.is_hyper, self.key
-        ids: list[uuid.UUID] = []
-        groups: dict[tuple[str, ...], list[tuple]] = {}
-        for row in rows:
-            row = dict(row)
+        prepared = [dict(row) for row in rows]
+        names = {name for row in prepared for name in row}
+        if unknown := sorted(name for name in names if name not in self.columns):
+            raise ValueError(f'no such columns in {self.name!r}: {unknown}')
+        site = self.store.site
+        if unless is not None:
+            if not hyper:
+                raise ValueError(f'unless= is for a hyper table: {self.name!r} is not one')
+            site.unless_column(site.info(self.name), unless)
+            if any(unless not in row for row in prepared):
+                raise ValueError(f'unless={unless!r}: every row must give {unless!r}')
+        ids: list[uuid.UUID | None] = []
+        with self._insert_batch() as conn:
+            kept, written = prepared, None
+            if unless is not None:
+                writer = self._writer_for()
+                assert writer.info is not None and writer.active is not None
+                taken = site.present(
+                    writer.info, unless, [row[unless] for row in prepared], conn, writer.active
+                )
+                kept, written = [], []
+                for row in prepared:
+                    fresh = row[unless] not in taken
+                    written.append(fresh)
+                    if fresh:
+                        taken.add(row[unless])
+                        kept.append(row)
             if hyper:
-                minted = as_uuid(row[key]) if row.get(key) is not None else self.new_id()
-                ids.append(minted)
-                row[key] = minted.bytes
-            groups.setdefault(tuple(row), []).append(tuple(row.values()))
-        for names in groups:
-            if unknown := [name for name in names if name not in self.columns]:
-                raise ValueError(f'no such columns in {self.name!r}: {unknown}')
-        with self.batch() as conn:
-            for names, values in groups.items():
-                marks = ', '.join('?' * len(names))
-                columns = ', '.join(quote(name) for name in names)
+                mint = conn.mint  # type: ignore[attr-defined]
+                minted: list[uuid.UUID] = []
+                for row in kept:
+                    given = row.get(key)
+                    new = mint() if given is None else as_uuid(given)
+                    minted.append(new)
+                    row[key] = new.bytes
+                self._writer_for().admit(minted)
+                if check is not None:
+                    check(minted)
+                keys = iter(minted)
+                ids = (
+                    list(minted)
+                    if written is None
+                    else [next(keys) if w else None for w in written]
+                )
+            groups: dict[tuple[str, ...], list[tuple]] = {}
+            for row in kept:
+                groups.setdefault(tuple(row), []).append(tuple(row.values()))
+            for columns_of, values in groups.items():
+                marks = ', '.join('?' * len(columns_of))
+                columns = ', '.join(quote(name) for name in columns_of)
                 conn.executemany(
                     f'INSERT INTO {quote(self.name)} ({columns}) VALUES ({marks})', values
                 )
@@ -698,6 +767,7 @@ class Store:
         test_mode: bool | None = None,
         busy_timeout: float = 30.0,
         extension_directory: str | os.PathLike[str] | None = None,
+        exclusive: bool = False,
     ) -> None:
         self.path = Path(path)
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -711,6 +781,7 @@ class Store:
             clock=self.clock,
             busy_timeout=busy_timeout,
             extension_directory=extension_directory,
+            exclusive=exclusive,
         )
         self.index = connect(self.path / INDEX, busy_timeout=busy_timeout)
         self.index.set_authorizer(self._authorizer)

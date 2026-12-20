@@ -138,6 +138,10 @@ def _checked(info: ColumnInfo, value: Any) -> Any:
         return float(value)
     if kind is int and (isinstance(value, bool) or not isinstance(value, int)):
         raise TypeError(f'{info.qualname} is INTEGER: {value!r} is not an int')
+    if kind is bool:
+        if not isinstance(value, bool):
+            raise TypeError(f'{info.qualname} is a bool: {value!r} is not True or False')
+        return int(value)  # as stored: both engines compare 0 and 1 alike
     if kind is uuid.UUID:
         if isinstance(value, uuid.UUID):
             return value

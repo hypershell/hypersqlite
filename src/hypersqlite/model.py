@@ -90,6 +90,7 @@ SQL_TYPES: dict[type, str] = {
     float: 'REAL',
     bytes: 'BLOB',
     datetime: 'TEXT',
+    bool: 'INTEGER',  # stored as 0 or 1, read back as False or True
 }
 POLICY_KEYWORDS = ('table', 'rotate', 'grace', 'columnar_after', 'id_tolerance', 'map_rotate')
 MAP_TYPES = (uuid.UUID, str, int, bytes)  # the types a Mapped column may hold

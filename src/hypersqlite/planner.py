@@ -91,6 +91,8 @@ def _converter(info: ColumnInfo) -> Callable[[Any], Any] | None:
         return lambda v: v if v is None or isinstance(v, uuid.UUID) else uuid.UUID(bytes=v)
     if info.python is datetime:
         return lambda v: v if v is None or isinstance(v, datetime) else datetime.fromisoformat(v)
+    if info.python is bool:
+        return lambda v: v if v is None else bool(v)
     return None
 
 
@@ -314,7 +316,8 @@ def _duck_agg(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> str:
             return 'count(*)' if c is None else f'count({c})'
         case 'sum':
             # fsum: compensated, as SQLite's sum(); a HUGEINT sum comes back as a Python int
-            return f'sum({c})' if agg.info.python is int else f'fsum({c})'  # type: ignore[union-attr]
+            whole = agg.info.python in (int, bool)  # type: ignore[union-attr]
+            return f'sum({c})' if whole else f'fsum({c})'
         case 'count_distinct':
             return f'count(DISTINCT {c})'
         case 'quantile':
@@ -567,7 +570,7 @@ def _duck_partials(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> list[str]
             return [_duck_agg(agg, col), f'count({c})'] if _floats(agg) else [_duck_agg(agg, col)]
         case 'avg':
             assert agg.info is not None
-            total = f'sum({c})' if agg.info.python is int else f'fsum({c})'
+            total = f'sum({c})' if agg.info.python in (int, bool) else f'fsum({c})'
             return [total, f'count({c})']
     raise ValueError(f'{agg.kind} has no per-chunk part')
 

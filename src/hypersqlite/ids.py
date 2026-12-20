@@ -17,6 +17,7 @@ __all__ = [
     'id_after',
     'id_step',
     'IdMinter',
+    'KeyRun',
     'id_floor',
     'id_time',
     'as_blob',
@@ -113,6 +114,31 @@ class IdMinter:
             ):
                 fresh = id_step(last)
             self._last, self._millis = fresh, millis
+        return fresh
+
+
+class KeyRun:
+    """UUIDv7 keys for one write transaction: each above the last, the first above a floor.
+
+    The floor is the newest key the chunk holds (or, for an empty chunk, the newest its
+    predecessor held), read under the chunk's write lock. A key is a fresh draw at the clock
+    unless that is not above the last key, when it is a random step above it (`id_step`): a
+    clock behind the newest key is overridden, never followed. Not thread-safe: a transaction
+    belongs to one connection, and a connection to one thread at a time.
+    """
+
+    __slots__ = ('_clock', 'last')
+
+    def __init__(self, clock: Callable[[], datetime], floor: IdLike | None) -> None:
+        self._clock = clock
+        self.last: uuid.UUID | None = None if floor is None else as_uuid(floor)
+
+    def __call__(self) -> uuid.UUID:
+        fresh = new_id(self._clock())
+        last = self.last
+        if last is not None and fresh.int <= last.int:
+            fresh = id_step(last)
+        self.last = fresh
         return fresh
 
 

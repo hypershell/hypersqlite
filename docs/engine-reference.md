@@ -20,7 +20,15 @@ Conventions:
 ## Store
 
 ```python
-Store(path, *, clock=None, test_mode=None, busy_timeout=30.0, extension_directory=None)
+Store(
+    path,
+    *,
+    clock=None,
+    test_mode=None,
+    busy_timeout=30.0,
+    extension_directory=None,
+    exclusive=False,
+)
 ```
 
 Opens the site directory `path`, creating it if needed.
@@ -32,6 +40,14 @@ Opens the site directory `path`, creating it if needed.
 - `busy_timeout`: seconds to wait for a lock held by another connection.
 - `extension_directory`: where DuckDB finds its `sqlite` extension, which builds replicas. The
   default is `HYPERSQLITE_DUCKDB_EXTENSIONS`. Without it, rows stream through Python.
+- `exclusive`: hold the site for this process alone until `close()`. Every database of the site
+  is opened with SQLite's `unix-excl` VFS: locks stay in the process and no `-shm` file is made.
+  `index.db`'s write lock is taken at open and a file `.held` records the holder (host, pid,
+  time). Another process that opens the site, held or not, gets `HyperError` at once, naming the
+  holder; one that opens it held while another process has it open gets the same. A `.held`
+  whose holder is gone is removed by the next open. A process opens a site in one mode only
+  (`ValueError`). DuckDB reads only the Parquet replicas and private copies of live chunks, so
+  it takes no lock on the site.
 
 A `Store` is a context manager. `close()` closes its connections.
 
@@ -40,7 +56,7 @@ A `Store` is a context manager. `close()` closes its connections.
 | `store.index` | The application's connection to `index.db`. Reads anything. Writes and DDL on tracking rows or library tables raise `sqlite3.DatabaseError` (not authorized), in any attached database but `temp`. |
 | `store.table(name) -> Table` | A handle on a table in `index.db`, ordinary or hyper. Raises `KeyError` if there is none. Handles are cached. |
 | `store.tables() -> list[str]` | Every application table in `index.db`, sorted. Library tables are left out. |
-| `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. |
+| `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. Minted outside a write, it is not in a table's commit order (`table.insert`). |
 | `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. For a table with maps it writes their pairs for the chunks sealed since (`'mapped'`, the chunks marked), after the seal. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}` (with `'mapped'` for a table with maps, and each map among the tables, named by its table and column: `'task (map of thing)'`), or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on. The lease is renewed between chunks within a step and after each table; if another process took it over, the pass stops and the report has `'lease_lost': True`. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
 | `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. A lease held elsewhere is reported without taking `index.db`'s write lock. |
 | `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table, maps included, each named by its table and column (`'task (map of thing)'`), as `maintain` names it. |
@@ -112,8 +128,8 @@ Leaving an argument out changes nothing. Which columns carry stats cannot change
 | Call | Behaviour |
 |---|---|
 | `table.new_id() -> UUID` | As `store.new_id()`. |
-| `table.insert(rows) -> list[UUID] \| None` | Inserts mappings from column name to value in one transaction, running `INSERT INTO t (...) VALUES (...)` once per distinct set of keys. On a hyper table it mints a key for each row without one and returns every row's key in order. On an ordinary table it returns `None`. Raises `ValueError` for an unknown column, `IdRangeError` for an id outside the tolerance, and whatever `sqlite3` raises. On any error, nothing from the call is kept. |
-| `with table.batch() as conn` | A write transaction for your own SQL. On a hyper table this is the active chunk inside `BEGIN IMMEDIATE`, after a rotation if one was due, with `new_id()` as an SQL function. An inserted id outside the tolerance raises `IdRangeError` and rolls back the batch. On an ordinary table it is `store.index` inside `BEGIN IMMEDIATE`. |
+| `table.insert(rows, *, check=None, unless=None) -> list[UUID \| None] \| None` | Inserts mappings from column name to value in one transaction, running `INSERT INTO t (...) VALUES (...)` once per distinct set of keys. On a hyper table it mints a key for each row without one and returns every row's key in order. A minted key is taken inside the transaction, above every key the table holds, so minted keys are in the order their rows commit, for every process; a key a row gives is checked against the tolerance only. `check` is called with the keys of the rows to be written, before any is written; raising there writes nothing. `unless` (a column name) writes only the rows whose value of that column no row of the table holds, and the first of several in the call that share one; a skipped row's key is `None`. The column must keep bounds, have its own index and be NOT NULL (else `ValueError`, before anything is read); the active chunk is read under its write lock, so two writers never both write a value. On an ordinary table it returns `None` (`unless` is a `ValueError`). Raises `ValueError` for an unknown column, `IdRangeError` for an id outside the tolerance, and whatever `sqlite3` raises. On any error, nothing from the call is kept. |
+| `with table.batch() as conn` | A write transaction for your own SQL. On a hyper table this is the active chunk inside `BEGIN IMMEDIATE`, after a rotation if one was due, with `new_id()` as an SQL function that mints in commit order, above every key the table holds. A trigger checks every key the batch writes. An inserted id outside the tolerance raises `IdRangeError` and rolls back the batch. On an ordinary table it is `store.index` inside `BEGIN IMMEDIATE`. |
 | `with table.update(row_id) as conn` | A write transaction on the chunk that holds the row. A closing or sealed chunk goes through the dirty cycle (a claim, widened bounds, a version bump, a stale replica). Raises `KeyError` if no chunk holds the row. Rows change in place: an insert or a key change raises `HyperError` at the statement. |
 | `for conn, ids in table.update_many(row_ids)` | One write transaction per chunk, yielding the chunk's connection and the 16-byte ids it holds. Every id is found first. An unknown id raises `KeyError` and nothing changes. Each chunk commits when the loop moves on, and leaving early rolls back only the chunk in hand. As in `update`, an insert or a key change raises `HyperError` at the statement. |
 

@@ -8,6 +8,29 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Added
 
+- **Keys in commit order.** A key the library mints for a hyper table is taken inside the
+  write's lock on the active chunk, above every key the table holds: within a table, for every
+  process and thread, a row committed later has a greater key, across rotations too. A reader
+  that follows a cursor (`Model.where(Model.id > cursor).oldest(n)`) sees every row once, and
+  `newest(n)` is the last n rows written. A key is still a uuid7 at the store's clock; when the
+  clock is behind the newest key, the new one is the next above it. Keys given to the engine
+  are outside the order.
+- **Insert unless present.** `insert_many(rows, unless=Model.column)` writes only the rows whose
+  value of a `Stat`, `Indexed`, never-`None` column no row of the table holds, in any chunk, and
+  returns them. The lookup reads the active chunk under the write's lock, so two processes
+  sending the same value write it once, and of the other chunks only those whose bounds hold a
+  value (E36). The engine's `table.insert(rows, unless=name)` is the same.
+- **`bool` columns.** `Col[bool]`, `Stat[bool]` and `bool | None`, stored as INTEGER 0 or 1 and
+  read back as bool on SQLite, DuckDB and through the server. A condition on a bool column takes
+  a bool, as one on an int column refuses one.
+- **A store one process holds.** `Store(path, exclusive=True)` holds the store for one process
+  until it closes: another process is refused at once, naming the holder. Inside the process,
+  threads, the awaitable store, maintenance, replicas and backups work as before.
+  `experiments/exclusive_check.py` checks the mode on a given filesystem: writes, a kill, a
+  reopen and `check()`, in rounds.
+- **E36:** reads by a uuid7 `Stat` column and inserts unless present, at 10^3 and 10^4 chunks.
+- **The guide: `Stat` or `Mapped`** for a column of ids, by how close its values are made to
+  their rows' time.
 - **Maps for lookups by a stable id** (`Mapped[T]`). A hyper table's `Mapped` column is indexed
   in every chunk and mapped: the library keeps a hyper table of its own holding, for each value,
   the sealed chunks that hold it, written by `maintain` after each seal and synced before the

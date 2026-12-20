@@ -66,6 +66,24 @@ A hyper table's `id` is always minted. `insert` and `insert_many` refuse a row t
 with `TypeError`, before anything is written: a key is unique only within its chunk, so an id
 given twice could land twice. The engine below still takes an id within `id_tolerance` of now.
 
+**Keys are in commit order.** A minted key is a uuid7 at the store's clock, taken inside the
+write's lock on the active chunk, above the newest key the table holds. So within a table, for
+every process and thread that writes it, a row committed later has a greater key: `newest(n)` is
+the last n rows written, and a reader that follows a cursor sees every row once.
+
+```python
+rows = db.all(Task.where(Task.id > cursor).oldest(1000))  # what came after the last one read
+cursor = rows[-1].id if rows else cursor
+```
+
+A rotation carries the order over: a new chunk's keys start above the old chunk's newest. When
+the clock is behind that key (stepped back, or a host's clock behind another's), the new key is
+the next one above it, so a key may name a time a little after its row was written. A key given
+to the engine directly is checked against `id_tolerance` alone, and is outside the order.
+
+Column types are `str`, `int`, `float`, `bool`, `bytes`, `UUID` and `datetime`, each optionally
+`| None` ([reference](reference.md#models)).
+
 ## Writing
 
 | | One row | Many, handed over | Many, by condition |
@@ -103,6 +121,17 @@ what is still to change (E17). A key with no row is listed in `missing`, not rai
 through `set_many` cost a twelfth to an eighteenth of 64 `set` calls (E22). A role with a row
 scope on the model gets a `RoleReport` instead: the same `rows`, `missing` and `complete`, a failure keyed by
 its position with the error's type alone, and no chunk ids ([server.md](server.md)).
+
+**Insert unless present.** `db.insert_many(rows, unless=Task.uid)` writes only the rows whose
+`uid` no row of the table holds yet, and the first of any the call gives twice, and returns the
+rows written, keys minted. It is the receiving half of a copy between stores, where a batch may
+arrive twice. The column must be `Stat` and `Indexed` and never `None`, or the call is refused
+before anything is read. The active chunk is read under the write's lock, so two processes that
+send the same value at once write it once; of the other chunks, only those whose bounds on the
+column hold one of the values are read. A batch of new uuid7 values reads no sealed chunk, the
+same batch sent again reads the chunks it went to, and values from anywhere in the table cost
+about a chunk each (E36: 1,000 new rows at 86,000 rows/s against 118,000 without `unless`; the
+same 1,000 sent again in 8 ms; 1,000 present from anywhere in 10,000 chunks, 0.6 s).
 
 `Ref` holds a key but emits no `REFERENCES`: a delete leaves the rows that point to it, and a
 join simply stops finding them.
@@ -362,6 +391,16 @@ A table gets its maps when it is made. A model that later gains `Mapped` on an e
 gets no map, and one that loses it keeps the map its table was made with: as for every other
 difference between a model and its table, the table's registration wins.
 
+**`Stat` or `Mapped`.** A chunk's bounds on a `Stat` column prune as well as the values follow
+the rows' time. A uuid7 made a moment before its row is written (the id another store gave a
+row, a request id) falls in one chunk's bounds, so `==`, `isin` and ranges on it read a chunk or
+two, as on the key: 2 chunks of 10,000 for `==` (E36). A value made long before its row (the id
+of the work a row reports on, asked for an hour earlier) lies inside the bounds of every chunk
+of that hour, and each is read: 60 one-minute chunks in E36, whatever the table's size. A value
+whose rows arrive far apart, or that is looked up across the whole history, wants `Mapped`,
+which names the chunks that hold it. Text and numbers that repeat across the history (a status,
+an exit code) prune by `Stat` only where a chunk holds none of the value.
+
 ## What is current: a head pointer and a `parent` column
 
 Through the map, the latest version of one thing costs about a millisecond however old it is
@@ -597,6 +636,7 @@ process at a time does it. Run it from a timer, or the `db maintain` command fro
 One host: many processes may share a store, with many readers and one writer at a time per
 chunk, on a local filesystem.
 
+
 **After a lost `index.db`.** Each chunk records its table, its state, its bounds and the table's
 registration, so the hyper tables come back from their folders; the ordinary tables lived in
 `index.db` alone, and come back only from a backup. A store opened with its models where
@@ -612,6 +652,17 @@ with Store('data/site') as bare:  # no models
 
 Then open the store as before. Each restored table's chunks have new versions, so the next backup
 copies every sealed chunk once, and its maps start again from their next pass.
+
+## A store one process holds
+
+`Store(path, ..., exclusive=True)` holds the store for one process, from open to close. Another
+process that opens it, held or not, is refused at once with a `HyperError` that names the
+process that holds it; it never waits and reads no row. A process that holds a store refuses to
+open one another process has open. Inside the process, everything works as before: threads, the
+awaitable store, maintenance, replicas and backups. SQLite then keeps its locks in the process
+alone and needs no shared-memory file beside each database. A process opens a store in one mode
+only. A holder that dies leaves nothing to clear on a local filesystem: its locks go with it,
+and the next open takes the store.
 
 ## Backup and restore
 

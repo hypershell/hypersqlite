@@ -937,7 +937,9 @@ def test_a_long_list_on_the_key_or_a_stat_reads(tmp_path: Path) -> None:
     for test_mode in (False, True):
         with Store(tmp_path / 'site', Counted, Plain, clock=Clock(), test_mode=test_mode) as db:
             binds = db.engine.site.index.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
-            longest = (binds - 4) // 2  # two of each value, and a page or a key range
+            # two of each value, and a page or a key range; a build that binds more than the
+            # usual 32,766 reads the usual longest list, as the plan's time grows with its square
+            longest = (min(binds, 32_766) - 4) // 2
             for model in (Counted, Plain):
                 rows = db.all(model.where(model.thing >= 0))
                 assert len(rows) == 50

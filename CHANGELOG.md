@@ -4,7 +4,7 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Until 1.0, an alpha's interfaces may change.
 
-## Unreleased
+## 0.1.0a2 - 2026-12-20
 
 ### Upgrading
 
@@ -16,9 +16,9 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   version has closed in the middle of a rotation. Stop every writer, then start them again on
   this version.
 - A store made by `0.1.0a1` opens and reads as before, with nothing to do by hand: the first key
-  this version mints is above every key in the store's active chunk. `0.1.0a1` can still open and read a
-  store this version has written, so a process left on it fails nothing, and breaks the order
-  as above.
+  this version mints is above every key in the store's active chunk. `0.1.0a1` can still open
+  and read a store this version has written, so a process left on it fails nothing, and breaks
+  the order as above.
 
 ### Added
 

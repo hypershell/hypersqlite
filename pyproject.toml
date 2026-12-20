@@ -1,6 +1,6 @@
 [project]
 name = "hypersqlite"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "SQLite with time-chunked hyper tables, and Parquet replicas of sealed chunks for analytics."
 readme = "README.md"
 license = "Apache-2.0"

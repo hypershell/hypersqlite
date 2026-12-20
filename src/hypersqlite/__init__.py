@@ -63,7 +63,7 @@ from hypersqlite.query import Page, Query
 from hypersqlite.roles import Budget, BudgetError, Role, RoleReport, Roles, See, Who
 from hypersqlite.store import Store, WriteReport
 
-__version__ = '0.1.0a1'
+__version__ = '0.1.0a2'
 
 __all__ = [
     'Store', 'Table', 'Hyper', 'Key', 'Stat', 'Col', 'Indexed', 'Mapped', 'Ref', 'MINT', 'NULL',

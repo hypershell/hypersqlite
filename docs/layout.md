@@ -15,6 +15,7 @@ site/
   _map_task_job/                 the map of a Mapped column (task.job): a hyper table of the library's
   .tmp-019b…/                    a DuckDB session's private snapshots (removed when it closes)
   .duckdb-…/                     DuckDB's spill directory for this process
+  .held                          the process that holds the store alone (exclusive=True), while it does
 ```
 
 ## index.db
@@ -65,7 +66,15 @@ A chunk is an ordinary SQLite database in WAL mode with `auto_vacuum = INCREMENT
   registration as JSON. `rebuild_index` can restore `_hyper` from the newest chunk, and it
   registers only files whose registration matches the table's (a file from an earlier `make_hyper`
   of the same name is left out). A re-registered chunk gets a version past any replica file found
-  for it.
+  for it. The state is the chunk's own: `active` from its making, `closing` from the first step
+  of its rotation (invariant 1), and `sealed` from its seal. A writer reads it under the chunk's
+  write lock and writes only to a chunk whose own state is `active`.
+- **`floor`** in `_meta`, in some active chunks: a key its own keys go above. A rotation writes it
+  into the new chunk's file, before the chunk is registered, when the new chunk's id is not above
+  the old chunk's newest key, and the value is that key; `rebuild_index` does the same for the
+  active chunk it makes, with the newest key of the chunks it finds. It is never lowered. A
+  writer reads it, with the chunk's own id and its newest row, when it mints a key (invariant 7).
+  A chunk made by `0.1.0a1` has none: the keys minted in it go above its newest row.
 - **`_bounds`** (sealed chunks): per stats column, the minimum, maximum and NULL count.
 - **Triggers** (sealed chunks): after each insert, and after each update of a stats column, they
   widen `_bounds` to cover the new value. They never narrow them.
@@ -123,8 +132,21 @@ version and the registration.
 
 ## Invariants
 
-1. **One active chunk per table.** A rotation swaps `active` to `closing` and registers the new
-   chunk in one `index.db` transaction.
+1. **One active chunk per table, and a rotation in two steps.** `index.db` names one active
+   chunk per table, and a rotation changes it in two steps, each under one lock, never one lock
+   inside the other:
+   1. Under the active chunk's own write lock, its `_meta` state becomes `closing`. From then on
+      no writer commits to it, so its newest key is final.
+   2. Under `index.db`'s write lock, if `index.db` still names the chunk active and its `_meta`
+      still says `closing`, its newest key is read, the new chunk is made (with that key as its
+      `floor` where its id is not above it), and in the same transaction the old chunk becomes
+      `closing` and the new one `active`. If the new chunk's id is already registered, the step
+      is refused, and the old chunk's state goes back to `active` under the same lock.
+
+   A rotation stopped between the steps (a process killed, an error) leaves a chunk that
+   `index.db` names active and its `_meta` calls `closing`: nothing is lost, and no row can land
+   in it. The next process to write the table finds it so and finishes the rotation itself, as
+   does `rotate`, and a maintenance pass once the chunk is due.
 2. **A chunk's recorded bounds cover its rows** whenever it is sealed and not dirty. At the seal
    they are exact, computed in one scan. After that, the triggers widen `_bounds` inside each write
    transaction, and the release step copies them to the tracking row. A refresh of a rewritten
@@ -155,11 +177,20 @@ version and the registration.
 6. **Files are deleted only after grace.** Dropped chunks and superseded replicas go to
    `_deferred` with a time, and `gc` deletes them after that time, so a reader that planned just
    before the change can finish.
-7. **Inserted ids lie within `id_tolerance` of now.** During `Writer.insert`, TEMP triggers on the
-   active chunk's connection check every inserted key and every changed key: it must be a 16-byte
-   UUIDv7, no older than the tolerance before the batch began and no newer than the tolerance after
-   the clock at that moment. A key that fails aborts the transaction. In an update context the same
-   triggers refuse every insert and every key change, since an update changes rows in place.
+7. **Keys in commit order, within `id_tolerance` of now.** A writer mints keys inside its write
+   transaction on the active chunk, under the chunk's write lock, each above the newest of the
+   chunk's newest key, its `floor` and its id. With rotation in two steps (invariant 1), a key
+   minted in a later commit is greater than every key inserted into the table before it. Every inserted
+   key must be a 16-byte UUIDv7, no older than the tolerance before the batch began and no newer
+   than the later of the tolerance after the clock at that moment and the key after the last one
+   minted. The typed inserts (`insert`, `insert_many`) pass every key to the writer, which checks
+   it in Python before the row is written. Raw SQL in the engine's `batch()` is checked by TEMP
+   triggers on the chunk's connection, armed inside the transaction and dropped after it, for
+   every inserted and every changed key. A key that fails ends the batch, and nothing of it is
+   kept. In an update context the same triggers refuse every insert and every key change, since
+   an update changes rows in place. The triggers are armed inside the transaction, so a
+   `ROLLBACK` issued inside an update context, or inside `batch()`, undoes them, and the
+   statements after it in the block are not checked.
 8. **The application's `index.db` connection cannot write bookkeeping.** An SQLite authorizer on
    `store.index` refuses inserts, updates, deletes and DDL on tracking tables and library tables.
 9. **A mark is never set before its pairs are on disk.** The pass commits a chunk's pairs on a
@@ -179,8 +210,11 @@ version and the registration.
 
 ## Concurrency
 
-- Many processes on one host may share a store, through SQLite's WAL locking.
-- Writes to one chunk are serialized by SQLite.
+- Many processes on one host may share a store, through SQLite's WAL locking. Every process that
+  writes it runs `0.1.0a2` or later: `0.1.0a1` mints keys before it takes the chunk's lock and
+  rotates in one step, so a row it commits can sort before one committed earlier, and it writes
+  to a chunk another writer has closed.
+- Writes to one chunk are serialized by SQLite, and keys are minted under that lock.
 - `index.db` transactions are short and use `BEGIN IMMEDIATE`.
 - A writer process keeps a per-thread cache of open chunk connections.
 - Each thread uses its own connection to `index.db`.
@@ -194,6 +228,17 @@ version and the registration.
   column for the next due time, written when a pass ends and read by every process before it
   tries for the lease, so at most one pass runs per interval. It relies on
   SQLite's file locking, so on a network filesystem it is turned off and one maintainer runs.
+
+## A store one process holds
+
+A store opened with `exclusive=True` opens every database with SQLite's `unix-excl` VFS, so its
+locks are kept in the process and no `-shm` file is made beside any database. The holder takes
+`index.db`'s write lock at open and keeps it until it closes. It then writes `.held` in the store
+folder: one line of JSON with the host, the process id and the time it took the store. The file
+names the holder for the message another process gets when it is refused; the lock, not the
+file, keeps that process out. The holder deletes `.held` when its last open of the store closes.
+A holder that dies leaves the file behind: the next process that opens the store, held or not,
+passes it by once no process holds the lock, and the next holder writes its own over it.
 
 ## A backup target
 

@@ -6,6 +6,20 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ## Unreleased
 
+### Upgrading
+
+- **Every process that writes a store must run this version or later.** An older one rotates
+  without closing the chunk, and that breaks the commit order. `0.1.0a1` mints a key before it
+  takes the chunk's lock, so a row it commits can sort before one committed earlier, and a
+  reader that follows a cursor misses it. It rotates in one step, so a writer still in the old
+  chunk commits rows that sort after the new chunk's first rows. And it writes to a chunk this
+  version has closed in the middle of a rotation. Stop every writer, then start them again on
+  this version.
+- A store made by `0.1.0a1` opens and reads as before, with nothing to do by hand: the first key
+  this version mints is above every key in the store's active chunk. `0.1.0a1` can still open and read a
+  store this version has written, so a process left on it fails nothing, and breaks the order
+  as above.
+
 ### Added
 
 - **Keys in commit order.** A key the library mints for a hyper table is taken inside the

@@ -19,8 +19,10 @@ chunk, in a table with the hyper table's own name.
 A chunk moves through three states:
 
 - **active** takes inserts. There is exactly one active chunk per table.
-- **closing** has been rotated out, and waits a grace period (`grace`, default 60 s) so that
-  writers which picked it up just before the rotation can finish.
+- **closing** has been rotated out: no insert reaches it. It waits a grace period (`grace`,
+  default 60 s) before it is sealed, so the changes that follow soon after rows arrive (a status
+  set when a task ends) land before its bounds are computed. A seal computes them exactly; after
+  it they only widen.
 - **sealed** has had its bounds computed. For every stats column, the chunk records the minimum,
   the maximum and the number of NULLs. Triggers keep those bounds covering the rows if the chunk
   is written again.
@@ -49,7 +51,8 @@ Inside `table.batch()`, `new_id()` is an SQL function that does the same.
 id supplied by the application must be close to now. The table's `id_tolerance` (default five
 minutes) is the limit. Every key a batch inserts or changes must be a 16-byte UUIDv7 no further from
 now than that; one that is not raises `IdRangeError`, and the batch is rolled back whole. An update
-context (`table.update`, `update_many`) changes rows in place: it refuses inserts and key changes. The tolerance lets a client that minted ids a moment ago, or a slightly skewed
+context (`table.update`, `update_many`) changes rows in place: it refuses inserts and key changes,
+unless the block itself issues `ROLLBACK` (a limit, below). The tolerance lets a client that minted ids a moment ago, or a slightly skewed
 clock, insert normally. It keeps every chunk's id range close to its time span, which is what
 time-range reads prune on. Importing history with old ids is not supported in this release.
 
@@ -290,3 +293,13 @@ library's own tables (`_hyper`, `_deferred`, `_lease`, `_claim`) fail with
   that holds it has rotated stores a second row with that key.
 - Indexes are fixed when the table is made hyper: `store.index` refuses `CREATE INDEX` on a hyper
   table, and new chunks copy the recorded indexes.
+- The check on keys in raw SQL is armed inside the transaction. A block of `update`,
+  `update_many` or `batch()` that issues `ROLLBACK` itself undoes it, and the statements after
+  that run unchecked, outside any transaction: an insert, a key changed, or a key out of
+  tolerance lands. End such a block by raising instead. The typed inserts check every key
+  themselves, and are not touched by this.
+- Closing a store while a read is still going in another thread (a `newest(n)`, or a generator
+  of the engine's that walks the chunks) makes the read's next step raise
+  `sqlite3.ProgrammingError`.
+- Every process that writes a store runs one release, `0.1.0a2` or later: `0.1.0a1` mints keys
+  before it takes the chunk's lock and rotates in one step, so the commit order of keys breaks.

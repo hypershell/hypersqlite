@@ -635,7 +635,10 @@ process at a time does it. Run it from a timer, or the `db maintain` command fro
 `HYPERSQLITE_TEST_MODE=1` or open `Store(path, test_mode=True)`. A suite that passes both ways shows that pruning never drops a row.
 
 One host: many processes may share a store, with many readers and one writer at a time per
-chunk, on a local filesystem.
+chunk, on a local filesystem. Every process that writes it runs `0.1.0a2` or later. `0.1.0a1`
+takes a key before the chunk's lock and rotates without closing the chunk, so its rows can sort
+before rows committed earlier, and a reader that follows a cursor misses them. It still opens
+and reads the store, so nothing warns of it: upgrade every writer at once.
 
 
 **After a lost `index.db`.** Each chunk records its table, its state, its bounds and the table's

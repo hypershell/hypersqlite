@@ -138,7 +138,8 @@ within a table it is also in commit order, for every process and thread that wri
 read returns key K, no row of the table commits later with a key at or below K. A reader that
 asks `Model.where(Model.id > cursor).oldest(n)` and moves its cursor to the last key it got sees
 every row once, across rotations. When the clock is behind the newest key, the new key is the
-next one above it, so a key may name a time a little after its row was written. The promise
+next one above it, so a key may name a time a little after its row was written; such a key is
+the library's own, and is never refused for lying beyond `id_tolerance`. The promise
 covers `insert`, `insert_many`, the awaitable store, a role's store and `new_id()` in the
 engine's `table.batch()`; a key given to the engine (`table.insert` with an id, or raw SQL in a
 batch) is checked against `id_tolerance` only, and may fall below the newest.

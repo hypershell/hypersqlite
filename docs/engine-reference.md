@@ -44,9 +44,9 @@ Opens the site directory `path`, creating it if needed.
   is opened with SQLite's `unix-excl` VFS: locks stay in the process and no `-shm` file is made.
   `index.db`'s write lock is taken at open and a file `.held` records the holder (host, pid,
   time). Another process that opens the site, held or not, gets `HyperError` at once, naming the
-  holder; one that opens it held while another process has it open gets the same. A `.held`
-  whose holder is gone is removed by the next open. A process opens a site in one mode only
-  (`ValueError`). DuckDB reads only the Parquet replicas and private copies of live chunks, so
+  holder; one that opens it held while another process has it open gets `HyperError` too,
+  saying so. A `.held` whose holder is gone is passed by, and replaced by the next holder. A
+  process opens a site in one mode only (`ValueError`). DuckDB reads only the Parquet replicas and private copies of live chunks, so
   it takes no lock on the site.
 
 A `Store` is a context manager. `close()` closes its connections.

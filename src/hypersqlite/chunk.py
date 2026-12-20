@@ -80,6 +80,42 @@ def chunk_uri(path: Path, mode: str = 'ro') -> str:
     return db_uri(path, mode)
 
 
+_CHANGES = {
+    sqlite3.SQLITE_INSERT,
+    sqlite3.SQLITE_UPDATE,
+    sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_CREATE_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX,
+    sqlite3.SQLITE_CREATE_TRIGGER,
+    sqlite3.SQLITE_CREATE_VIEW,
+    sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_DROP_INDEX,
+    sqlite3.SQLITE_DROP_TRIGGER,
+    sqlite3.SQLITE_DROP_VIEW,
+    sqlite3.SQLITE_ALTER_TABLE,
+    sqlite3.SQLITE_REINDEX,
+    sqlite3.SQLITE_ANALYZE,
+}
+
+
+def _reads_only(
+    action: int, arg1: str | None, _: str | None, db: str | None, __: str | None
+) -> int:
+    if action in _CHANGES and db != 'temp':
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or '').lower() == 'writable_schema':
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def reads_only(conn: sqlite3.Connection, path: Path) -> None:
+    """Keep a reader to its reads. Opened by `chunk_uri(path, 'ro')`, it is read-only, except in
+    a store held alone, where it opens read-write (`db_uri`): there an authorizer refuses its
+    changes to the files, as the open mode would, and still lets it make TEMP objects."""
+    if held_alone(path):
+        conn.set_authorizer(_reads_only)
+
+
 CREATING = '.creating'  # the suffix of a chunk file being made (see _create)
 
 

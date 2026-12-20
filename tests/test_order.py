@@ -14,9 +14,11 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
 from conftest import START, Clock
 
 from hypersqlite import Col, Hyper, Store
+from hypersqlite import site as site_module
 from hypersqlite.chunk import meta_state
 from hypersqlite.ids import as_uuid
 from hypersqlite.site import _close
@@ -184,9 +186,7 @@ def test_a_rotation_that_stopped_between_its_two_steps_is_finished_by_the_next_w
         (old,) = site._active('minute')
         with site._chunk(info, as_uuid(old)) as conn:
             conn.execute('BEGIN IMMEDIATE')
-            _close(
-                conn, info, as_uuid(old)
-            )  # the first step, then nothing: as if the process died here
+            _close(conn)  # the first step, then nothing: as if the process died here
             conn.execute('COMMIT')
             assert meta_state(conn) == 'closing'
         after = db.insert(Minute(n=3))
@@ -234,3 +234,55 @@ def test_rows_wait_for_the_write_lock_without_losing_order(tmp_path: Path) -> No
         waiter.join()
         rows = first.all(Ev.where().oldest(3))
     assert [row.writer for row in rows] == [0, 1, 2]
+
+
+def test_a_refused_rotation_leaves_the_chunk_open_and_a_waiting_rotator_does_not_register(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One rotator closes the chunk and is refused in its second step; another, which saw the
+    chunk closed, reaches its second step after: it finds the chunk open again and registers
+    nothing, so the chunk index.db names active is the one writers write to."""
+    with Store(tmp_path / 'site', Minute, clock=clock) as db:
+        clock.set(START + timedelta(seconds=5))
+        db.insert_many([Minute(n=i) for i in range(3)])
+        site = db.engine.site
+        info = site.info('minute')
+        (old,) = site._active('minute')
+        real = site_module._swap_active
+
+        def refused(*args: object) -> None:
+            raise OSError('disk full')
+
+        monkeypatch.setattr(site_module, '_swap_active', refused)
+        with pytest.raises(OSError):
+            site.rotate('minute')
+        monkeypatch.setattr(site_module, '_swap_active', real)
+        with site._chunk(info, as_uuid(old)) as conn:
+            assert meta_state(conn) == 'active'
+        with site_module.immediate(site.index):  # the waiting rotator's second step
+            assert site_module._closed_top(site, info, as_uuid(old)) is None
+        after = db.insert(Minute(n=3))
+        assert site._active('minute') == (old,)
+        rows = db.all(Minute.where().oldest(10))
+    assert [r.n for r in rows] == [0, 1, 2, 3] and rows[-1] == after
+
+
+def test_a_clock_behind_by_more_than_the_tolerance_still_writes_in_order(
+    tmp_path: Path, clock: Clock
+) -> None:
+    """Keys minted above a newest key far ahead of the clock are the library's own: never
+    refused for lying beyond the tolerance, on the typed path and through new_id() in a batch."""
+
+    class Tight(Hyper, rotate='@daily', id_tolerance='5m'):
+        n: Col[int]
+
+    with Store(tmp_path / 'site', Tight, clock=clock) as db:
+        clock.set(START + timedelta(hours=1))
+        first = db.insert_many([Tight(n=i) for i in range(3)])
+        clock.set(START + timedelta(minutes=30))  # stepped back 30 minutes
+        later = db.insert_many([Tight(n=i) for i in range(3, 6)])
+        with db.engine.table('tight').batch() as conn:
+            conn.execute('INSERT INTO tight (id, n) VALUES (new_id(), 6)')
+        rows = db.all(Tight.where().oldest(10))
+    assert [r.n for r in rows] == list(range(7))
+    assert min(r.id for r in later) > max(r.id for r in first)

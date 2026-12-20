@@ -78,7 +78,8 @@ cursor = rows[-1].id if rows else cursor
 
 A rotation carries the order over: a new chunk's keys start above the old chunk's newest. When
 the clock is behind that key (stepped back, or a host's clock behind another's), the new key is
-the next one above it, so a key may name a time a little after its row was written. A key given
+the next one above it, so a key may name a time a little after its row was written, however far
+behind the clock is. A key given
 to the engine directly is checked against `id_tolerance` alone, and is outside the order.
 
 Column types are `str`, `int`, `float`, `bool`, `bytes`, `UUID` and `datetime`, each optionally

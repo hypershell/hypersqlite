@@ -34,7 +34,7 @@ from cmdkit.logging import Rotation
 
 from hypersqlite.backup import BackupReport, Target, run_backup
 from hypersqlite.catalog import connect, immediate, quote, table_columns
-from hypersqlite.chunk import chunk_uri
+from hypersqlite.chunk import chunk_uri, reads_only
 from hypersqlite.duck import DuckSession
 from hypersqlite.errors import PlanMismatchError
 from hypersqlite.ids import as_blob, as_uuid
@@ -192,6 +192,7 @@ class Chunk:
         if self.ref is None:  # an ordinary table: index.db itself, attached as idx too
             uri = chunk_uri(self.plan.table.store.path / INDEX, 'ro')
             conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
+            reads_only(conn, self.plan.table.store.path / INDEX)
             conn.execute('ATTACH DATABASE ? AS idx', (uri,))
             return conn
         return self.ref.read()
@@ -783,7 +784,11 @@ class Store:
             extension_directory=extension_directory,
             exclusive=exclusive,
         )
-        self.index = connect(self.path / INDEX, busy_timeout=busy_timeout)
+        try:
+            self.index = connect(self.path / INDEX, busy_timeout=busy_timeout)
+        except BaseException:
+            self.site.close()
+            raise
         self.index.set_authorizer(self._authorizer)
         self._tables: dict[str, Table] = {}
         self._lock = threading.Lock()

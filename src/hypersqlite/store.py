@@ -168,14 +168,18 @@ class Store:
                 found = unregistered(site, info.table, busy_timeout=busy_timeout)
                 if found is not None:
                     raise unregistered_error(info.table, found)
+        if scoped_duck_rows is not None and scoped_duck_rows < 0:
+            raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')
         self.engine = tables.Store(
             path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode, exclusive=exclusive
         )
-        self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
+        try:
+            self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
+        except BaseException:  # the engine holds the site (alone, with exclusive=True)
+            self.engine.close()
+            raise
         self.engine.site.duckdb_threads = workers  # replica builds too: one thread maximum
         self.duck_rows, self.duck_rows_per_chunk = duck_rows, duck_rows_per_chunk
-        if scoped_duck_rows is not None and scoped_duck_rows < 0:
-            raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')
         self.scoped_duck_rows = scoped_duck_rows
         self.roles = roles
         self.maps = maps

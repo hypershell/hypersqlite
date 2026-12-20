@@ -29,7 +29,7 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
-from hypersqlite.chunk import chunk_uri
+from hypersqlite.chunk import chunk_uri, reads_only
 from hypersqlite.ids import register_functions
 
 __all__ = ['Fragment', 'StandIn', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS']
@@ -145,6 +145,7 @@ class Executor:
             chunk_uri(path, 'ro'), uri=True, isolation_level=None, check_same_thread=False
         )
         try:
+            reads_only(conn, path)
             register_functions(conn)
             if index is not None and index != path:
                 conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(index, 'ro'),))

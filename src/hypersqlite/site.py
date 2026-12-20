@@ -67,6 +67,7 @@ from hypersqlite.chunk import (
     meta_state,
     open_chunk,
     read_bounds,
+    reads_only,
     rebound,
     replica_path,
     replica_version,
@@ -202,14 +203,13 @@ def _newest_key(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID) 
     return top
 
 
-def _close(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID) -> bytes:
-    """Inside the chunk's write transaction: close it to writers; the floor of the next.
+def _close(conn: sqlite3.Connection) -> None:
+    """Inside the chunk's write transaction: close it to writers, step one of a rotation.
 
     A writer reads the chunk's own state under the same lock before it writes (Writer.insert),
     so once this commits no row lands in the chunk: its newest key is the floor of the next.
     """
     conn.execute("UPDATE _meta SET value = 'closing' WHERE key = 'state' AND value = 'active'")
-    return _newest_key(conn, info, chunk_id)
 
 
 def _reopen(conn: sqlite3.Connection) -> None:
@@ -217,6 +217,47 @@ def _reopen(conn: sqlite3.Connection) -> None:
     active (the caller holds index.db's lock), so writers may go on with it."""
     with immediate(conn):
         conn.execute("UPDATE _meta SET value = 'active' WHERE key = 'state' AND value = 'closing'")
+
+
+def _closed_top(site: Site, info: HyperInfo, old: uuid.UUID) -> bytes | None:
+    """Inside index.db's write transaction, which still names `old` active: the newest key of
+    the old chunk once closed, or None if it is open again (a refused rotation reopened it,
+    and only under this lock: `_register_next`). Read here, not where the chunk was closed: a
+    chunk reopened and closed again in between may have taken rows since."""
+    with site._chunk(info, old) as conn:
+        if meta_state(conn) != 'closing':
+            return None
+        return _newest_key(conn, info, old)
+
+
+def _register_next(
+    site: Site,
+    index: sqlite3.Connection,
+    info: HyperInfo,
+    old: uuid.UUID,
+    new: uuid.UUID,
+    top: bytes,
+    stamp: str,
+) -> None:
+    """Step two of a rotation, inside index.db's write transaction on `index` (the caller's
+    connection: another in this process would wait on it). The new chunk is refused if its id
+    is registered (nothing is written into it), else made with `top` as its floor when its id
+    is not above it, and swapped in. A refusal reopens the old chunk to writers, under this same
+    lock, so a rotator waiting for the lock finds it open (`_closed_top`)."""
+    try:
+        (registered,) = index.execute(
+            f'SELECT count(*) FROM {quote(info.name)} WHERE id = ?', (new.bytes,)
+        )
+        if registered[0]:
+            raise HyperError(f'chunk {new} already exists in {info.name!r}')
+        if top >= new.bytes:  # its id is not above every key: the floor goes in its file
+            with site._chunk(info, new) as made:
+                _set_floor(made, top)
+        _swap_active(index, info.name, old.bytes, new, stamp)
+    except BaseException:
+        with site._chunk(info, old) as conn:
+            _reopen(conn)
+        raise
 
 
 def _set_floor(conn: sqlite3.Connection, floor: bytes) -> None:
@@ -353,6 +394,7 @@ class _Found:
     bounds: Bounds
     rows: int
     size: int
+    top: bytes  # its newest key, floor or id: what a new active chunk's keys go above
 
 
 @dataclass
@@ -400,6 +442,7 @@ class ChunkRef:
             check_same_thread=False,
         )
         try:
+            reads_only(conn, self.path)
             register_functions(conn)
             conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(self.site.path / INDEX, 'ro'),))
         except BaseException:
@@ -594,26 +637,24 @@ class Writer:
 
         Two steps, never one lock inside the other. Under the chunk's own write lock its state
         becomes closing, so no writer commits to it after (Writer.insert reads that state under
-        the same lock), and its newest key is read. Then under index.db's lock the new chunk is
-        made with that key as the floor of its own, and becomes active. A writer that finds the
-        chunk closed while index.db still names it active (a rotation between its two steps, or
-        one that died there) finishes the rotation itself (`force`).
+        the same lock). Then under index.db's lock, if the chunk is still closed, its newest key
+        is read and the new chunk is made with that key as the floor of its own, and becomes
+        active. A writer that finds the chunk closed while index.db still names it active (a
+        rotation between its two steps, or one that died there) finishes the rotation itself
+        (`force`). One that finds it open again (a refused rotation) leaves it to the caller.
         """
         now = self.site.clock()
         seen = self.active
-        assert self.info is not None
+        assert self.info is not None and seen is not None
         with self._chunk() as conn, immediate(conn):
             state = meta_state(conn)
             if state == 'sealed':  # sealed under us: index.db has moved on
                 self._version = None
                 return
-            assert seen is not None
             if state == 'active':
                 if not force and not self._due(now):
                     return
-                top = _close(conn, self.info, seen)
-            else:
-                top = _newest_key(conn, self.info, seen)
+                _close(conn)
         with immediate(self.index):
             info = load_hyper(self.index, self.table)
             row = self._active_row()
@@ -622,21 +663,17 @@ class Writer:
                 self._version = version
                 self._adopt(info, row)
                 return
+            top = _closed_top(self.site, info, seen)
+            if top is None:  # reopened by a refused rotation: write to it as before
+                self._version = None
+                return
             if info.rotation.schedule is not None:
                 due = self.deadline is not None and now >= self.deadline
                 new = id_floor(self._boundary(now) if due else now)  # not due: as rotate() does
             else:
                 new = _size_successor(top, now)
             stamp = format_time(now)
-            try:
-                if top >= new.bytes:  # its id is not above every key: the floor goes in its file
-                    with self.site._chunk(info, new) as made:
-                        _set_floor(made, top)
-                _swap_active(self.index, self.table, row[0], new, stamp)
-            except BaseException:  # refused: the old chunk stays active, and open to writers
-                with self._chunk() as conn:
-                    _reopen(conn)
-                raise
+            _register_next(self.site, self.index, info, seen, new, top, stamp)
         self._version = version
         self._adopt(info, (new.bytes, stamp))
 
@@ -649,15 +686,22 @@ class Writer:
         self._rotate()
         return self.active != seen
 
-    def _window(self) -> tuple[bytes, Callable[[], bytes]]:
+    def _window(self, mint: KeyRun) -> tuple[bytes, Callable[[], bytes]]:
         """The id window for a batch starting now: from now - tolerance (fixed at the start)
         to the clock's now + tolerance (read each time a key is checked, so a long batch, or
-        ids minted late in it, are never refused for being new)."""
+        ids minted late in it, are never refused for being new). A key the batch minted is
+        always inside: with the clock behind the table's newest key by more than the
+        tolerance, keys are minted above that key, and the window reaches the last of them."""
         assert self.info is not None
         tolerance = timedelta(seconds=self.info.id_tolerance)
         clock = self.site.clock
-        low = id_floor(clock() - tolerance).bytes
-        return low, lambda: id_floor(clock() + tolerance + MILLISECOND).bytes
+
+        def high() -> bytes:
+            bound = id_floor(clock() + tolerance + MILLISECOND).bytes
+            last = mint.last
+            return bound if last is None else max(bound, id_after(last).bytes)
+
+        return id_floor(clock() - tolerance).bytes, high
 
     @contextmanager
     def insert(self, *, guard: bool = True) -> Iterator[sqlite3.Connection]:
@@ -696,14 +740,14 @@ class Writer:
                     closed = self.active if state == 'closing' else None
                     continue
                 started = self.site.clock()
-                window = self._window()
-                self._admit = window, started
-                if guard:
-                    _arm(conn, self.info, window=window)
                 assert isinstance(conn, ChunkConnection) and self.active is not None
                 mint = KeyRun(self.site.clock, _newest_key(conn, self.info, self.active))
                 conn.mint = mint
                 conn.create_function('new_id', 0, lambda mint=mint: mint().bytes)
+                window = self._window(mint)
+                self._admit = window, started
+                if guard:
+                    _arm(conn, self.info, window=window)
                 try:
                     yield conn
                 except sqlite3.IntegrityError as error:
@@ -811,11 +855,20 @@ OWNER = '.held'  # a site held alone: which process holds it, for the refusal's 
 
 
 def _held_message(site: Path) -> str:
+    """Why an open was refused: the holder its record names, or, with no record of a live one,
+    a process that has the site open the ordinary way (it refuses a holder too)."""
+    who = None
     try:
         owner = json.loads((site / OWNER).read_text())
-        who = f'process {owner["pid"]} on {owner["host"]}, since {owner["since"]}'
+        if _alive(owner['host'], int(owner['pid'])):
+            who = f'process {owner["pid"]} on {owner["host"]}, since {owner["since"]}'
     except OSError, ValueError, KeyError, TypeError:
-        who = 'another process'
+        pass
+    if who is None:
+        return (
+            f'{site} is open in another process: exclusive=True needs every other process '
+            'to close it first'
+        )
     return (
         f'{site} is held by {who}: a site opened with exclusive=True admits one process, and '
         'any other is refused at once (close it there first)'
@@ -841,18 +894,23 @@ def _claim(site: Path, busy_timeout: float) -> sqlite3.Connection:
         if 'locked' in str(error) or 'busy' in str(error):
             raise HyperError(_held_message(site)) from error
         raise
-    conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')
-    record = {'host': HOST, 'pid': os.getpid(), 'since': format_time(datetime.now(UTC))}
-    staged = site / f'{OWNER}.{os.getpid()}'
-    staged.write_text(json.dumps(record))
-    staged.replace(site / OWNER)
+    try:
+        conn.execute(f'PRAGMA busy_timeout = {int(busy_timeout * 1000)}')
+        record = {'host': HOST, 'pid': os.getpid(), 'since': format_time(datetime.now(UTC))}
+        staged = site / f'{OWNER}.{os.getpid()}'
+        staged.write_text(json.dumps(record))
+        staged.replace(site / OWNER)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
 def _refuse_if_held(site: Path) -> None:
     """Refuse at once a site another process holds alone. Its record says one may; a read with
-    no wait says whether that process still holds the lock (a record left by one that was
-    killed is removed). With no record, the site is opened as always."""
+    no wait says whether that process still holds the lock. A record left by one that was
+    killed is passed by, never removed here: a new holder may have written it since the read,
+    and replaces it in any case. With no record, the site is opened as always."""
     if not (site / OWNER).exists() or not (site / INDEX).exists():
         return
     try:
@@ -862,7 +920,6 @@ def _refuse_if_held(site: Path) -> None:
         if 'locked' in str(error) or 'busy' in str(error):
             raise HyperError(_held_message(site)) from error
         raise
-    (site / OWNER).unlink(missing_ok=True)  # its owner is gone
 
 
 class Site:
@@ -995,10 +1052,11 @@ class Site:
         self._local = threading.local()
         if not self._released:
             self._released = True
+            last = release(self.path, self.exclusive)
             if self._holder is not None:
-                (self.path / OWNER).unlink(missing_ok=True)
+                if last:  # another open of the site in this process still holds it
+                    (self.path / OWNER).unlink(missing_ok=True)
                 self._holder.close()
-            release(self.path, self.exclusive)
 
     def __enter__(self) -> Self:
         return self
@@ -1342,31 +1400,28 @@ class Site:
         does (Writer._rotate), so every key the new chunk takes is above every key the old one
         holds. If another process registers a new chunk in between, that one is returned.
         """
-        now = self.clock()
-        stamp = format_time(now)
-        info = self.info(table)
-        (old,) = self._active(table)
-        with self._chunk(info, as_uuid(old)) as conn, immediate(conn):
-            top = _close(conn, info, as_uuid(old))
-        with immediate(self.index):
-            info = load_hyper(self.index, table)
-            (active,) = self._active(table)
-            if active != old:
-                return as_uuid(active)
-            if info.rotation.schedule is not None:
-                new = id_floor(now)
-            else:
-                new = _size_successor(top, now)
-            try:
-                if top >= new.bytes:  # as Writer._rotate
-                    with self._chunk(info, new) as made:
-                        _set_floor(made, top)
-                _swap_active(self.index, table, old, new, stamp)
-            except BaseException:  # refused: the old chunk stays active, and open to writers
-                with self._chunk(info, as_uuid(old)) as conn:
-                    _reopen(conn)
-                raise
-        return new
+        for _ in range(RETRIES):
+            now = self.clock()
+            stamp = format_time(now)
+            info = self.info(table)
+            (old,) = self._active(table)
+            with self._chunk(info, as_uuid(old)) as conn, immediate(conn):
+                _close(conn)
+            with immediate(self.index):
+                info = load_hyper(self.index, table)
+                (active,) = self._active(table)
+                if active != old:
+                    return as_uuid(active)
+                top = _closed_top(self, info, as_uuid(old))
+                if top is None:  # reopened by another's refused rotation: close it again
+                    continue
+                if info.rotation.schedule is not None:
+                    new = id_floor(now)
+                else:
+                    new = _size_successor(top, now)
+                _register_next(self, self.index, info, as_uuid(old), new, top, stamp)
+            return new
+        raise HyperError(f'could not rotate {table!r}: its active chunk kept being reopened')
 
     def _active(self, table: str) -> tuple[bytes]:
         row = self.index.execute(f"SELECT id FROM {quote(table)} WHERE state = 'active'").fetchone()
@@ -2343,7 +2398,8 @@ class Site:
                 bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
                 rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
                 size = live_size(conn)
-            found_chunks.append(_Found(chunk_id, state, bounds, rows, size))
+                top = _newest_key(conn, info, chunk_id)
+            found_chunks.append(_Found(chunk_id, state, bounds, rows, size, top))
         added: list[uuid.UUID] = []
         now = self.clock()
         stamp = format_time(now)
@@ -2391,14 +2447,25 @@ class Site:
                 added.append(item.id)
             if added:  # versions restarted: the last backup's names no longer follow from them
                 self.index.execute('DELETE FROM "_backup" WHERE key = \'parent\'')
-            if not has_active:
-                new = id_floor(now) if info.rotation.schedule is not None else new_id(now)
+            if not has_active:  # its keys go above every key the table holds, as after a rotation
+                high = quote(bound_columns(info.key)[1])
+                tops = [item.top for item in found_chunks]
+                tops += [v for v in self.index.execute(f'SELECT max(id), max({high}) FROM {name}')
+                         .fetchone() if v is not None]  # fmt: skip
+                top = max(tops, default=b'')
+                if info.rotation.schedule is not None:
+                    new = id_floor(now)
+                else:
+                    new = _size_successor(top, now) if top else new_id(now)
                 inserted = self.index.execute(
                     f"INSERT OR IGNORE INTO {name} (id, state, created) VALUES (?, 'active', ?)",
                     (new.bytes, stamp),
                 )
                 if inserted.rowcount != 1:
                     raise HyperError(f'chunk {new} already exists in {table!r}')
+                if top >= new.bytes:
+                    with self._chunk(info, new) as made:
+                        _set_floor(made, top)
                 added.append(new)
         return sorted(added)
 

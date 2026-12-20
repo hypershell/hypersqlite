@@ -9,10 +9,12 @@ process does still works."""
 import asyncio
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
@@ -84,7 +86,7 @@ def test_a_store_another_process_has_open_cannot_be_held(tmp_path: Path) -> None
     )
     try:
         assert proc.stdout is not None and proc.stdout.readline().strip() == 'opened'
-        with pytest.raises(HyperError, match='admits one process'):
+        with pytest.raises(HyperError, match='is open in another process'):
             Store(site, Job, exclusive=True)
     finally:
         proc.kill()
@@ -95,11 +97,16 @@ def test_a_store_another_process_has_open_cannot_be_held(tmp_path: Path) -> None
 
 def test_one_process_uses_one_mode(tmp_path: Path) -> None:
     site = tmp_path / 'site'
-    with Store(site, Job, exclusive=True) as db, Store(site, Job, exclusive=True) as again:
-        db.insert(Job(n=1, note='a'))
-        assert len(again.all(Job.where())) == 1
-        with pytest.raises(ValueError, match='one mode per process'):
-            Store(site, Job)
+    with Store(site, Job, exclusive=True) as db:
+        with Store(site, Job, exclusive=True) as again:
+            db.insert(Job(n=1, note='a'))
+            assert len(again.all(Job.where())) == 1
+            with pytest.raises(ValueError, match='one mode per process'):
+                Store(site, Job)
+        assert (site / '.held').exists()  # the first open still holds it, and names this process
+        said = other(site, 'ordinary')
+        assert said.startswith('refused') and f'process {os.getpid()}' in said, said
+    assert not (site / '.held').exists()
     with Store(site, Job) as db:
         with pytest.raises(ValueError, match='one mode per process'):
             Store(site, Job, exclusive=True)
@@ -184,3 +191,17 @@ def test_a_killed_holder_leaves_a_store_the_next_process_opens(tmp_path: Path) -
         assert all(r.ok for r in db.engine.check().values())
     assert len(rows) >= committed + 1
     assert other(site, 'ordinary').startswith('opened')
+
+
+def test_a_reader_in_a_store_held_alone_still_only_reads(tmp_path: Path) -> None:
+    """Held alone, a reader opens its file read-write (one lock for the process): it refuses
+    changes to the store's files as a read-only open would, and still makes TEMP objects."""
+    with Store(tmp_path / 'site', Job, exclusive=True) as db:
+        db.insert(Job(n=1, note='a'))
+        with closing(db.engine.site.plan('job').chunks[0].read()) as conn:
+            for sql in ('DELETE FROM job', 'CREATE TABLE more (x)', 'DELETE FROM idx."job"'):
+                with pytest.raises(sqlite3.DatabaseError, match='not authorized'):
+                    conn.execute(sql)
+            conn.execute('CREATE TEMP VIEW mine AS SELECT n FROM job')
+            assert conn.execute('SELECT n FROM mine').fetchall() == [(1,)]
+        assert len(db.all(Job.where())) == 1

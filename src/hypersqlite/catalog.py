@@ -144,15 +144,16 @@ def hold(folder: Path, exclusive: bool) -> None:
         mine[root] = mine.get(root, 0) + 1
 
 
-def release(folder: Path, exclusive: bool) -> None:
-    """The undoing of one `hold`."""
+def release(folder: Path, exclusive: bool) -> bool:
+    """The undoing of one `hold`: True when it was this process's last open of the folder."""
     root = folder.resolve()
     with _HELD_LOCK:
         mine = _HELD if exclusive else _OPEN
         if mine.get(root, 0) <= 1:
             mine.pop(root, None)
-        else:
-            mine[root] -= 1
+            return True
+        mine[root] -= 1
+        return False
 
 
 def db_uri(path: Path | str, mode: str | None = None) -> str:

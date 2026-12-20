@@ -28,6 +28,8 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   threads, the awaitable store, maintenance, replicas and backups work as before.
   `experiments/exclusive_check.py` checks the mode on a given filesystem: writes, a kill, a
   reopen and `check()`, in rounds.
+- **E35:** the batched write rate by batch size, to 10^8 rows, by marker and by writers, against
+  one plain SQLite file, before and after the change below.
 - **E36:** reads by a uuid7 `Stat` column and inserts unless present, at 10^3 and 10^4 chunks.
 - **The guide: `Stat` or `Mapped`** for a column of ids, by how close its values are made to
   their rows' time.
@@ -79,6 +81,11 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 
 ### Changed
 
+- **Inserts are about three times faster on a table with several indexes.** The typed inserts
+  check keys in Python and arm no trigger: any trigger made SQLite journal each statement,
+  which held a table with five indexes to about 21,000 rows a second at any batch size. Now
+  batches of 1,000 append 60,000 rows a second, flat to 10^8 rows (E35). Raw SQL in the
+  engine's `batch()` is still checked by the trigger.
 - `maintain()` and `check()` name a map by its table and column, `task (map of thing)`, as the
   `db` commands do, never by the name of the map's own table.
 - `gc` deletes nothing while a backup of the store runs.

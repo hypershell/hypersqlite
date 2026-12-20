@@ -61,6 +61,7 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e33_map_rebuild.py` | What does a map hold after `rebuild_index` and after a lost `index.db`, what does a lookup read before the next pass, and what does that pass write again? | `E33_CHUNKS`, `E33_MAPS`, `E33_LOST` |
 | `e34_map_lists.py` | For the latest version of each of many things, what does one list read through the map save over a lookup at a time, and what do both cost with maps off? | `E34_CHECKPOINTS`, `E34_MAPS`, `E34_COUNTS`, `E34_OFF_BUDGET` |
 
+| `e35_write_rate.py` | How many rows a second does `insert_many` append, by batch size, as a table grows to 10^8 rows, by marker and by writers, against one plain SQLite file; before and after a change, by label | `E35_PHASES`, `E35_SECONDS`, `E35_SIZES`, `E35_GROW`, `E35_SLAB`, `E35_WRITERS`, `E35_SECONDS_W`, `E35_LABEL`, `E35_FIRST`, `E35_REPORT` |
 | `e36_uuid_columns.py` | Does a `Stat` column of uuid7 values prune `==`, `isin` and ranges at 10^3 and 10^4 chunks, with the same rows on DuckDB, and what does an insert unless present cost and read? | `E36_CHECKPOINTS`, `E36_ROWS`, `E36_BATCH`, `E36_REPS`, `E36_UID_LAG`, `E36_TASK_LAG`, `E36_REPORT` |
 
 `exclusive_check.py` is not an experiment but a check to run on a filesystem before the

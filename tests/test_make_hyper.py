@@ -60,6 +60,7 @@ def test_moves_rows_and_indexes(site: Site) -> None:
         'chunk': str(chunk_id),
         'schema_version': 1,
         'state': 'active',
+        'format': 1,
     }
     stored = site.index.execute('SELECT key, rotation, stats, grace, ddl FROM "_hyper"').fetchone()
     assert stored[:4] == ('id', '1G', '["id", "x"]', 60.0)

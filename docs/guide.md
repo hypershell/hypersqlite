@@ -640,6 +640,14 @@ takes a key before the chunk's lock and rotates without closing the chunk, so it
 before rows committed earlier, and a reader that follows a cursor misses them. It still opens
 and reads the store, so nothing warns of it: upgrade every writer at once.
 
+**A store of a newer format.** `index.db` records the store's format, raised by each release
+that writes a newer one, and never lowered ([layout](layout.md), "The format stamp"). A release
+that finds a newer format than it writes opens the store read only: every read works, and every
+write raises `FormatError`, naming the store's format, the one this release writes, and the
+release that wrote the store. Upgrade the library to that release or later; nothing on disk
+needs changing. If the newer format also changed how rows are read, the open itself raises
+`FormatError`. `0.1.0a1` and `0.1.0a2` read no format, so the refusal binds only the releases
+after them.
 
 **After a lost `index.db`.** Each chunk records its table, its state, its bounds and the table's
 registration, so the hyper tables come back from their folders; the ordinary tables lived in

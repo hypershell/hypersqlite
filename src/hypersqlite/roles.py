@@ -259,6 +259,7 @@ class Members:
     def add(self, iss: str, sub: str, role: str) -> bool:
         """Grant a role; False when it was held already."""
         self.store._not_holding('a membership change')
+        self.store.engine.site.writes()
         stamp = datetime.now(UTC).isoformat()
         found = self.index.execute(
             'INSERT INTO "_member" (iss, sub, role, added) VALUES (?, ?, ?, ?) '
@@ -270,6 +271,7 @@ class Members:
     def drop(self, iss: str, sub: str, role: str | None = None) -> int:
         """Take a role away (None: every role the identity holds); how many went."""
         self.store._not_holding('a membership change')
+        self.store.engine.site.writes()
         if role is None:
             found = self.index.execute(
                 'DELETE FROM "_member" WHERE iss = ? AND sub = ?', (iss, sub)

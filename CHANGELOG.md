@@ -4,6 +4,20 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [PEP 440](https://peps.python.org/pep-0440/). Until 1.0, an alpha's interfaces may change.
 
+## Unreleased
+
+### Added
+
+- **A format stamp in `index.db`.** A one-row table, `_format`, records the highest store format
+  any writer has used and the lowest a reader must know, and each new chunk records the format
+  it was made in. A release raises the stamp when it opens a store of an older format, and
+  never lowers it. A release that finds a newer format opens the store read only and raises
+  `FormatError` on every write, naming both formats; if a reader must know the newer format, it
+  does not open the store. A backup and a restore carry the stamp, and `db rebuild` refuses a
+  chunk of a newer format. A store with no stamp opens as before, as format 1, and is stamped.
+  `0.1.0a1` and `0.1.0a2` read no stamp: they open and write a store this release has written
+  as before.
+
 ## 0.1.0a2 - 2026-12-20
 
 ### Upgrading

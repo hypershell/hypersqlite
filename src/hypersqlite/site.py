@@ -35,6 +35,7 @@ from hypersqlite.catalog import (
     ABOVE_EVERY_KEY,
     COLLATE,
     DIRTY_WHERE,
+    FORMAT,
     LIVE_WHERE,
     REACH,
     SCHEMA_VERSION,
@@ -49,10 +50,12 @@ from hypersqlite.catalog import (
     load_hyper,
     open_index,
     quote,
+    read_stamp,
     registration,
     release,
     table_columns,
     tracking_ddl,
+    write_refusal,
 )
 from hypersqlite.chunk import (
     GUARD,
@@ -75,7 +78,7 @@ from hypersqlite.chunk import (
     second_names,
     update_refused,
 )
-from hypersqlite.errors import HyperError, IdRangeError
+from hypersqlite.errors import FormatError, HyperError, IdRangeError
 from hypersqlite.ids import (
     MILLISECOND,
     IdMinter,
@@ -314,6 +317,20 @@ def _belongs(meta: dict[str, Any], info: HyperInfo, chunk_id: uuid.UUID) -> bool
         return json.loads(meta['registration'])['created'] == info.created
     except KeyError, TypeError, ValueError:
         return False
+
+
+def _refuse_chunk_format(path: Path, meta: dict[str, Any]) -> None:
+    """Refuse a chunk file whose _meta says a newer release wrote it in a newer store format
+    (a chunk with no `format`, as 0.1.0a1 and 0.1.0a2 make them, is format 1)."""
+    found = meta.get('format', 1)
+    if isinstance(found, int) and found > FORMAT:
+        from hypersqlite import __version__
+
+        raise FormatError(
+            f'{path} is a chunk of store format {found}; hypersqlite {__version__} writes '
+            f'store format {FORMAT}, and so does not register it: rebuild with a release that '
+            f'knows format {found}'
+        )
 
 
 def _count(conn: sqlite3.Connection, info: HyperInfo) -> int:
@@ -560,7 +577,7 @@ class Writer:
     def __init__(self, site: Site, table: str) -> None:
         self.site = site
         self.table = table
-        self.index = connect(site.path / INDEX, busy_timeout=site.busy_timeout)
+        self.index = site.connect_index()
         self._finalizer = weakref.finalize(self, self.index.close)
         self.info: HyperInfo | None = None
         self.active: uuid.UUID | None = None
@@ -937,8 +954,12 @@ class Site:
         use_extension: bool = True,
         exclusive: bool = False,
         holder: sqlite3.Connection | None = None,
+        refusal: str | None = None,
     ) -> None:
         self.path = path
+        self.refusal = refusal  # why this release may not write the site, if it may not
+        if refusal is not None:
+            index.execute('PRAGMA query_only = ON')
         self.exclusive = exclusive
         self._holder = holder  # held alone: the connection that keeps index.db's lock
         self._released = False
@@ -1000,7 +1021,8 @@ class Site:
                 holder = _claim(site, busy_timeout)
             else:
                 _refuse_if_held(site)
-            index = open_index(site / INDEX, busy_timeout=busy_timeout)
+            index = open_index(site / INDEX, busy_timeout=busy_timeout, write=False)
+            refusal = write_refusal(site, read_stamp(index))
         except BaseException:
             if holder is not None:
                 holder.close()
@@ -1017,7 +1039,22 @@ class Site:
             use_extension=use_extension,
             exclusive=exclusive,
             holder=holder,
+            refusal=refusal,
         )
+
+    def writes(self) -> None:
+        """Raise FormatError if this release may not write the site: its format stamp is
+        newer than the format this release writes (it still reads it)."""
+        if self.refusal is not None:
+            raise FormatError(self.refusal)
+
+    def connect_index(self) -> sqlite3.Connection:
+        """A new connection to index.db; one that cannot write if the site's format refuses
+        this release's writes (a backstop for a write path that does not ask first)."""
+        conn = connect(self.path / INDEX, busy_timeout=self.busy_timeout)
+        if self.refusal is not None:
+            conn.execute('PRAGMA query_only = ON')
+        return conn
 
     def _hold(self, conn: sqlite3.Connection) -> _Held:
         held = _Held(conn)
@@ -1030,9 +1067,7 @@ class Site:
         """This thread's connection to index.db (closed when the thread's locals go)."""
         held = getattr(self._local, 'index', None)
         if held is None:
-            held = self._local.index = self._hold(
-                connect(self.path / INDEX, busy_timeout=self.busy_timeout)
-            )
+            held = self._local.index = self._hold(self.connect_index())
         return held.conn
 
     def close(self) -> None:
@@ -1171,6 +1206,7 @@ class Site:
         keep a map for (hypersqlite.maps), each with its map's rotation: each column needs an
         index of its own, and the maps are made in the same transaction as the table.
         """
+        self.writes()
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', table):
             raise ValueError(f'hyper table names are letters, digits and _: {table!r}')
         self.refuse_unregistered(table)
@@ -1358,6 +1394,7 @@ class Site:
 
     def set_rotation(self, table: str, rotation: Rotation | str | int) -> None:
         """Change a hyper table's policy; it governs only when the next rotation happens."""
+        self.writes()
         rotation = rotation if isinstance(rotation, Rotation) else Rotation(rotation)
         with immediate(self.index):
             self.index.execute(
@@ -1366,6 +1403,7 @@ class Site:
 
     def set_columnar_after(self, table: str, age: Duration | None) -> None:
         """Change when replicas are built ahead of time (None: only on demand)."""
+        self.writes()
         with immediate(self.index):
             self.index.execute(
                 'UPDATE "_hyper" SET columnar_after = ? WHERE name = ?',
@@ -1374,6 +1412,7 @@ class Site:
 
     def set_id_tolerance(self, table: str, tolerance: Duration) -> None:
         """Change how far from now an inserted id may lie."""
+        self.writes()
         with immediate(self.index):
             self.index.execute(
                 'UPDATE "_hyper" SET id_tolerance = ? WHERE name = ?', (_seconds(tolerance), table)
@@ -1383,6 +1422,7 @@ class Site:
 
     def writer(self, table: str) -> Writer:
         """A writer for a hyper table (meant to be one per process and table)."""
+        self.writes()
         self.info(table)
         writer = Writer(self, table)
         self._writers.add(writer)  # closed with the site, or when no one holds it
@@ -1400,6 +1440,7 @@ class Site:
         does (Writer._rotate), so every key the new chunk takes is above every key the old one
         holds. If another process registers a new chunk in between, that one is returned.
         """
+        self.writes()
         for _ in range(RETRIES):
             now = self.clock()
             stamp = format_time(now)
@@ -1444,6 +1485,7 @@ class Site:
     @contextmanager
     def update(self, table: str, row_id: uuid.UUID | bytes | str) -> Iterator[sqlite3.Connection]:
         """A write connection on the chunk holding a row, inside a transaction."""
+        self.writes()
         info = self.info(table)
         key = as_blob(row_id)
         candidates = self._chunk_rows(info, Col(info.key) == key, 'id')[2][::-1]  # newest first
@@ -1483,6 +1525,7 @@ class Site:
         `recount` (a delete), a closing or sealed chunk's recorded rows are counted again when
         its claim is released, so routing and budgets read the rows that are left.
         """
+        self.writes()
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
         for _ in range(RETRIES):
@@ -1846,9 +1889,7 @@ class Site:
         spares = getattr(self._local, 'walkers', None)
         if spares is None:
             spares = self._local.walkers = []
-        held = spares.pop() if spares else self._hold(
-            connect(self.path / INDEX, busy_timeout=self.busy_timeout)
-        )  # fmt: skip
+        held = spares.pop() if spares else self._hold(self.connect_index())
         conn = held.conn
         conn.execute('BEGIN')
         try:
@@ -1956,6 +1997,8 @@ class Site:
         target = replica_path(self.path, table, chunk_id, version)
         if replica == version and target.exists():
             return target
+        if self.refusal is not None:  # read only: the caller snapshots the chunk instead
+            return None
         copy = target.with_name(f'.{target.stem}.{uuid.uuid4().hex[:8]}.snap')
         try:
             snapshot(chunk_path(self.path, table, chunk_id), copy, busy_timeout=self.busy_timeout)
@@ -2073,6 +2116,7 @@ class Site:
         expiry has passed (a process that died holding it). Unless `keep`, it is given back on
         exit; a kept lease is renewed by the next call and lapses `ttl` after it.
         """
+        self.writes()
         now = self.clock()
         expires = format_time(now + timedelta(seconds=_seconds(ttl)))
         query = 'SELECT owner, expires FROM "_lease" WHERE name = ?'
@@ -2101,6 +2145,7 @@ class Site:
 
     def renew(self, name: str = 'maintain', *, ttl: Duration = LEASE_TTL) -> bool:
         """Push a lease this site object holds `ttl` past now; whether it still held it."""
+        self.writes()
         expires = format_time(self.clock() + timedelta(seconds=_seconds(ttl)))
         with immediate(self.index):
             return (
@@ -2145,6 +2190,7 @@ class Site:
         table, so no step outlives it; if another process took it over, the pass stops and
         reports 'lease_lost'.
         """
+        self.writes()
         steps = (('rotated', self.rotate_due), ('sealed', self.seal_due), ('warmed', self.warm_due))
         mapped = (('mapped', self.map_due),)  # after the seal, for a table with maps
         with self.lease('maintain', keep=keep_lease) as held:
@@ -2195,6 +2241,7 @@ class Site:
         queued for deletion after grace. Every other chunk that may hold older rows (active,
         closing, dirty, or straddling the cutoff) has them deleted through write_chunk.
         """
+        self.writes()
         info = self.info(table)
         name = quote(table)
         cutoff = id_floor(when)
@@ -2248,6 +2295,7 @@ class Site:
                 except sqlite3.DatabaseError:
                     continue
             if meta.get('table') == table and 'registration' in meta:
+                _refuse_chunk_format(path, meta)
                 newest = json.loads(meta['registration'])
                 break
         if newest is None:
@@ -2290,6 +2338,7 @@ class Site:
         no object by version and copies every sealed chunk. Times the files do not record
         (closing, sealed) are set to now; created comes from the chunk id.
         """
+        self.writes()
         if table.startswith(MAP_PREFIX) and map_of(self.index, table) is None:
             raise KeyError(f'{table!r} is a map no table registers: rebuild the table it maps')
         added = self._rebuild(table)
@@ -2394,6 +2443,7 @@ class Site:
                 meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
                 if not _belongs(meta, info, chunk_id):
                     continue
+                _refuse_chunk_format(path, meta)
                 state = 'sealed' if meta.get('state') == 'sealed' else 'closing'
                 bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
                 rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
@@ -2477,6 +2527,7 @@ class Site:
         or lapses. The lease and the list are read in one transaction: a list read before the
         lease was taken holds only files unregistered before any index copy under it.
         """
+        self.writes()
         clock = self.clock()
         now = format_time(clock)
         query = 'SELECT path FROM "_deferred" WHERE after <= ?'
@@ -2532,6 +2583,8 @@ class Site:
         clean with old bounds. A sealed chunk whose bounds are still wrong is recomputed
         exactly. Claims by live owners, or by another host's processes, are left alone.
         """
+        if repair:
+            self.writes()
         info = self.info(table)
         name = quote(table)
         report = CheckReport(table)

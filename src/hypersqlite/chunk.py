@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from hypersqlite.catalog import (
+    FORMAT,
     HyperInfo,
     db_uri,
     held_alone,
@@ -349,6 +350,7 @@ def ensure_schema(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID
                 ('schema_version', info.schema_version),
                 ('state', 'active'),
                 ('registration', registration(info)),
+                ('format', FORMAT),  # the store format of the release that made the chunk
             ],
         )
 

@@ -245,6 +245,7 @@ SQL. Nothing is built in that case.
 | `IdRangeError` | An inserted id lay further from now than the table's `id_tolerance`. The transaction is rolled back. |
 | `PlanMismatchError` | `Plan.verify` found different rows with pruning on and off. |
 | `NotExactError` | `.duckdb()` was given a predicate DuckDB would not evaluate exactly as SQLite does. |
+| `FormatError` | The store's format stamp is newer than this release writes, and something tried to write it; or a reader must know a newer format, and the store was opened (see [layout](layout.md), "The format stamp"). |
 | `KeyError` | An unknown table, or a row id no chunk holds. |
 | `ValueError` | An unknown column, a bad template, rows out of the order a helper needs, or a bad policy. |
 | `sqlite3.DatabaseError` (not authorized) | `store.index` tried to write a tracking row or a library table. |

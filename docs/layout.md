@@ -32,6 +32,7 @@ The application's ordinary tables, plus:
 | `_backup` | Backup bookkeeping: `parent`, the name and manifest id of the backup this site made, or was restored from, last. |
 | `_map` | One row per map: the map's table (`_map_{table}_{column}`), the table and column it maps, and the column of the table's tracking rows that holds the mark. |
 | `_map_{table}_{column}` | A map's tracking table: the map is a hyper table, registered in `_hyper` like any other. |
+| `_format` | The format stamp: one row (below). |
 
 A tracking row has these columns:
 
@@ -57,13 +58,46 @@ A table made by an earlier release has no `_map` table until it is opened (it is
 then, with the other library tables), and no mark column; neither is added to a table with no
 `Mapped` column.
 
+### The format stamp
+
+`_format` holds one row: `format`, the highest store format any writer of the store has used;
+`reads`, the lowest format a reader must know to read the store; `release`, the release of the
+library that last raised it; and `stamped`, when. A store with no row, as `0.1.0a1` and
+`0.1.0a2` leave it, is format 1. This release writes format 1.
+
+- **At open,** a release whose format is higher than the stamp (or that finds none) raises it in
+  the open's own write transaction, the one that creates any library table missing. Nothing
+  lowers it.
+- **A stamp above what a release writes** makes it read only: it opens the store and reads every
+  row, and refuses every write of its own (`FormatError`): inserts, updates and deletes, the
+  application's tables in `index.db` included, maintenance, rotation, backup, rebuild, repair,
+  `gc`, a lease, a change of policy or of who holds a role. Its connections to `index.db` are
+  set `query_only`, so a write it does not ask about fails too. A DuckDB read snapshots a chunk
+  whose replica is stale, and records no replica.
+- **A stamp whose `reads` is above what a release knows** is not opened at all (`FormatError`).
+- **A change of format** is a change to what a writer puts in `index.db` or a chunk file that a
+  release of the format before would read or write wrongly. It raises the format; one that
+  release would also read wrongly raises `reads` with it. A change an older release passes over
+  safely, a new table or column it never reads, or a value it ignores, raises neither.
+
+Each chunk records in `_meta` the format of the release that made it, `format` (none in a chunk
+made by `0.1.0a1` or `0.1.0a2`: format 1). A release that writes a chunk in a newer format raises
+its `format` first. `rebuild_index` refuses a chunk whose `format` is above the format it
+writes, so a store whose `index.db` was lost is rebuilt only by a release that knows every
+chunk, and its new `index.db` is stamped at open. A backup copies `index.db` whole, the stamp
+with it, and a restore opens the copy as any release opens a store: one that cannot write its
+format refuses the restore.
+
+`0.1.0a1` and `0.1.0a2` read no stamp. They open, read and write a store this release has
+written as before, and leave its stamp as it is.
+
 ## A chunk
 
 A chunk is an ordinary SQLite database in WAL mode with `auto_vacuum = INCREMENTAL`. It holds:
 
 - **The table**, under its own name, created from the recorded DDL, with its indexes.
-- **`_meta`**: its table, its chunk id, its state, the schema version, and the table's whole
-  registration as JSON. `rebuild_index` can restore `_hyper` from the newest chunk, and it
+- **`_meta`**: its table, its chunk id, its state, the schema version, the store format of the
+  release that made it (`format`, above), and the table's whole registration as JSON. `rebuild_index` can restore `_hyper` from the newest chunk, and it
   registers only files whose registration matches the table's (a file from an earlier `make_hyper`
   of the same name is left out). A re-registered chunk gets a version past any replica file found
   for it. The state is the chunk's own: `active` from its making, `closing` from the first step

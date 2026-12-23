@@ -12,6 +12,7 @@ __all__ = [
     'PlanMismatchError',
     'ScopeError',
     'TransactionError',
+    'FormatError',
 ]
 
 
@@ -40,3 +41,9 @@ class TransactionError(HyperError):
     """A call a transaction block refuses: a write to a hyper table through it, a nested block,
     a DuckDB route inside it, a write through the store itself from the thread or task holding
     the block (it would wait on its own lock), or a block used after it closed."""
+
+
+class FormatError(HyperError):
+    """A store whose format is newer than this release knows: a write to it is refused, and
+    so is an open if this release cannot read it either. Upgrade the library to the release
+    the message names, or later."""

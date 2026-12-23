@@ -12,12 +12,14 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
 from cmdkit.logging import Rotation
 
-from hypersqlite.ids import register_functions
+from hypersqlite.errors import FormatError
+from hypersqlite.ids import format_time, register_functions
 
 __all__ = [
     'quote',
@@ -34,12 +36,25 @@ __all__ = [
     'Column',
     'table_columns',
     'SCHEMA_VERSION',
+    'FORMAT',
+    'READS',
+    'Stamp',
+    'read_stamp',
+    'write_refusal',
     'STATES',
     'registration',
 ]
 
 SCHEMA_VERSION = 1
 STATES = ('active', 'closing', 'sealed')
+
+# The store's format (docs/layout.md, "The format stamp"). FORMAT is the format this release
+# writes and the highest it knows; READS is the lowest format a reader must know to read what
+# it writes. A store with no stamp, as 0.1.0a1 and 0.1.0a2 leave it, is format 1. A change
+# that an older release would read or write wrongly raises FORMAT; one it would also misread
+# raises READS with it. A change an older release passes over safely raises neither.
+FORMAT = 1
+READS = 1
 
 LIBRARY_TABLES = (
     """CREATE TABLE IF NOT EXISTS "_hyper" (
@@ -90,6 +105,13 @@ LIBRARY_TABLES = (
         col TEXT NOT NULL,
         mark TEXT NOT NULL,
         UNIQUE (tbl, col)) STRICT""",
+    # The format stamp: one row, raised by a release that writes a newer format, never lowered.
+    """CREATE TABLE IF NOT EXISTS "_format" (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        format INTEGER NOT NULL,
+        reads INTEGER NOT NULL,
+        release TEXT NOT NULL,
+        stamped TEXT NOT NULL) STRICT""",
 )
 
 # Declared type of a bound column, by the declared type of the STRICT source column.
@@ -191,13 +213,117 @@ def connect(
     return conn
 
 
-def open_index(path: Path, *, busy_timeout: float = 30.0) -> sqlite3.Connection:
-    """Open index.db and create the library tables if missing."""
+@dataclass(frozen=True)
+class Stamp:
+    """index.db's format stamp: the highest format any writer has used, the lowest a reader
+    must know, and the release that last raised it, and when."""
+
+    format: int
+    reads: int
+    release: str
+    stamped: str
+
+
+def read_stamp(conn: sqlite3.Connection) -> Stamp | None:
+    """The stamp in a connection's main database, or None if it has none (0.1.0a1, 0.1.0a2)."""
+    try:
+        row = conn.execute(
+            'SELECT format, reads, release, stamped FROM main."_format" WHERE id = 1'
+        ).fetchone()
+    except sqlite3.OperationalError as error:
+        if 'no such table' in str(error):
+            return None
+        raise
+    return None if row is None else Stamp(*row)
+
+
+def _release() -> str:
+    from hypersqlite import __version__
+
+    return __version__
+
+
+def _refuse_open(path: Path | str, stamp: Stamp) -> None:
+    """Raise if this release cannot read a store with this stamp."""
+    if stamp.reads > FORMAT:
+        raise FormatError(
+            f'{path} is store format {stamp.format}, which a reader must know format '
+            f'{stamp.reads} to read (stamped by hypersqlite {stamp.release}); hypersqlite '
+            f'{_release()} knows store format {FORMAT} at most, and so does not open it: '
+            f'use hypersqlite {stamp.release} or later'
+        )
+
+
+def write_refusal(path: Path | str, stamp: Stamp | None) -> str | None:
+    """Why this release may not write a store with this stamp, or None if it may."""
+    if stamp is None or stamp.format <= FORMAT:
+        return None
+    return (
+        f'{path} is store format {stamp.format} (stamped by hypersqlite {stamp.release}); '
+        f'hypersqlite {_release()} writes store format {FORMAT}, and so only reads this '
+        f'store: write it with hypersqlite {stamp.release} or later'
+    )
+
+
+def raise_stamp(conn: sqlite3.Connection, fmt: int, reads: int, now: str) -> Stamp:
+    """Raise the stamp to at least (fmt, reads) inside the caller's write transaction; never
+    lower it. Returns the stamp as it stands after."""
+    stamp = read_stamp(conn)
+    if stamp is None:
+        conn.execute(
+            'INSERT INTO "_format" (id, format, reads, release, stamped) VALUES (1, ?, ?, ?, ?)',
+            (fmt, reads, _release(), now),
+        )
+    elif stamp.format < fmt or stamp.reads < reads:
+        conn.execute(
+            'UPDATE "_format" SET format = max(format, ?), reads = max(reads, ?), release = ?, '
+            'stamped = ? WHERE id = 1',
+            (fmt, reads, _release(), now),
+        )
+    else:
+        return stamp
+    stamp = read_stamp(conn)
+    assert stamp is not None
+    return stamp
+
+
+def open_index(path: Path, *, busy_timeout: float = 30.0, write: bool = True) -> sqlite3.Connection:
+    """Open index.db, create the library tables if missing, and stamp it with this release's
+    format if its stamp is lower (or missing), in one write transaction.
+
+    A store this release cannot read is refused (FormatError). A store of a newer format
+    that it can read is refused too when `write` is true; with `write` false, it is opened
+    as it is, and nothing is written (the caller refuses writes: write_refusal).
+    """
     conn = connect(path, busy_timeout=busy_timeout)
-    with immediate(conn):
-        for statement in LIBRARY_TABLES:
-            conn.execute(statement)
+    try:
+        stamp = read_stamp(conn)
+        if stamp is not None:
+            _refuse_open(path, stamp)
+            refusal = write_refusal(path, stamp)
+            if refusal is not None:
+                if write:
+                    raise FormatError(refusal)
+                return conn
+        with immediate(conn):
+            stamp = read_stamp(conn)  # a newer release may have stamped it since the read
+            if stamp is not None and (stamp.reads > FORMAT or stamp.format > FORMAT):
+                conn.execute('ROLLBACK')
+                _refuse_open(path, stamp)
+                if write:
+                    raise FormatError(write_refusal(path, stamp))
+                return conn
+            for statement in LIBRARY_TABLES:
+                conn.execute(statement)
+            raise_stamp(conn, FORMAT, READS, _now())
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _now() -> str:
+    return format_time(datetime.now(UTC))
 
 
 @contextmanager

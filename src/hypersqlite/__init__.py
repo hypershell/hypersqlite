@@ -25,6 +25,7 @@ tracked in index.db, is `hypersqlite.tables`; whether it is public is not ruled.
 """
 
 from hypersqlite.errors import (
+    FormatError,
     HyperError,
     IdRangeError,
     NotExactError,
@@ -73,5 +74,5 @@ __all__ = [
     'id_floor', 'id_time',
     'Role', 'Roles', 'See', 'Budget', 'Who', 'RoleReport',
     'HyperError', 'IdRangeError', 'NotExactError', 'PlanMismatchError', 'ScopeError', 'BudgetError',
-    'TransactionError',
+    'TransactionError', 'FormatError',
 ]  # fmt: skip

@@ -785,7 +785,7 @@ class Store:
             exclusive=exclusive,
         )
         try:
-            self.index = connect(self.path / INDEX, busy_timeout=busy_timeout)
+            self.index = self.site.connect_index()  # reads only, on a store of a newer format
         except BaseException:
             self.site.close()
             raise
@@ -802,6 +802,7 @@ class Store:
         A transaction belongs to a connection, so writes from several threads (an awaitable
         store, a server) each need their own: `index` is the application's one connection.
         """
+        self.site.writes()  # FormatError on a store of a newer format
         conn = getattr(self._local, 'index', None)
         if conn is None:
             conn = connect(self.path / INDEX, busy_timeout=self._busy_timeout)

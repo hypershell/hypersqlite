@@ -216,7 +216,7 @@ OR them. The library cannot check that, but `verify` and test mode can.
 
 | Member | Behaviour |
 |---|---|
-| `with chunk as conn` | A read connection to the chunk's `.db`, or to `index.db` for an ordinary table. |
+| `with chunk as conn` | A read connection to the chunk's `.db`, or to `index.db` for an ordinary table. A TEMP view named like the table holds the plan's rows: the bare name reads them, `main.<table>` the table itself. |
 | `chunk.open()` | The same connection without the context manager. The caller closes it. |
 | `chunk.where`, `chunk.params`, `chunk.render(template, params=None)` | The plan's predicate, and a template filled in with it. |
 | `chunk.id`, `chunk.state` | The chunk's id, and `active`, `closing` or `sealed` (`ordinary` for `index.db`). |
@@ -323,9 +323,6 @@ refuses it with `ScopeError`, and no role reaches it.
 
 ## Ruled, not yet built (2026-12-12)
 
-- **Reads:** every chunk connection a read opens is seeded with a TEMP view named like the table,
-  carrying the plan's predicate, so chunk SQL needs no `{where}`. `main.<table>` bypasses the view,
-  and write contexts use the table itself. Whether `{where}` stays is open.
 - **Maintenance:** automatic by default, triggered by inserts under the lease. A pass records the
   next due time in a new column on `_lease`; every process skips the lease until then, so at most
   one pass runs per interval. The insert takes the lease synchronously, and an in-process flag

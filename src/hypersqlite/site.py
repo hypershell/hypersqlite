@@ -79,6 +79,7 @@ from hypersqlite.chunk import (
     update_refused,
 )
 from hypersqlite.errors import FormatError, HyperError, IdRangeError
+from hypersqlite.guard import ReadConnection
 from hypersqlite.ids import (
     MILLISECOND,
     IdMinter,
@@ -457,6 +458,7 @@ class ChunkRef:
             timeout=self.site.busy_timeout,
             isolation_level=None,
             check_same_thread=False,
+            factory=ReadConnection,
         )
         try:
             reads_only(conn, self.path)

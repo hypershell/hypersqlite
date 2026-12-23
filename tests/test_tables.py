@@ -92,9 +92,11 @@ def test_pruning_and_verify(store: Store, clock: Clock) -> None:
     failed = tasks.plan(tasks.c.exit_code > 0)
     assert failed.pruned == 2  # the first and third hour hold no failures
     assert failed.verify('SELECT id FROM task WHERE {where}') == 3
-    # A template that ORs its own condition does not imply the plan: verify catches it.
+    # The table's bare name is the plan's view: a template that ORs its own condition still
+    # reads only the plan's rows. Named in main, the table is every row: verify catches that.
+    assert failed.verify("SELECT id FROM task WHERE {where} OR status = 'done'") == 3
     with pytest.raises(PlanMismatchError):
-        failed.verify("SELECT id FROM task WHERE {where} OR status = 'done'")
+        failed.verify("SELECT id FROM main.task WHERE {where} OR status = 'done'")
 
 
 def test_test_mode_reads_every_chunk(tmp_path, clock: Clock, monkeypatch) -> None:

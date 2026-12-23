@@ -52,6 +52,7 @@ import uuid
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hypersqlite import maps
@@ -61,6 +62,7 @@ from hypersqlite.duck import DuckSession, exact_filter
 from hypersqlite.errors import NotExactError, ScopeError, TransactionError
 from hypersqlite.execute import WALK_ROWS, Executor, Fragment, StandIn
 from hypersqlite.expr import Agg, Order, resolve
+from hypersqlite.guard import WALK_VIEW, private, view_of
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
 from hypersqlite.predicate import (
     And,
@@ -174,18 +176,23 @@ def _scoped(store: Store, query: Query[Any]) -> Pred | None:
 
     A join to a model the store scopes is refused: its rows would come through unfiltered.
     """
+    return _scoped_parts(store, query)[0]
+
+
+def _scoped_parts(store: Store, query: Query[Any]) -> tuple[Pred | None, Pred | None]:
+    """The query's condition and the model's scope ANDed, and the scope alone (None: the
+    store does not scope the model), both resolved at one reading of the clock."""
     if query.joined is not None and any(s.models == {query.joined} for s in store.scope):
         raise ScopeError(f'a join to {query.joined.__name__}, which this store scopes')
-    parts: list[Pred] = []
-    if query.condition is not None:
-        parts.append(query.condition.pred)
-    for scope in store.scope:
-        if scope.models == {query.model}:
-            parts.append(scope.pred)
-    now = store.engine.clock()
+    scopes = [scope.pred for scope in store.scope if scope.models == {query.model}]
+    parts = scopes if query.condition is None else [query.condition.pred, *scopes]
     if not parts:
-        return None
-    return resolve(parts[0] if len(parts) == 1 else And(tuple(parts)), now)
+        return None, None
+    now = store.engine.clock()
+    pred = resolve(parts[0] if len(parts) == 1 else And(tuple(parts)), now)
+    if not scopes:
+        return pred, None
+    return pred, resolve(scopes[0] if len(scopes) == 1 else And(tuple(scopes)), now)
 
 
 class _Sql:
@@ -365,7 +372,7 @@ def plan(
     """Plan a query on a store (its scope and clock), without running it. `maps=False`: never
     through a map (a write by condition)."""
     minfo = info_of(query.model)
-    pred = _scoped(store, query)
+    pred, scope = _scoped_parts(store, query)
     whole = query.is_aggregate and not query.distributive
     route = 'duckdb' if (engine == 'duckdb' or whole) else 'sqlite'
     if engine == 'sqlite' and whole:
@@ -373,7 +380,7 @@ def plan(
     if route == 'duckdb':
         return _plan_duck(store, query, minfo, pred)
     mapped = _mapped(store, query, minfo, pred) if maps else None
-    return _plan_sqlite(store, query, minfo, pred, route=engine is None, mapped=mapped)
+    return _plan_sqlite(store, query, minfo, pred, route=engine is None, mapped=mapped, scope=scope)
 
 
 def _mapped(
@@ -603,8 +610,26 @@ def _agg_converters(query: Query[Any]) -> list[tuple[str, Callable[[Any], Any]]]
     return found
 
 
+_KEY_INDEX: dict[tuple[Path, str], str | None] = {}
+
+
+def _key_index(store: Store, table: str) -> str | None:
+    """The index SQLite makes for a hyper table's key, kept per store and table: a hyper
+    table's key is fixed when it is made (reading its DDL costs about 7 µs a plan, E39)."""
+    found = (store.engine.path, table)
+    if found not in _KEY_INDEX:
+        _KEY_INDEX[found] = key_index(store.engine.site.info(table).ddl[0])
+    return _KEY_INDEX[found]
+
+
 def _key_walk(
-    store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, base: str, sql: str
+    store: Store,
+    query: Query[Any],
+    minfo: ModelInfo,
+    pred: Pred | None,
+    base: str,
+    sql: str,
+    scoped: bool = False,
 ) -> tuple[str, str, tuple[Any, ...]] | None:
     """For a read ordered by the key, with a limit, a bound on the key where the read starts
     and some other condition: the statement walking the key's own index, and a count of the
@@ -614,6 +639,10 @@ def _key_walk(
     of that value in the chunk and sorts them, even when no row lies past the bound (E38).
     Where few rows do, walking the key reads only those. Where many do, or with no bound,
     the column's index may serve better, and SQLite still decides.
+
+    Under a scope the walked statement reads the scope's second view, which walks the key
+    (guard.WALK_VIEW): `INDEXED BY` names no index on a view. The count reads the table
+    itself, past the guard, as the library's own statement.
     """
     if pred is None or query.joined is not None or query.limit_ is None:
         return None
@@ -631,14 +660,16 @@ def _key_walk(
         return None
     if all(isinstance(item, Atom) and item.column == key for item in _conjuncts(normalize(pred))):
         return None  # the key alone: SQLite walks it already
-    index = key_index(store.engine.site.info(minfo.table).ddl[0])
+    index = _key_index(store, minfo.table)
     inner = f'FROM {base} WHERE'
     if index is None or sql.count(inner) != 1:
         return None
-    by = f'{base} INDEXED BY {quote(index)}'
+    by = f'main.{quote(minfo.table)} INDEXED BY {quote(index)}'
     op = '<=' if desc else '>='
     probe = f'SELECT count(*) FROM (SELECT 1 FROM {by} WHERE {quote(key)} {op} ? LIMIT {WALK_ROWS})'
-    return sql.replace(inner, f'FROM {by} WHERE', 1), probe, (bound,)
+    probe = private(probe) if scoped else probe  # run past the guard: never replayable
+    walked = f'FROM {quote(WALK_VIEW)} WHERE' if scoped else f'FROM {by} WHERE'
+    return sql.replace(inner, walked, 1), probe, (bound,)
 
 
 def _plan_sqlite(
@@ -649,7 +680,10 @@ def _plan_sqlite(
     *,
     route: bool = True,
     mapped: tuple[maps.MapInfo, tuple[Any, ...]] | None = None,
+    scope: Pred | None = None,
 ) -> Planned:
+    """The plan on SQLite. Under a scope every fragment carries the scope's view, and its SQL
+    names the table without a schema, so it reads the view, under the view's guard."""
     index = store.engine.path / 'index.db'
     planned: dict[str, Any] = {}
 
@@ -671,18 +705,24 @@ def _plan_sqlite(
         return _chunks(store, minfo, pred)[1]()
 
     hyper = minfo.hyper
-    base = f'main.{quote(minfo.table)}'
+    base = f'main.{quote(minfo.table)}' if scope is None else quote(minfo.table)
     joined = None
+    joins: frozenset[tuple[str, str]] = frozenset()
     if query.joined is not None:
         prefix = 'idx' if hyper else 'main'
         joined = f'{prefix}.{quote(info_of(query.joined).table)}'
+        joins = frozenset({(prefix, info_of(query.joined).table)})
+    view = None
+    if scope is not None:
+        pk = _key_index(store, minfo.table) if hyper else None
+        view = view_of(minfo.table, scope, key=minfo.key, guard=True, joins=joins, walk=pk)
     b = _Sql(query, 'sqlite', base, joined)
     from_clause = b.from_clause(pred)
     row_type = query.row or query.model
 
     def fragment(ref: Any, sql: str, params: list[Any], walk: Any = None) -> Fragment:
         if ref is None:
-            return Fragment(None, index, sql, tuple(params))
+            return Fragment(None, index, sql, tuple(params), view=view)
         path = chunk_path(store.engine.path, minfo.table, ref.id)
         store.engine.site._ensure_file(minfo.table, ref.id)
         return Fragment(
@@ -695,6 +735,7 @@ def _plan_sqlite(
             reach=ref.reach,
             rows=ref.rows,
             walk=walk,
+            view=view,
         )
 
     def fragments(sql: str, params: list[Any]) -> list[Fragment]:
@@ -822,7 +863,7 @@ def _plan_sqlite(
     limit = f' LIMIT {query.limit_}' if query.limit_ is not None else ''
     orders = total_order(query, sources)
     sql = f'SELECT {select} FROM {from_clause}{b.order_by(orders)}{limit}'
-    walk = _key_walk(store, query, minfo, pred, base, sql) if hyper else None
+    walk = _key_walk(store, query, minfo, pred, base, sql, view is not None) if hyper else None
     walks = f', the key walked where under {WALK_ROWS:,} rows pass its bound' if walk else ''
     decode = decoder(row_type, sources)
     key_pos = next((i for i, s in enumerate(sources) if s.key and s.model is query.model), None)

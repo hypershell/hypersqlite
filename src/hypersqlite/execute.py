@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from hypersqlite.chunk import chunk_uri, reads_only
+from hypersqlite.guard import ReadConnection, View, library, private, set_view
 from hypersqlite.ids import register_functions
 
 __all__ = [
@@ -62,6 +63,8 @@ class Fragment:
     # (sql walking the key, a count of the rows past the bound up to WALK_ROWS, its parameters):
     # run instead of `sql` when the count is below WALK_ROWS
     walk: tuple[str, str, tuple[Any, ...]] | None = None
+    # under a scope: the view of the table the connection carries, and its guard (guard.py)
+    view: View | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +87,9 @@ class _Readers:
     __slots__ = ('__weakref__', '_finalizer', 'entries')
 
     def __init__(self) -> None:
-        self.entries: OrderedDict[tuple[Path, Path | None], sqlite3.Connection] = OrderedDict()
+        self.entries: OrderedDict[tuple[Path, Path | None, bool], sqlite3.Connection] = (
+            OrderedDict()
+        )
         self._finalizer = weakref.finalize(self, _close_all, self.entries)
 
     def close(self) -> None:
@@ -116,7 +121,7 @@ class Executor:
 
     # -- connections
 
-    def _entries(self) -> OrderedDict[tuple[Path, Path | None], sqlite3.Connection]:
+    def _entries(self) -> OrderedDict[tuple[Path, Path | None, bool], sqlite3.Connection]:
         held = getattr(self._local, 'readers', None)
         if held is None:
             held = self._local.readers = _Readers()
@@ -137,12 +142,13 @@ class Executor:
         return self._connect(path, index, keep=True)[0]
 
     def _connect(
-        self, path: Path, index: Path | None, *, keep: bool
+        self, path: Path, index: Path | None, *, keep: bool, guarded: bool = False
     ) -> tuple[sqlite3.Connection | None, bool]:
         """A held connection, or a new one: held when `keep` (the least recently used one past
-        the bound closes), else transient (True: the caller closes it)."""
+        the bound closes), else transient (True: the caller closes it). `guarded`: one that
+        carries a scope's guard, never shared with a read under no scope."""
         entries = self._entries()
-        key = (path, index)
+        key = (path, index, guarded)
         conn = entries.get(key)
         if conn is not None:
             entries.move_to_end(key)
@@ -150,13 +156,20 @@ class Executor:
         if not path.exists():
             return None, False
         conn = sqlite3.connect(
-            chunk_uri(path, 'ro'), uri=True, isolation_level=None, check_same_thread=False
+            chunk_uri(path, 'ro'),
+            uri=True,
+            isolation_level=None,
+            check_same_thread=False,
+            factory=ReadConnection if guarded else sqlite3.Connection,
         )
         try:
             reads_only(conn, path)
             register_functions(conn)
             if index is not None and index != path:
-                conn.execute('ATTACH DATABASE ? AS idx', (chunk_uri(index, 'ro'),))
+                attach = 'ATTACH DATABASE ? AS idx'
+                conn.execute(private(attach) if guarded else attach, (chunk_uri(index, 'ro'),))
+            if isinstance(conn, ReadConnection):
+                conn.install_guard()  # in place of reads_only's: it refuses every change too
         except BaseException:
             conn.close()
             raise
@@ -170,12 +183,18 @@ class Executor:
     def fetch(self, fragment: Fragment, *, keep: bool = True) -> list[Any]:
         """Run one fragment in the calling thread. `keep=False`: a connection not already held
         is opened for this fragment only, and the held ones are left as they are."""
-        conn, transient = self._connect(fragment.path, fragment.index, keep=keep)
+        view = fragment.view
+        guarded = view is not None and view.guard
+        conn, transient = self._connect(fragment.path, fragment.index, keep=keep, guarded=guarded)
         try:
             sql = fragment.sql
+            if conn is not None and view is not None:
+                set_view(conn, view)  # type: ignore[arg-type]
             if conn is not None and fragment.walk is not None:
                 walked, probe, bound = fragment.walk
-                if conn.execute(probe, bound).fetchone()[0] < WALK_ROWS:
+                with library(conn):  # a count, never returned: the library's own statement
+                    (past,) = conn.execute(probe, bound).fetchone()
+                if past < WALK_ROWS:
                     sql = walked
             rows = [] if conn is None else conn.execute(sql, fragment.params).fetchall()
         finally:

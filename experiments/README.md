@@ -65,6 +65,7 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e36_uuid_columns.py` | Does a `Stat` column of uuid7 values prune `==`, `isin` and ranges at 10^3 and 10^4 chunks, with the same rows on DuckDB, and what does an insert unless present cost and read? | `E36_CHECKPOINTS`, `E36_ROWS`, `E36_BATCH`, `E36_REPS`, `E36_UID_LAG`, `E36_TASK_LAG`, `E36_REPORT` |
 | `e37_offload_probes.py` | Can DuckDB read a sealed chunk's replica from the backup target it rests in, what does `httpfs` take, what does a remote read cost and ask for, and can DuckDB be held to the target under a scope? | `E37_ROWS`, `E37_REPS`, `E37_S3_ENDPOINT`, `E37_S3_BUCKET`, `E37_S3_ACCESS_KEY`, `E37_S3_SECRET_KEY`, `E37_EXTENSIONS` |
 | `e38_key_walk.py` | Does a read after a key with an equality on an indexed column, the idle poll of a reader that follows a table, cost what it costs without the equality, and does a read the column's index serves better keep it? | `E38_ROWS`, `E38_REPS` |
+| `e39_read_guard.py` | Under a scope, does a value a caller controls read back exactly through the guarded view, and what does the guard cost a held connection, a chunk open and a change of scope? | `E39_ROWS`, `E39_REPS` |
 
 `exclusive_check.py` is not an experiment but a check to run on a filesystem before the
 one-process mode (`exclusive=True`) is used there: writes, a kill, a reopen and `check()`, in

@@ -37,6 +37,7 @@ from hypersqlite.catalog import connect, immediate, quote, table_columns
 from hypersqlite.chunk import chunk_uri, reads_only
 from hypersqlite.duck import DuckSession
 from hypersqlite.errors import PlanMismatchError
+from hypersqlite.guard import ReadConnection, set_view, view_of
 from hypersqlite.ids import as_blob, as_uuid
 from hypersqlite.maps import MAP_PREFIX, report_name
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
@@ -188,14 +189,34 @@ class Chunk:
         return render(template, self.where, self.params, params)
 
     def open(self) -> sqlite3.Connection:
-        """A new read-only connection to this chunk, index.db attached as idx; close it."""
+        """A new read-only connection to this chunk, index.db attached as idx; close it.
+
+        It carries a TEMP view named like the table holding the plan's rows, so SQL naming the
+        table without a schema reads only them; `main.<table>` is the table itself.
+        """
         if self.ref is None:  # an ordinary table: index.db itself, attached as idx too
             uri = chunk_uri(self.plan.table.store.path / INDEX, 'ro')
-            conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
-            reads_only(conn, self.plan.table.store.path / INDEX)
-            conn.execute('ATTACH DATABASE ? AS idx', (uri,))
-            return conn
-        return self.ref.read()
+            conn = sqlite3.connect(
+                uri,
+                uri=True,
+                isolation_level=None,
+                check_same_thread=False,
+                factory=ReadConnection,
+            )
+            try:
+                reads_only(conn, self.plan.table.store.path / INDEX)
+                conn.execute('ATTACH DATABASE ? AS idx', (uri,))
+            except BaseException:
+                conn.close()
+                raise
+        else:
+            conn = self.ref.read()
+        try:
+            set_view(conn, self.plan.view)  # type: ignore[arg-type]
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def __enter__(self) -> sqlite3.Connection:
         self._conn = self.open()
@@ -222,6 +243,7 @@ class Plan:
         self.table, self.predicate, self.prune = table, predicate, prune
         self.chunks_read = 0  # set by the helpers, for explain and tests
         self.engine: EnginePlan | None = None
+        self.view = view_of(table.name, predicate, key=table.key)  # seeded on every chunk
         if not table.is_hyper:
             self.chunks = [Chunk(self, None)]
             return

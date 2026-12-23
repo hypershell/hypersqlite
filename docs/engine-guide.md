@@ -102,11 +102,14 @@ Predicates are built from `table.c` (or `hypersqlite.predicate.Col`) with compar
 `is_null`, `not_null`, `id.time_between(start, end)`, and `&`, `|` and `~`. Pruning runs in SQL
 against `index.db`, so SQLite's own comparison rules decide which chunks are kept.
 
-> **Ruled, not yet built (2026-12-12).** Every chunk connection a read opens will be seeded with
-> a TEMP view named like the table, carrying the plan's predicate, so `SELECT ... FROM task ...`
-> needs no `{where}`. Two limits stay. The view scopes only the unqualified name: `main.task`
-> still reaches every row. And write contexts use the table itself. Whether `{where}` stays
-> alongside the view is still open.
+**The plan's view.** Every chunk connection a plan opens (`plan.query`, `merge`, `latest`, `map`,
+`with chunk as conn`) carries a TEMP view named like the table, holding the plan's rows, so
+`SELECT ... FROM task ...` reads only them, with the plans SQLite makes on the table itself
+(E11). The predicate's values are read through a function, never written into the view's SQL.
+`{where}` stays, and a template still needs it. Two limits: the view holds only the table's
+bare name, so `main.task` is every row of the chunk; and write contexts use the table itself.
+Under no scope the engine sets no guard: a scope, and the guard that holds reads to it, belong
+to the typed store ([reference](reference.md#scope)).
 
 ### The read contract
 

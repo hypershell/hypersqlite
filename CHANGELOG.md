@@ -17,6 +17,18 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   chunk of a newer format. A store with no stamp opens as before, as format 1, and is stamped.
   `0.1.0a1` and `0.1.0a2` read no stamp: they open and write a store this release has written
   as before.
+- **A read view on every engine plan's chunk connection.** `plan.query`, `merge`, `latest`, `map`
+  and `with chunk as conn` give a connection whose TEMP view, named like the table, holds the
+  plan's rows: SQL that names the table reads only them, with the same plans (E11). `{where}`
+  stays, and `main.<table>` is the table itself. A template that ORs its own condition onto
+  `{where}` now reads only the plan's rows, where it read others and `verify` caught it.
+- **A guard under a scope.** On a scoped store and a role's, every SQLite connection a read uses
+  carries the scope's view and an authorizer that lets a statement read the table only through
+  it, and refuses everything else a read does not need: no statement on the connection returns
+  a row outside the scope, by any name. The scope's values are read through a function, never
+  written into SQL. The view is set before every read, and a connection under a scope is never
+  shared with a read under none. DuckDB has no authorizer: its reads keep the scope in their SQL,
+  as before. Costs and the read-back of hostile values are in E39.
 
 ### Changed
 

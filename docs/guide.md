@@ -554,6 +554,15 @@ mine.set(Task, key, owner='grace')  # ScopeError: the row would leave the scope
 - **Reads.** The scope prunes like any condition. A row it hides is missing: `get` answers
   None, `set` changes nothing, `delete` answers False, and the bulk calls list it in
   `missing`. A join to a model the store scopes is refused.
+- **The guard.** Every SQLite connection a scoped read uses carries a TEMP view named like the
+  table, holding the scope's rows, and an authorizer that lets a statement read the table only
+  through that view: by any name, the table itself (`main.task`), a subquery, a CTE, a count,
+  no statement on the connection returns a row outside the scope. The library sets the view
+  before every read, so a held connection never answers with the last caller's scope. No
+  SQLite read of a scoped store takes SQL from the application: the guard is a backstop
+  against a read path that forgets the scope. DuckDB has no authorizer: a read routed there
+  carries the scope in its SQL, and the hatch copies a scoped store's rows before its SQL runs
+  ([reference](reference.md#scope), E39).
 - **Inserts.** `insert(Task, data)` builds the row from a mapping or a Struct (a request body,
   say): a column left out takes the scope's equality on it (`Task.owner == 'ada'` stamps
   `'ada'`), else the model's default. Only an equality stamps: a column left out under any other

@@ -287,7 +287,7 @@ DuckDB runs with `workers` threads, on the planner's route as everywhere else.
 
 | On a scoped store | Does |
 |---|---|
-| reads, `get` | the scope ANDed in; a hidden row is missing (None) |
+| reads, `get` | the scope ANDed in, and on SQLite read through the scope's guarded view; a hidden row is missing (None) |
 | a join to a scoped model | ScopeError |
 | `insert(row)` | a scope equality on a column left at its default is stamped; a row outside the scope raises ScopeError |
 | `insert(Model, data)` | a column left out takes the scope's equality on it; left out under any other scope, ScopeError |
@@ -297,6 +297,44 @@ DuckDB runs with `workers` threads, on the planner's route as everywhere else.
 | `delete`, `delete_many`, `delete_where` | rows in scope only: a hidden key is False, or in `missing` |
 | `transaction()` | a block on the scoped store |
 | `duck()` | ScopeError unless the store has `scoped_duck_rows`, and when the scoped rows exceed it |
+
+**The guard.** On a scoped store (and a role's), every SQLite connection a read of a scoped model
+uses carries a TEMP view named like the table, `SELECT * FROM main.<table> WHERE <scope>`, and
+an authorizer. The scope's values never enter the SQL text: the view reads them through a
+function over values held in Python, so a quote, a NUL byte or a long value in a caller's
+identity reads back exactly; text that is not valid UTF-8 has no SQLite value, and the read
+raises (E39). The library sets the view before every read on the connection, and a connection
+under a scope is never used by a read without one. The authorizer allows a statement to:
+
+- read the table in `main` only through the library's own view of the scope, and read the
+  views. SQLite tells the authorizer the innermost view or CTE a read comes through, and a CTE
+  can take any name a statement writes, so the scope's view takes a name made at random once
+  per process, which no statement on the connection can read; the table's bare name is a view
+  over it;
+- read a table in `idx` (or `main`, for an ordinary model) only when the read's join names it;
+- select, call a function other than `load_extension`, and recurse.
+
+It refuses the rest: `main.<table>` by any spelling, in a subquery, a CTE, a join or a count;
+making or dropping a view, a trigger or a table; `ATTACH` and `DETACH`; every `PRAGMA` and
+pragma function; the chunk's `_meta`, SQLite's schema and statistics tables, `dbstat`,
+`sqlite_dbpage` and table-valued functions such as `json_each`; transactions; `VACUUM`,
+`ANALYZE` and `REINDEX`. If setting the view fails, the connection holds no view and the guard
+refuses every read of the table until the next read sets it. A key walk (above) reads under a
+scope through a second view of the same rows that walks the key's index. The few statements
+the library runs past the guard (making the views, and a key walk's count of the rows past its
+bound) carry the same random mark in their text: Python keeps prepared statements by their text
+and runs a kept one without asking the authorizer again, so no other SQL can replay them.
+
+What it does not cover: DuckDB has no authorizer. A read the planner routes to DuckDB carries the
+scope in its SQL, and the hatch copies a scoped store's rows before its SQL runs (below). No
+SQLite read of a scoped store takes SQL from the application, so the guard is a backstop
+against a read path that forgets the scope, and against SQL run on a guarded connection
+itself. Writes (`set`, `set_where`, `delete`) use the table in their own transaction, as before,
+and keep the scope in their statements; inside a block, reads of ordinary tables run on the
+block's write connection, with the scope in their SQL and no guard. A role's budget counts the
+rows a query would read before the scope is applied, so a refusal tells a caller a little about
+rows it cannot see. A process that holds the store can open its files and read anything: the
+guard holds the library's own connections, not the files.
 
 ### The hatch
 

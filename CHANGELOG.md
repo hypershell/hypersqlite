@@ -18,6 +18,16 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   `0.1.0a1` and `0.1.0a2` read no stamp: they open and write a store this release has written
   as before.
 
+### Changed
+
+- **A read after a key with another condition walks the key.** A read ordered by the key, with a
+  limit, a bound on the key where it starts and a condition on another column, read every row of
+  that column's value in a chunk and sorted them, even when no row lay past the bound: a
+  reader's idle poll with an equality on an indexed column took ten times the poll without it
+  (E38). Such a read now walks the key's index in each chunk where fewer than 4,096 rows lie past
+  the bound, and leaves the choice to SQLite in the others, so a read the column's index serves
+  better keeps it. The rows are the same; nothing on disk changes.
+
 ## 0.1.0a2 - 2026-12-20
 
 ### Upgrading

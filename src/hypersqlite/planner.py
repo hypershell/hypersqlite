@@ -55,11 +55,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from hypersqlite import maps
-from hypersqlite.catalog import quote
+from hypersqlite.catalog import key_index, quote
 from hypersqlite.chunk import chunk_path
 from hypersqlite.duck import DuckSession, exact_filter
 from hypersqlite.errors import NotExactError, ScopeError, TransactionError
-from hypersqlite.execute import Executor, Fragment, StandIn
+from hypersqlite.execute import WALK_ROWS, Executor, Fragment, StandIn
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
 from hypersqlite.predicate import (
@@ -67,10 +67,13 @@ from hypersqlite.predicate import (
     Atom,
     Or,
     Pred,
+    _conjuncts,
     _sqlite_value,
     flat_items,
     join_depth,
     keeps_all,
+    key_range,
+    normalize,
     row_sql,
     window,
 )
@@ -600,6 +603,44 @@ def _agg_converters(query: Query[Any]) -> list[tuple[str, Callable[[Any], Any]]]
     return found
 
 
+def _key_walk(
+    store: Store, query: Query[Any], minfo: ModelInfo, pred: Pred | None, base: str, sql: str
+) -> tuple[str, str, tuple[Any, ...]] | None:
+    """For a read ordered by the key, with a limit, a bound on the key where the read starts
+    and some other condition: the statement walking the key's own index, and a count of the
+    rows past the bound (up to WALK_ROWS) that decides, in each chunk, whether to run it.
+
+    SQLite takes an equality on an indexed column over a range on the key, reads every row
+    of that value in the chunk and sorts them, even when no row lies past the bound (E38).
+    Where few rows do, walking the key reads only those. Where many do, or with no bound,
+    the column's index may serve better, and SQLite still decides.
+    """
+    if pred is None or query.joined is not None or query.limit_ is None:
+        return None
+    if len(query.orders) != 1 or not query.orders[0].info.key:
+        return None
+    if query.orders[0].info.model is not query.model:
+        return None
+    key = minfo.key
+    found = key_range(pred, key)
+    if found is None:
+        return None
+    desc = query.orders[0].desc
+    bound = found[1] if desc else found[0]
+    if bound is None:
+        return None
+    if all(isinstance(item, Atom) and item.column == key for item in _conjuncts(normalize(pred))):
+        return None  # the key alone: SQLite walks it already
+    index = key_index(store.engine.site.info(minfo.table).ddl[0])
+    inner = f'FROM {base} WHERE'
+    if index is None or sql.count(inner) != 1:
+        return None
+    by = f'{base} INDEXED BY {quote(index)}'
+    op = '<=' if desc else '>='
+    probe = f'SELECT count(*) FROM (SELECT 1 FROM {by} WHERE {quote(key)} {op} ? LIMIT {WALK_ROWS})'
+    return sql.replace(inner, f'FROM {by} WHERE', 1), probe, (bound,)
+
+
 def _plan_sqlite(
     store: Store,
     query: Query[Any],
@@ -639,7 +680,7 @@ def _plan_sqlite(
     from_clause = b.from_clause(pred)
     row_type = query.row or query.model
 
-    def fragment(ref: Any, sql: str, params: list[Any]) -> Fragment:
+    def fragment(ref: Any, sql: str, params: list[Any], walk: Any = None) -> Fragment:
         if ref is None:
             return Fragment(None, index, sql, tuple(params))
         path = chunk_path(store.engine.path, minfo.table, ref.id)
@@ -653,6 +694,7 @@ def _plan_sqlite(
             index if joined else None,
             reach=ref.reach,
             rows=ref.rows,
+            walk=walk,
         )
 
     def fragments(sql: str, params: list[Any]) -> list[Fragment]:
@@ -780,6 +822,8 @@ def _plan_sqlite(
     limit = f' LIMIT {query.limit_}' if query.limit_ is not None else ''
     orders = total_order(query, sources)
     sql = f'SELECT {select} FROM {from_clause}{b.order_by(orders)}{limit}'
+    walk = _key_walk(store, query, minfo, pred, base, sql) if hyper else None
+    walks = f', the key walked where under {WALK_ROWS:,} rows pass its bound' if walk else ''
     decode = decoder(row_type, sources)
     key_pos = next((i for i, s in enumerate(sources) if s.key and s.model is query.model), None)
     newest = (
@@ -799,24 +843,24 @@ def _plan_sqlite(
 
             if mapped is not None:
                 walked: Any = (
-                    item if isinstance(item, StandIn) else fragment(item, sql, b.params)
+                    item if isinstance(item, StandIn) else fragment(item, sql, b.params, walk)
                     for item in maps.walk(site, ex, *mapped)
                 )
             else:
                 walked = (
-                    fragment(ref, sql, b.params)
+                    fragment(ref, sql, b.params, walk)
                     for ref in site.walk(minfo.table, pred, prune=prune)
                 )
             return decode(ex.newest(walked, query.limit_ or 0, key=itemgetter(key_pos)))
 
-        schedule = 'newest chunk first, stop early'
+        schedule = 'newest chunk first, stop early' + walks
         if mapped is not None:
             schedule += f', through the map of {mapped[0].column}'
         return Planned(
             query, 'newest', 'sqlite', schedule, [], considered, predicate=pred, run=run_newest,
         )  # fmt: skip
-    frags = fragments(sql, b.params)
-    through = '' if mapped is None else f', through the map of {mapped[0].column}'
+    frags = [fragment(ref, sql, b.params, walk) for ref in chunk_refs()]
+    through = ('' if mapped is None else f', through the map of {mapped[0].column}') + walks
     if orders:
         positions = []
         for o in orders:

@@ -143,6 +143,16 @@ the library's own, and is never refused for lying beyond `id_tolerance`. The pro
 covers `insert`, `insert_many`, the awaitable store, a role's store and `new_id()` in the
 engine's `table.batch()`; a key given to the engine (`table.insert` with an id, or raw SQL in a
 batch) is checked against `id_tolerance` only, and may fall below the newest.
+
+**A read after a key.** A read ordered by the key, with a limit, a bound on the key at the end
+it starts from (`id > cursor` for `oldest`, `id < cursor` for `newest` and `page`) and another
+condition, walks the key's own index in each chunk where fewer than 4,096 rows lie past the
+bound, and leaves the choice of index to SQLite in the others. A cursor's poll with an equality
+on an indexed column then costs what it costs without the equality, where SQLite alone would
+read and sort every row of that value in the chunk; a read the column's index serves better (a
+rare value, many rows past the cursor) keeps the column's index. The rows are the same either
+way. `explain()` says so on the schedule's line ("the key walked where under 4,096 rows pass its
+bound"), and E38 has the figures.
 | `.join(Host)` | an inner join through the model's `Ref[Host]` (one join, to an ordinary table) |
 | `.group(*cols)` | group by |
 | `.agg(name=aggregate, ...)` | aggregates: a `Query[dict[str, Any]]`; a group, `min` or `max` of a `UUID` or `datetime` column comes back as that type on every route |

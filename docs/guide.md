@@ -76,6 +76,10 @@ rows = db.all(Task.where(Task.id > cursor).oldest(1000))  # what came after the 
 cursor = rows[-1].id if rows else cursor
 ```
 
+A cursor with another condition, `(Task.id > cursor) & (Task.queue == 'gpu')` on an indexed
+column, reads only the rows past the cursor while few lie there, so a reader that polls an idle
+table pays what it pays without the condition ([reference](reference.md#queries)).
+
 A rotation carries the order over: a new chunk's keys start above the old chunk's newest. When
 the clock is behind that key (stepped back, or a host's clock behind another's), the new key is
 the next one above it, so a key may name a time a little after its row was written, however far

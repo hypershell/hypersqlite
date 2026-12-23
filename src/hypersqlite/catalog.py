@@ -35,6 +35,7 @@ __all__ = [
     'bound_columns',
     'Column',
     'table_columns',
+    'key_index',
     'SCHEMA_VERSION',
     'FORMAT',
     'READS',
@@ -400,6 +401,22 @@ def declared_types(create_table: str, columns: tuple[str, ...]) -> dict[str, str
     finally:
         scratch.close()
     return {column: found[column] for column in columns}
+
+
+@lru_cache(maxsize=256)
+def key_index(create_table: str) -> str | None:
+    """The name of the index SQLite makes for a table's primary key (None for a rowid alias,
+    which is the table's own order), read by building the table in memory."""
+    scratch = sqlite3.connect(':memory:')
+    try:
+        scratch.execute(create_table)
+        name = scratch.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchone()[0]
+        for row in scratch.execute(f'PRAGMA index_list({quote(name)})'):
+            if row[3] == 'pk':
+                return row[1]
+    finally:
+        scratch.close()
+    return None
 
 
 @dataclass(frozen=True)

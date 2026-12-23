@@ -32,13 +32,18 @@ from typing import Any
 from hypersqlite.chunk import chunk_uri, reads_only
 from hypersqlite.ids import register_functions
 
-__all__ = ['Fragment', 'StandIn', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS']
+__all__ = [
+    'Fragment', 'StandIn', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS', 'WALK_ROWS',
+]  # fmt: skip
 
 type Decode = Callable[[list[tuple]], list[Any]]
 
 WORKERS = 4  # the largest pool a store may use: partial aggregates, and DuckDB's threads
 PARALLEL_ROWS = 10_000  # the pool runs when 2+ chunks average at least this many rows (E20)
 CONNECTIONS = 64  # read connections kept open per thread
+# A read by key with a bound and a limit walks the key in a chunk where fewer rows than this lie
+# past the bound; elsewhere SQLite picks its index (E38).
+WALK_ROWS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +59,9 @@ class Fragment:
     reach: bytes | None = None  # from Site.walk: no fragment after this one holds a newer key
     rows: int | None = None  # the chunk's recorded rows, when sealed (None while live)
     decode: Decode | None = field(default=None, compare=False)  # rows to values; None: tuples
+    # (sql walking the key, a count of the rows past the bound up to WALK_ROWS, its parameters):
+    # run instead of `sql` when the count is below WALK_ROWS
+    walk: tuple[str, str, tuple[Any, ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,7 +172,12 @@ class Executor:
         is opened for this fragment only, and the held ones are left as they are."""
         conn, transient = self._connect(fragment.path, fragment.index, keep=keep)
         try:
-            rows = [] if conn is None else conn.execute(fragment.sql, fragment.params).fetchall()
+            sql = fragment.sql
+            if conn is not None and fragment.walk is not None:
+                walked, probe, bound = fragment.walk
+                if conn.execute(probe, bound).fetchone()[0] < WALK_ROWS:
+                    sql = walked
+            rows = [] if conn is None else conn.execute(sql, fragment.params).fetchall()
         finally:
             if transient and conn is not None:
                 conn.close()

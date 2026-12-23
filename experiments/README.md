@@ -63,6 +63,7 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 
 | `e35_write_rate.py` | How many rows a second does `insert_many` append, by batch size, as a table grows to 10^8 rows, by marker and by writers, against one plain SQLite file; before and after a change, by label | `E35_PHASES`, `E35_SECONDS`, `E35_SIZES`, `E35_GROW`, `E35_SLAB`, `E35_WRITERS`, `E35_SECONDS_W`, `E35_LABEL`, `E35_FIRST`, `E35_REPORT` |
 | `e36_uuid_columns.py` | Does a `Stat` column of uuid7 values prune `==`, `isin` and ranges at 10^3 and 10^4 chunks, with the same rows on DuckDB, and what does an insert unless present cost and read? | `E36_CHECKPOINTS`, `E36_ROWS`, `E36_BATCH`, `E36_REPS`, `E36_UID_LAG`, `E36_TASK_LAG`, `E36_REPORT` |
+| `e37_offload_probes.py` | Can DuckDB read a sealed chunk's replica from the backup target it rests in, what does `httpfs` take, what does a remote read cost and ask for, and can DuckDB be held to the target under a scope? | `E37_ROWS`, `E37_REPS`, `E37_S3_ENDPOINT`, `E37_S3_BUCKET`, `E37_S3_ACCESS_KEY`, `E37_S3_SECRET_KEY`, `E37_EXTENSIONS` |
 
 `exclusive_check.py` is not an experiment but a check to run on a filesystem before the
 one-process mode (`exclusive=True`) is used there: writes, a kill, a reopen and `check()`, in

@@ -209,29 +209,52 @@ store.maintain()  # returns what it did, or None if another process holds the le
 A pass runs under a **lease** in `index.db`, so one process maintains a store at a time. A lease
 whose holder died lapses after five minutes. A pass renews it as it goes, between chunks, so a long
 pass keeps it, and stops if another process has taken it over. A process that finds the lease held
-elsewhere skips without taking a write lock. There is no background thread. Call `maintain()`
-where it suits your program: from its main loop, from a CmdKit command using the
-`MaintainedDatabase` mixin (`self.maintain()` runs a pass at most once a minute), or from cron with
-`db maintain`.
+elsewhere skips without taking a write lock.
 
-> **Ruled, not yet built (2026-12-12).** Maintenance will run itself by default.
->
-> - When a pass ends, it records the next due time on the `maintain` lease row in `index.db`. Every
->   process reads that one time, so at most one pass runs per interval across all of them, and no
->   process tries for the lease before it. A per-process memo of the time only saves the read on
->   each insert; it does not decide when a pass is due.
-> - Once the time has passed, the insert takes the lease itself, synchronously, then starts a
->   thread that runs one pass, renews the lease while it works, gives the lease back and exits.
->   The insert returns at once. A flag in the process keeps a second insert from starting a second
->   thread while one runs.
-> - Where DuckDB's sqlite extension is missing, the pass runs in a subprocess instead, or inline if
->   one cannot start. Streaming rows through Python in a thread stalls the inserts (E12).
-> - The library keeps no standing thread.
-> - A store-level switch, not yet named, turns automatic maintenance off. Then `db maintain` from
->   cron or a Kubernetes CronJob, or `store.maintain()` from the application, takes it over.
->   Rotation stays on the insert path either way.
-> - Automatic mode relies on SQLite's file locking. On a network filesystem, turn it off and run
->   one maintainer.
+**By default a store maintains itself.** After an insert into a hyper table commits, the insert
+looks at when the next pass is due. Most inserts compare the clock with a time the process keeps,
+and read nothing. Once that time has passed, the insert reads the `maintain` lease row in
+`index.db`, where the last pass recorded the next due time as it ended. If a pass is due and the
+lease is free, the insert takes the lease itself, starts a thread for one pass and returns. The
+thread runs the same pass as `store.maintain()`, renews the lease as it goes, records the next due
+time (its end plus the interval), gives the lease back and exits.
+
+- Every process reads that one due time, so at most one pass runs per interval across all of
+  them. The interval is 60 seconds, or what `set_auto_maintain(True, every=...)` sets. A pass run
+  by hand records the next due time too.
+- An insert never waits for a pass. A flag in the process keeps a second insert from starting a
+  second thread while one runs. The library keeps no standing thread: one lives only while its
+  pass runs. `insert_many` looks once per call.
+- Where DuckDB's sqlite extension is missing, the pass runs in a Python subprocess, as streaming
+  rows through Python in a thread stalls the inserts (E12). Where no subprocess can start (a
+  frozen program), the thread runs the pass without warming replicas, and so does a store opened
+  with a clock of its own, which a subprocess could not share. A store held with
+  `exclusive=True` runs its pass in the thread, since no other process may open it, and warms
+  only with the extension.
+- An insert never waits for index.db's write lock to look for a pass: while another writer holds
+  it, the insert looks again a second later.
+- A process forked while a pass runs starts its own passes; the parent's pass is not its own.
+- The thread is a daemon. When the store closes, or the process exits, the pass stops between
+  chunks, gives the lease back and records the next due time; at exit the process waits up to
+  five seconds for that. A pass in a subprocess carries on after the store closes. A pass that is
+  killed leaves its work where a crash would: the next pass finishes it, and no reader sees a
+  wrong row meanwhile.
+- A pass never raises into an insert. What it could not do is on the lease row's `error`, which
+  `store.auto_maintain()` and `db auto` show, and on the `hypersqlite.maintain` logger.
+- A pass started by an insert stays local: it never makes a backup or touches the network.
+
+**Turning it off.** `store.set_auto_maintain(False)`, or `db auto off`, turns it off for every
+process that opens the store. Then `db maintain` from cron or a Kubernetes CronJob, or
+`store.maintain()` from the application, takes it over: from its main loop, or from a CmdKit
+command using the `MaintainedDatabase` mixin (`self.maintain()` runs a pass at most once a
+minute). Rotation stays on the insert path either way. `HYPERSQLITE_AUTO_MAINTAIN=0` turns it off
+in one process only, as a test suite may want.
+
+**On a network filesystem it is off.** The lease relies on SQLite's file locking across
+processes, which a network filesystem may not keep. A process that finds the store on one (NFS,
+SMB, Lustre, GPFS, BeeGFS, Ceph and kin) starts no pass, unless it holds the store with
+`exclusive=True`. Run one maintainer there, with `db maintain`. `db auto` says why a process
+starts none.
 
 ### The `db` commands
 

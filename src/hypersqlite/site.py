@@ -44,6 +44,7 @@ from hypersqlite.catalog import (
     connect,
     db_uri,
     declared_types,
+    give_lease,
     held_alone,
     hold,
     immediate,
@@ -54,6 +55,7 @@ from hypersqlite.catalog import (
     registration,
     release,
     table_columns,
+    take_lease,
     tracking_ddl,
     write_refusal,
 )
@@ -121,6 +123,7 @@ INDEX = 'index.db'
 RETRIES = 10
 ID_TOLERANCE = 300.0  # seconds: the default for how far from now an inserted id may lie
 LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
+MAINTAIN_EVERY = 60.0  # seconds from the end of one pass to the next automatic one
 BACKUP_LEASE = 'backup'  # held by a running backup (hypersqlite.backup); gc waits
 CACHE_SIZE = 32
 # A connection whose commits are on disk when they return: the WAL synced at every commit, with
@@ -276,6 +279,10 @@ def _set_floor(conn: sqlite3.Connection, floor: bytes) -> None:
 
 class _LeaseLost(Exception):  # noqa: N818 - internal signal, never escapes maintain()
     """The maintenance lease was taken over mid-pass."""
+
+
+class _Stopped(Exception):  # noqa: N818 - internal signal, never escapes maintain()
+    """A pass was asked to stop (its process is closing the store, or exiting)."""
 
 
 class _Held:
@@ -985,6 +992,7 @@ class Site:
         self.new_id = IdMinter(clock)  # keys for new rows, at the site's clock
         self._owner = f'{HOST}:{os.getpid()}:{uuid.uuid4().hex[:12]}'  # for leases
         self._heartbeat: tuple[str, float, datetime] | None = None  # (lease, ttl s, renewed)
+        self.stop: threading.Event | None = None  # set: a pass stops at its next beat
 
     @classmethod
     def open(
@@ -2132,18 +2140,13 @@ class Site:
             with immediate(self.index):
                 held = free(self.index.execute(query, (name,)).fetchone())  # still free?
                 if held:
-                    self.index.execute(
-                        'INSERT OR REPLACE INTO "_lease" (name, owner, expires) VALUES (?, ?, ?)',
-                        (name, self._owner, expires),
-                    )
+                    take_lease(self.index, name, self._owner, expires)
         try:
             yield held
         finally:
             if held and not keep:
                 with immediate(self.index):
-                    self.index.execute(
-                        'DELETE FROM "_lease" WHERE name = ? AND owner = ?', (name, self._owner)
-                    )
+                    give_lease(self.index, name, self._owner)
 
     def renew(self, name: str = 'maintain', *, ttl: Duration = LEASE_TTL) -> bool:
         """Push a lease this site object holds `ttl` past now; whether it still held it."""
@@ -2160,10 +2163,13 @@ class Site:
 
     def _beat(self, *, force: bool = False) -> None:
         """Inside a maintenance pass: renew its lease once a fifth of the expiry has gone by,
-        so no step outlives the lease. Raises _LeaseLost if another process took it over."""
+        so no step outlives the lease. Raises _LeaseLost if another process took it over, and
+        _Stopped if the pass was asked to stop (between chunks, never inside one's step)."""
         beat = self._heartbeat
         if beat is None:
             return
+        if self.stop is not None and self.stop.is_set():
+            raise _Stopped()
         name, ttl, last = beat
         now = self.clock()
         if not force and (now - last).total_seconds() < ttl / 5:
@@ -2176,8 +2182,32 @@ class Site:
         """The names of every hyper table, sorted."""
         return [row[0] for row in self.index.execute('SELECT name FROM "_hyper" ORDER BY name')]
 
+    def setting(self, key: str) -> str | None:
+        """One of the store's settings (`_setting`), or None where it was never set."""
+        row = self.index.execute('SELECT value FROM "_setting" WHERE key = ?', (key,)).fetchone()
+        return None if row is None else row[0]
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Record one of the store's settings, for every process that opens it."""
+        self.writes()
+        with immediate(self.index):
+            self.index.execute(
+                'INSERT INTO "_setting" (key, value) VALUES (?, ?) '
+                'ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+                (key, value),
+            )
+
+    def maintain_every(self) -> float:
+        """Seconds from the end of one pass to when the next automatic pass may start."""
+        found = self.setting('maintain_every')
+        try:
+            every = MAINTAIN_EVERY if found is None else float(found)
+        except ValueError:
+            return MAINTAIN_EVERY
+        return every if 0 < every < float('inf') else MAINTAIN_EVERY
+
     def maintain(
-        self, tables: Iterable[str] | None = None, *, keep_lease: bool = False
+        self, tables: Iterable[str] | None = None, *, keep_lease: bool = False, warm: bool = True
     ) -> dict[str, Any] | None:
         """One maintenance pass, under the `maintain` lease; None if another process holds it.
 
@@ -2190,10 +2220,16 @@ class Site:
         'errors' and the pass goes on; the next pass tries again. The lease is renewed
         between chunks within a step once a fifth of its expiry has passed, and after each
         table, so no step outlives it; if another process took it over, the pass stops and
-        reports 'lease_lost'.
+        reports 'lease_lost'. Set `stop` stops it the same way between chunks ('stopped').
+
+        When the pass ends, the `maintain` lease row records the next due time (now plus
+        `maintain_every()`) and what the pass could not do (`error`, NULL when nothing): an
+        automatic pass starts no sooner than that time, in any process. `warm=False` leaves the
+        replicas for a later pass (a pass without DuckDB's sqlite extension, in a thread).
         """
         self.writes()
-        steps = (('rotated', self.rotate_due), ('sealed', self.seal_due), ('warmed', self.warm_due))
+        warming = ('warmed', self.warm_due) if warm else ('warmed', lambda table: [])
+        steps = (('rotated', self.rotate_due), ('sealed', self.seal_due), warming)
         mapped = (('mapped', self.map_due),)  # after the seal, for a table with maps
         with self.lease('maintain', keep=keep_lease) as held:
             if not held:
@@ -2219,9 +2255,30 @@ class Site:
                     report['gc_error'] = str(error)
             except _LeaseLost:  # another process took the lease over: stop, it carries on
                 report['lease_lost'] = True
+            except _Stopped:  # this process is closing the store or exiting: the next pass
+                report['stopped'] = True  # carries on where this one stopped
             finally:
                 self._heartbeat = None
+            if not report.get('lease_lost'):
+                self._record_pass(report)
             return report
+
+    def _record_pass(self, report: dict[str, Any]) -> None:
+        """When the next automatic pass is due, and what this one could not do."""
+        errors = [
+            f'{table}: {error}'
+            for table, done in report.items()
+            if isinstance(done, dict)
+            for error in done.get('errors', [])
+        ]
+        if 'gc_error' in report:
+            errors.append(f'gc: {report["gc_error"]}')
+        due = format_time(self.clock() + timedelta(seconds=self.maintain_every()))
+        with immediate(self.index):
+            self.index.execute(
+                'UPDATE "_lease" SET due = ?, error = ? WHERE name = ? AND owner = ?',
+                (due, '; '.join(errors) or None, 'maintain', self._owner),
+            )
 
     def map_due(self, table: str, *, limit: int | None = None) -> list[uuid.UUID]:
         """Write the pairs of every sealed, clean chunk of `table` its maps do not hold yet,

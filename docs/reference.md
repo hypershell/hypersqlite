@@ -225,6 +225,8 @@ maintenance, replicas and backups work as before. A process opens a store in one
 | `db.as_role(name, who)` | a `RoleStore`: the store as role `name` sees it for identity `who` ([server.md](server.md)); ScopeError for an unknown role |
 | `db.members` | the membership table: `add(iss, sub, role)`, `drop(iss, sub, role=None)`, `of(iss, sub)`, `all()` |
 | `db.maintain(keep_lease=False)` | one maintenance pass (None: another process holds the lease): what it did, by table, with a map named by its table and column, `'task (map of thing)'`, as `db maintain` and `db check` name it |
+| `db.set_auto_maintain(on, *, every=None)` | the store's automatic maintenance on (the default) or off, for every process that opens it, and the least time between passes (default 60 s); a scoped store raises ScopeError ([engine guide](engine-guide.md#maintenance)) |
+| `db.auto_maintain()` | a dict: `on`, `every`, `due` (the next pass), `error` (the last pass's), `off_here` (why this process starts none) and `running` |
 | `db.backup(target, *, replicas=True)` | one backup to a directory (by its path) or a `hypersqlite.backup.Target`: a `BackupReport`, or None while another backup runs; a scoped store raises ScopeError ([guide](guide.md#backup-and-restore), [engine reference](engine-reference.md#backup-hypersqlitebackup)) |
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |

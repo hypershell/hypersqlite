@@ -30,6 +30,18 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   shared with a read under none. DuckDB has no authorizer: its reads keep the scope in their SQL,
   as before. Costs and the read-back of hostile values are in E39.
 
+- **Automatic maintenance.** A store maintains itself by default. An insert into a hyper table
+  that finds a pass due takes the `maintain` lease, starts a thread for one pass, the same as
+  `maintain()`, and returns at once. The pass records the next due time on the lease row as it
+  ends, so at most one pass runs per interval (60 s unless `every` sets another) across every
+  process, and the library keeps no standing thread. Without DuckDB's sqlite extension the pass
+  runs in a subprocess. `set_auto_maintain(False)` or `db auto off` turns it off for the store,
+  `HYPERSQLITE_AUTO_MAINTAIN=0` for one process, and a store on a network filesystem starts no
+  pass. What a pass could not do goes to the lease row, `auto_maintain()`, `db auto` and the
+  `hypersqlite.maintain` logger, never to the insert. Write rates with it on and off are in E35.
+  `_lease` gains `due` and `error`, and `_setting` is new: `0.1.0a2` passes over them, and its
+  lease writes drop the due time, which costs one early pass.
+
 ### Changed
 
 - **A read after a key with another condition walks the key.** A read ordered by the key, with a

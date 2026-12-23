@@ -58,6 +58,8 @@ A `Store` is a context manager. `close()` closes its connections.
 | `store.tables() -> list[str]` | Every application table in `index.db`, sorted. Library tables are left out. |
 | `store.new_id() -> UUID` | A fresh uuid7 at the store's clock. Ids minted within one millisecond increase. Minted outside a write, it is not in a table's commit order (`table.insert`). |
 | `store.maintain(*, keep_lease=False) -> dict \| None` | One maintenance pass under the `maintain` lease. For each hyper table it rotates what is due, seals what grace allows and warms the replicas `columnar_after` makes due, then it collects deferred files. For a table with maps it writes their pairs for the chunks sealed since (`'mapped'`, the chunks marked), after the seal. Returns `{table: {'rotated', 'sealed', 'warmed'}, 'gc': [...]}` (with `'mapped'` for a table with maps, and each map among the tables, named by its table and column: `'task (map of thing)'`), or `None` if another process holds the lease. A step that fails is listed under the table's `'errors'` and the pass goes on. The lease is renewed between chunks within a step and after each table; if another process took it over, the pass stops and the report has `'lease_lost': True`. With `keep_lease`, the lease is kept for the next pass and lapses five minutes after the last one. |
+| `store.set_auto_maintain(on, *, every=None)` | Turns the store's automatic maintenance on (the default) or off, for every process that opens it, and sets the least time from the end of one pass to the start of the next (`every`: seconds, a `timedelta` or text such as `'5m'`; default 60 s; it applies from the next pass's end). Recorded in `index.db`. Off, `db maintain` or `maintain()` takes it over; rotation stays on the insert path. `ValueError` for `every` of zero or less. |
+| `store.auto_maintain() -> dict` | `on` (the switch), `every` (seconds), `due` (when the next pass may start, or None), `error` (what the last pass could not do, or None), `off_here` (why this process starts no pass: the environment, a network filesystem or a newer format; None if it starts them) and `running` (a pass this process started is running). |
 | `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. A lease held elsewhere is reported without taking `index.db`'s write lock. |
 | `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table, maps included, each named by its table and column (`'task (map of thing)'`), as `maintain` names it. |
 | `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. Deletes nothing while a backup of the site runs. |
@@ -264,6 +266,7 @@ status 75 if another process holds it.
 | `db chunks TABLE` | Each chunk, oldest first: id, state, rows (or `live`), the time its keys span, its replica (fresh, stale or none). | 0 |
 | `db check [TABLE ...] [--repair]` | `Table.check`, one line per problem, or `ok`; each table's maps too, as `TABLE (map of COLUMN)`. | 65 if anything is left wrong |
 | `db maintain [--loop] [--interval 60s]` | One pass, or a pass every interval until interrupted. | 75 if the lease is held elsewhere |
+| `db auto [on\|off] [--every 60s]` | Show the store's automatic maintenance (on or off, the interval, when the next pass is due, the last pass's error, and why this process would start none), or set it for every process. `--every` goes with `on`. | 2 for anything but on or off |
 | `db rotate TABLE` | Rotate now. | 0 |
 | `db seal [TABLE ...]` | Seal what is due. | 75 without the lease |
 | `db warm [TABLE ...] [--chunk ID]` | Build the replicas that are due, or one chunk's (for one table). | 75 without the lease, 1 if the chunk is not sealed and clean |
@@ -287,7 +290,7 @@ creates the models' tables. `ServeCommand`, `RoleCommand` and `TokenCommand` are
 |---|---|
 | `Database` | The settings `database.path` and `database.timeout`, and `self.store`, opened on first use and closed when the command ends. With `models` on the application's class, `self.db` is the typed store over them (with its `roles`), and `self.store` is its engine. `Database.database_clock` is a class attribute that tests set to inject a clock. |
 | `BackupSettings` | The settings `backup.target` (a directory, or `s3://bucket/prefix`), `backup.replicas` (default true), and for an S3 target `backup.endpoint` (empty: AWS in `backup.region`), `backup.region` (default `us-east-1`), `backup.access_key`, `backup.secret_key` (best given as `<PREFIX>_BACKUP_ACCESS_KEY` and `<PREFIX>_BACKUP_SECRET_KEY` in the environment), `backup.addressing` (`path` or `virtual`) and `backup.ca_file`. `self.backup_to()` is the target they name; a missing key or a bad value is a configuration error (status 78). |
-| `MaintainedDatabase` | Everything in `Database`, plus `--no-maintain` and `database.maintain_every` (default 60 s). `self.maintain()` runs a maintenance pass under the lease at most once per interval and returns what it did, or `None`. Call it from the command's own loop. A kept lease is given back when the command ends. |
+| `MaintainedDatabase` | For a store whose automatic maintenance is off. Everything in `Database`, plus `--no-maintain` and `database.maintain_every` (default 60 s). `self.maintain()` runs a maintenance pass under the lease at most once per interval and returns what it did, or `None`. Call it from the command's own loop. A kept lease is given back when the command ends. With automatic maintenance on it does no harm: its pass and an insert's never overlap, and its kept lease holds the insert's off until it lapses or is given back. |
 
 ```python
 class Serve(Application, MaintainedDatabase):
@@ -320,13 +323,3 @@ Backup and restore to a second target. The layout and its rules are in [layout.m
 
 `db.backup` on the typed store and its awaitable twin are the same call. A scoped store
 refuses it with `ScopeError`, and no role reaches it.
-
-## Ruled, not yet built (2026-12-12)
-
-- **Maintenance:** automatic by default, triggered by inserts under the lease. A pass records the
-  next due time in a new column on `_lease`; every process skips the lease until then, so at most
-  one pass runs per interval. The insert takes the lease synchronously, and an in-process flag
-  stops a second thread from starting. One pass runs in a short-lived thread, or in a subprocess without the DuckDB sqlite extension; there is no standing
-  thread. A store-level switch, not yet named, turns it off, handing maintenance to `db maintain`
-  or `store.maintain()`. Rotation stays on the insert path. On network filesystems, turn it off and
-  run one maintainer.

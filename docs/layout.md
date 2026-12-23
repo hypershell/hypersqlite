@@ -1,4 +1,4 @@
-> **Provisional:** the files and tables are settled; the id guard (invariant 7) and the maintenance lease may change with the supplied-id question and the maintenance default (axis 10). See [interfaces/scenarios.md](../interfaces/scenarios.md).
+> **Provisional:** the files and tables are settled; the id guard (invariant 7) may change with the supplied-id question. See [interfaces/scenarios.md](../interfaces/scenarios.md).
 
 # On disk, and the guarantees between the files
 
@@ -28,11 +28,12 @@ The application's ordinary tables, plus:
 | `<table>` | The tracking table, named after the hyper table. One row per chunk (described below). A partial unique index allows exactly one `active` row. Other indexes find the live chunks, the dirty ones, and the chunks that can hold a key (E20). |
 | `_deferred` | Files to delete once their grace has passed: superseded replicas and dropped chunks. |
 | `_claim` | One row per write context holding a closing or sealed chunk: table, chunk, host, process id, start time. |
-| `_lease` | Named leases (`maintain`, and `backup` while a backup runs): owner and expiry. |
+| `_lease` | Named leases (`maintain`, and `backup` while a backup runs): owner and expiry, and on the `maintain` row the time the next pass is due (`due`) and what the last pass could not do (`error`). A lease given back keeps its row, with no owner and an expiry in 1970. |
 | `_backup` | Backup bookkeeping: `parent`, the name and manifest id of the backup this site made, or was restored from, last. |
 | `_map` | One row per map: the map's table (`_map_{table}_{column}`), the table and column it maps, and the column of the table's tracking rows that holds the mark. |
 | `_map_{table}_{column}` | A map's tracking table: the map is a hyper table, registered in `_hyper` like any other. |
 | `_format` | The format stamp: one row (below). |
+| `_setting` | The store's settings, by key: `auto_maintain` (`on` or `off`) and `maintain_every` (seconds). No row means the default (on, 60). |
 
 A tracking row has these columns:
 
@@ -90,6 +91,11 @@ format refuses the restore.
 
 `0.1.0a1` and `0.1.0a2` read no stamp. They open, read and write a store this release has
 written as before, and leave its stamp as it is.
+
+This release adds `_lease.due`, `_lease.error` and `_setting` at open; none of them raises the
+format. `0.1.0a2` passes over all three: it reads no setting, and its lease replaces or deletes
+the `maintain` row, so the due time and the last error go with it. The next insert under this
+release then finds a pass due: one early pass, no more.
 
 ## A chunk
 
@@ -258,10 +264,11 @@ version and the registration.
   a process that finds it held elsewhere reads that without taking the write lock.
 - A backup runs under its own lease, `backup`, renewed before each copy and each object, so one
   backup of a site runs at a time. `gc` deletes nothing while that lease is live (below).
-- Ruled, not yet built (2026-12-12): automatic maintenance triggered by inserts. `_lease` gains a
-  column for the next due time, written when a pass ends and read by every process before it
-  tries for the lease, so at most one pass runs per interval. It relies on
-  SQLite's file locking, so on a network filesystem it is turned off and one maintainer runs.
+- Automatic maintenance: an insert that finds a pass due takes the `maintain` lease and starts
+  one. A pass records `due` on the lease row as it ends, and every process reads it before it
+  tries for the lease, so at most one pass runs per interval, whatever the number of processes.
+  It relies on SQLite's file locking, so a process that finds the store on a network filesystem
+  starts no pass, and one maintainer runs there.
 
 ## A store one process holds
 
@@ -341,7 +348,8 @@ listing (`ListObjectsV2`) is what confirms each object at its size before the ma
 A restore downloads every object into a hidden folder inside the target folder and checks each
 one against the manifest before using it. Then it makes the site the engine's own:
 
-- It deletes every `_claim`, `_lease` and `_deferred` row, whatever host wrote it.
+- It deletes every `_claim`, `_lease` and `_deferred` row, whatever host wrote it, so the first
+  insert finds a pass due. It keeps `_setting`.
 - Every chunk from `live/` gets `dirty = 0`. A sealed one gets its bounds recomputed from its
   rows, a new version, and no replica. An active or closing one whose file was sealed after the
   index copy is unsealed, so the file agrees with its row (E24); maintenance seals it again.

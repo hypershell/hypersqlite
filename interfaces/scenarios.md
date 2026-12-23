@@ -494,7 +494,10 @@ use the same types.
 > `db maintain` from cron or the API. Rotation stays on the insert path. A pass records the next
 > due time in a column on `_lease`, which every process reads before trying for the lease, so at
 > most one pass runs per interval; the insert takes the lease synchronously, and an in-process
-> flag stops a second thread. Not yet built.
+> flag stops a second thread. Built in the release after `0.1.0a2`: the switch is
+> `set_auto_maintain` (or `db auto`), and where no subprocess can start, the thread runs the pass
+> without warming replicas ([engine guide](../docs/engine-guide.md#maintenance); write rates in
+> [E35](../experiments/e35_write_rate.md)).
 
 Rotation of idle tables, sealing, replica warming and garbage collection run where the
 application lets them. Evidence: [E12](../experiments/e12_maintenance_thread.md).

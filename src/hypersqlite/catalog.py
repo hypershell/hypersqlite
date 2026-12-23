@@ -23,6 +23,8 @@ from hypersqlite.ids import format_time, register_functions
 
 __all__ = [
     'quote',
+    'take_lease',
+    'give_lease',
     'connect',
     'immediate',
     'HyperInfo',
@@ -72,10 +74,21 @@ LIBRARY_TABLES = (
     """CREATE TABLE IF NOT EXISTS "_deferred" (
         path TEXT PRIMARY KEY,
         after TEXT NOT NULL)""",
+    # A lease, held while `expires` is ahead and given back by emptying `owner`. The row stays:
+    # on `maintain`, `due` is when the next automatic pass may start and `error` what the last
+    # pass could not do (NULL: nothing). Older releases replace or delete the row, which
+    # loses both: one pass sooner than due, and an error no longer shown.
     """CREATE TABLE IF NOT EXISTS "_lease" (
         name TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
-        expires TEXT NOT NULL)""",
+        expires TEXT NOT NULL,
+        due TEXT,
+        error TEXT)""",
+    # The store's own settings, by key: 'auto_maintain' ('on' or 'off'), 'maintain_every'
+    # (seconds between automatic passes).
+    """CREATE TABLE IF NOT EXISTS "_setting" (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL) STRICT""",
     # One row per write context holding a sealed chunk (its dirty count), with its owner,
     # so a repair can tell a claim left by a dead process from one still being written.
     """CREATE TABLE IF NOT EXISTS "_claim" (
@@ -316,11 +329,42 @@ def open_index(path: Path, *, busy_timeout: float = 30.0, write: bool = True) ->
                 return conn
             for statement in LIBRARY_TABLES:
                 conn.execute(statement)
+            _add_columns(conn, '_lease', (('due', 'TEXT'), ('error', 'TEXT')))
             raise_stamp(conn, FORMAT, READS, _now())
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def take_lease(conn: sqlite3.Connection, name: str, owner: str, expires: str) -> None:
+    """Hold a lease (inside a transaction that found it free), keeping the row's other values."""
+    conn.execute(
+        'INSERT INTO "_lease" (name, owner, expires) VALUES (?, ?, ?) '
+        'ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, expires = excluded.expires',
+        (name, owner, expires),
+    )
+
+
+GIVEN_BACK = '1970-01-01T00:00:00.000Z'  # a lease given back expired long ago, for any clock
+
+
+def give_lease(conn: sqlite3.Connection, name: str, owner: str) -> None:
+    """Give a lease back: free for every process whatever its clock, the row kept (inside a
+    transaction)."""
+    conn.execute(
+        'UPDATE "_lease" SET owner = \'\', expires = ? WHERE name = ? AND owner = ?',
+        (GIVEN_BACK, name, owner),
+    )
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, columns: Sequence[tuple[str, str]]) -> None:
+    """Add the columns a library table made by an older release lacks (inside a transaction).
+    An added column is NULL on every row, and an older release passes over it."""
+    have = {row[1] for row in conn.execute(f'PRAGMA table_info({quote(table)})')}
+    for name, kind in columns:
+        if name not in have:
+            conn.execute(f'ALTER TABLE {quote(table)} ADD COLUMN {quote(name)} {kind}')
 
 
 def _now() -> str:

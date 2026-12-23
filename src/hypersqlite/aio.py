@@ -192,6 +192,12 @@ class Store:
     async def maintain(self, *, keep_lease: bool = False) -> dict[str, Any] | None:
         return await self._run(self.sync.maintain, keep_lease=keep_lease)
 
+    async def set_auto_maintain(self, on: bool, *, every: Any = None) -> None:
+        return await self._run(self.sync.set_auto_maintain, on, every=every)
+
+    async def auto_maintain(self) -> dict[str, Any]:
+        return await self._run(self.sync.auto_maintain)
+
     async def backup(
         self, target: Target | str | os.PathLike[str], *, replicas: bool = True
     ) -> BackupReport | None:

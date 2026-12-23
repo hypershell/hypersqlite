@@ -37,7 +37,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -58,7 +58,7 @@ from hypersqlite.backup import (
     verify,
 )
 from hypersqlite.errors import HyperError
-from hypersqlite.ids import id_floor, id_time
+from hypersqlite.ids import datetime_text, id_floor, id_time
 from hypersqlite.model import info_of
 from hypersqlite.tables import Store, describe
 
@@ -163,11 +163,12 @@ class MaintainedDatabase(Database):
     """
     Database.
 
-    For a long-running command: ``self.maintain()`` runs a maintenance pass (rotate what is
-    due, seal, warm replicas, collect files) under the site's lease, at most once every
+    For a long-running command over a store whose automatic maintenance is off (``db auto
+    off``): ``self.maintain()`` runs a maintenance pass (rotate what is due, seal, warm
+    replicas, collect files) under the site's lease, at most once every
     ``database.maintain_every``. Call it from the command's own loop; it returns at once when
-    a pass is not due or another process holds the lease. There is no background thread.
-    Pass ``--no-maintain`` when cron runs ``db maintain`` instead.
+    a pass is not due or another process holds the lease. Pass ``--no-maintain`` when cron
+    runs ``db maintain`` instead. With automatic maintenance on, it is not needed.
     """
 
     @option('--no-maintain')
@@ -312,6 +313,48 @@ class DbMaintain(Application, Database):
             if not self.loop:
                 return ExitStatus.SUCCESS
             time.sleep(self.interval)
+
+
+class DbAuto(Application, Database):
+    """
+    Show or set the store's automatic maintenance.
+
+    With no argument, show it: on or off, the least time between passes, when the next pass
+    is due, the last pass's error, and why this process would start none. ``on`` or ``off``
+    sets it for every process that opens the store; off, run ``db maintain`` from cron.
+    Rotation stays on the insert path either way.
+    """
+
+    name = 'auto'
+
+    @argument
+    def state(self, value: str | None = None) -> str | None:
+        """on or off (default: show it)."""
+        ...
+
+    @option
+    def every(self, every: TimeDelta | None = None) -> float | None:
+        """The least time between two passes (with on)."""
+        return None if every is None else every.total_seconds()
+
+    def run(self) -> None:
+        if self.state not in (None, 'on', 'off'):
+            raise Failure(f'expected on or off, not {self.state!r}', ExitStatus.USAGE)
+        if self.every is not None and self.state != 'on':
+            raise Failure('--every goes with on', ExitStatus.USAGE)
+        if self.state is not None:
+            self.store.set_auto_maintain(self.state == 'on', every=self.every)
+        state = self.store.auto_maintain()
+        every = timedelta(seconds=state['every'])
+        if not state['on']:
+            print(f'automatic maintenance: off (passes every {every} when on)')
+        else:
+            due = 'now' if state['due'] is None else datetime_text(state['due'])
+            print(f'automatic maintenance: on, every {every}, next pass due {due}')
+        if state['off_here']:
+            print(f'not in this process: {state["off_here"]}')
+        if state['error']:
+            print(f'last pass: {state["error"]}')
 
 
 class DbRotate(Application, Database):
@@ -752,7 +795,8 @@ class DatabaseCommand(ApplicationGroup):
     The site is the application's ``database.path``; its tables are made from the
     application's models, which name tables here as well as their table names do.
     ``maintain``, ``seal`` and ``warm`` take the site's maintenance lease, so no two of them
-    run at once; ``rotate``, ``gc``, ``drop``, ``rebuild`` and ``check --repair`` do not.
+    run at once, nor with a pass an insert started (``auto`` shows or sets those); ``rotate``,
+    ``gc``, ``drop``, ``rebuild`` and ``check --repair`` do not.
     ``backup``, ``backups``, ``verify``, ``restore`` and ``probe`` use ``backup.target``;
     ``backup`` takes the site's backup lease, and ``restore`` goes only into an empty
     ``database.path``.
@@ -764,6 +808,7 @@ class DatabaseCommand(ApplicationGroup):
         DbChunks,
         DbCheck,
         DbMaintain,
+        DbAuto,
         DbRotate,
         DbSeal,
         DbWarm,

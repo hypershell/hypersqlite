@@ -638,11 +638,14 @@ file (E16). The grammar holds only what makes that true:
 
 ## Looking after a store
 
-`db.maintain()` rotates what is due, seals what grace allows, writes the maps of the chunks
-sealed since its last pass (`Mapped`, above), builds the replicas `columnar_after` makes due and
-deletes files whose grace has passed, under a lease, so only one
-process at a time does it. Run it from a timer, or the `db maintain` command from cron
-([engine reference](engine-reference.md)).
+A store looks after itself. A maintenance pass rotates what is due, seals what grace allows,
+writes the maps of the chunks sealed since its last pass (`Mapped`, above), builds the replicas
+`columnar_after` makes due and deletes files whose grace has passed, under a lease, so only one
+process at a time does it. An insert into a hyper table starts one when it is due, at most once a
+minute across every process that opens the store, in a thread of its own, and returns at once.
+`db.maintain()` runs one now. `db.set_auto_maintain(False)`, or `db auto off`, hands the passes
+to the `db maintain` command from cron. On a network filesystem a process starts none, and one
+maintainer runs ([engine guide](engine-guide.md#maintenance)).
 
 **Test mode** turns pruning off, maps included, so every chunk is read: set
 `HYPERSQLITE_TEST_MODE=1` or open `Store(path, test_mode=True)`. A suite that passes both ways shows that pruning never drops a row.

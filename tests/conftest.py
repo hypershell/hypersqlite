@@ -17,6 +17,10 @@ import pytest
 from hypersqlite.ids import new_id
 from hypersqlite.site import Site
 
+# Automatic maintenance would start passes in threads under every test that inserts: off for
+# the suite (subprocesses it starts too), on in the tests of it (test_auto_maintain.py).
+os.environ['HYPERSQLITE_AUTO_MAINTAIN'] = '0'
+
 START = datetime(2026, 1, 1, 0, 10, tzinfo=UTC)
 
 EVENTS = (

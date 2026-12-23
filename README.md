@@ -49,7 +49,7 @@ with Store('data/site', Task) as db:  # creates what is missing
     failed = Task.where(Task.status == 'failed')
     p50 = db.duck(t'SELECT median({Task.duration}) FROM {failed}')  # DuckDB SQL, values bound
 
-    db.maintain()  # rotate, seal, build replicas, collect files (or `db maintain` from cron)
+    db.maintain()  # a pass now: inserts start one when due (or `db maintain` from cron)
 ```
 
 pyright and mypy type all of it: `Task.status` is a `Column[str]`, `db.get` returns `Task |

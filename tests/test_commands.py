@@ -108,3 +108,18 @@ def test_db_rebuild_restores_a_table_after_a_lost_index_db(
     with Store(tmp_path / 'site', clock=clock) as store:
         rows = store.table('task').plan().query('SELECT count(*) FROM task WHERE {where}')
         assert sum(n for (n,) in rows) == 3
+
+
+def test_db_auto_shows_and_sets_the_switch(site: dict[str, str], tmp_path, capsys) -> None:
+    assert App.main(['db', 'auto'], environ=site) == 0
+    out = capsys.readouterr().out
+    assert 'automatic maintenance: on, every 0:01:00, next pass due now' in out
+    assert 'not in this process: HYPERSQLITE_AUTO_MAINTAIN is off' in out  # the suite's own
+    assert App.main(['db', 'auto', 'on', '--every', '5m'], environ=site) == 0
+    assert 'on, every 0:05:00' in capsys.readouterr().out
+    assert App.main(['db', 'auto', 'off'], environ=site) == 0
+    assert 'automatic maintenance: off (passes every 0:05:00 when on)' in capsys.readouterr().out
+    with Store(tmp_path / 'site') as store:
+        assert store.auto_maintain()['on'] is False
+    assert App.main(['db', 'auto', 'maybe'], environ=site) != 0
+    assert App.main(['db', 'auto', 'off', '--every', '1m'], environ=site) != 0

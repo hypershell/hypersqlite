@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from string.templatelib import Template
 from typing import TYPE_CHECKING, Any, overload
@@ -1044,6 +1044,23 @@ class Store:
         self._not_a_block('maintain()')
         self._not_holding('maintain()')
         return self.engine.maintain(keep_lease=keep_lease)
+
+    def set_auto_maintain(self, on: bool, *, every: str | float | timedelta | None = None) -> None:
+        """Turn the store's automatic maintenance on (the default) or off, for every process
+        that opens it, and set the least time between passes (`every`, default 60 s). Off,
+        `db maintain` from cron or `maintain()` takes it over; rotation stays on the insert path.
+        A scoped store refuses it."""
+        self._not_a_block('set_auto_maintain()')
+        self._not_holding('set_auto_maintain()')
+        if self.scope:
+            raise ScopeError('set_auto_maintain() on a scoped store: the switch is the whole store')
+        self.engine.set_auto_maintain(on, every=every)
+
+    def auto_maintain(self) -> dict[str, Any]:
+        """The store's automatic maintenance: `on`, `every` (seconds), `due` (when the next pass
+        may start), `error` (what the last pass could not do), `off_here` (why this process
+        starts none, or None) and `running`."""
+        return self.engine.auto_maintain()
 
     def backup(
         self, target: Target | str | os.PathLike[str], *, replicas: bool = True

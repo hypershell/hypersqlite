@@ -595,7 +595,10 @@ def test_claims_and_leases_of_another_host_are_dropped(world: World, tmp_path: P
             "INSERT INTO _claim VALUES ('t', 'task', ?, 'elsewhere', 1, '2026-01-01')",
             (chunk.bytes,),
         )
-        site.index.execute("INSERT INTO _lease VALUES ('maintain', 'elsewhere:1:x', '2999-01-01')")
+        site.index.execute(
+            'INSERT OR REPLACE INTO _lease (name, owner, expires) '
+            "VALUES ('maintain', 'elsewhere:1:x', '2999-01-01')"
+        )
         site.index.execute("INSERT INTO _deferred VALUES ('task/gone.db', '2026-01-01')")
     report = world.db.backup(tmp_path / 'target')
     assert report is not None

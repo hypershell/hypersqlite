@@ -29,6 +29,8 @@ run before a change and a run after it can be read side by side: `E35_REPORT=1` 
 result from every saved label. Usage: `uv run python experiments/e35_write_rate.py`.
 `E35_SECONDS` (2: insert time per batch-size point), `E35_SIZES` (1,10,100,1000,10000),
 `E35_GROW` (10000000), `E35_SLAB` (1000000), `E35_WRITERS` (1,2,4,8), `E35_SECONDS_W` (5).
+Automatic maintenance is as the store has it (on, unless `HYPERSQLITE_AUTO_MAINTAIN=0`);
+`E35_EVERY` sets the least time between passes, in seconds, on every store the run makes.
 """
 
 import json
@@ -62,6 +64,7 @@ GROW = int(os.environ.get('E35_GROW', '10000000'))
 SLAB = int(os.environ.get('E35_SLAB', '1000000'))
 WRITERS = [int(n) for n in os.environ.get('E35_WRITERS', '1,2,4,8').split(',')]
 SECONDS_W = float(os.environ.get('E35_SECONDS_W', '5'))
+EVERY = os.environ.get('E35_EVERY')
 WORK = scratch('e35')
 OUTCOMES = (
     ('succeeded', 0.80),
@@ -227,6 +230,9 @@ class Library:
     def __init__(self, path: Path, model: type) -> None:
         self.store = Store(path, model)
         self.model = model
+        self.passes = 0
+        if EVERY:
+            self.store.set_auto_maintain(True, every=float(EVERY))
 
     def make(self, rows: Rows, n: int) -> Any:
         return rows.structs(self.model, n)
@@ -238,6 +244,7 @@ class Library:
         self.store.insert_many(batch)
 
     def close(self) -> None:
+        self.passes = self.store.engine.auto.started
         self.store.close()
 
 
@@ -343,7 +350,11 @@ def phase_batch(ddl: list[str]) -> list[dict]:
                 if sync == 'normal' and label != 'plain SQLite':
                     restore_sync()
                 found.update(target=label, sync=sync, size=size)
-                print(f'batch  {sync:7} {label:13} {size:6} {found["rate"]:12,.0f} rows/s')
+                found['passes'] = getattr(target, 'passes', 0)
+                print(
+                    f'batch  {sync:7} {label:13} {size:6} {found["rate"]:12,.0f} rows/s'
+                    f'  {found["passes"]} pass(es)'
+                )
                 out.append(found)
     shutil.rmtree(WORK / 'batch', ignore_errors=True)
     return out
@@ -609,6 +620,17 @@ CONCLUSION = """
   before and after the change alike; why a fresh process for five seconds runs slower was not
   pinned down, so this phase's rates compare numbers of writers with each other, not with the
   phases above.
+- **Automatic maintenance costs an insert about 1% at most.** The labels `auto-off`, `auto-off2`
+  (`HYPERSQLITE_AUTO_MAINTAIN=0`), `auto-on`, `auto-on2` (the default) and `auto-on1s`
+  (`E35_EVERY=1`) ran the batch phase at batches of 1 and 1,000, 10 seconds a point. On, each
+  fresh table's first insert started one pass; with a pass due every second, 11 to 15 passes ran
+  during each point. Batches of 1,000 with five indexes: 58,900 and 59,400 rows a second off,
+  59,400 and 59,100 on, 59,200 with a pass every second, all within the 0.9% two runs of one
+  setting differ by. Single rows: 4,920 and 4,910 off, 4,850 and 4,840 on, 4,890 with a pass
+  every second; on is about 1% under in both runs, the look each insert takes at the clock. The
+  passes here have little to do (the tables are small and never rotate), so these are the cost
+  of looking and of starting passes. What a pass that seals and warms costs a writer beside it is
+  E12's: 6% for a thread on the extension route, 4% for a subprocess on the streaming route.
 """
 
 

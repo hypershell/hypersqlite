@@ -1,6 +1,6 @@
 # E35: the batched write rate
 
-Recorded by `experiments/e35_write_rate.py` on 2026-12-20.
+Recorded by `experiments/e35_write_rate.py` on 2026-12-22.
 
 ## Question
 
@@ -209,6 +209,41 @@ Phases (`E35_PHASES`, default all four):
 | library, 3 table(s) | 50,625 | 85,785 | 134,624 | 171,020 |
 | plain SQLite | 51,693 | 76,282 | 90,100 | 101,865 |
 
+## Results at auto-off: rows a second by batch size
+
+| Batch | full (default) | no Indexed (default) | no Stat (default) | plain SQLite (default) | full (normal) | plain SQLite (normal) |
+|---|---|---|---|---|---|---|
+| 1 | 4,918 | 6,242 | 4,871 | 11,779 | 5,388 | 15,445 |
+| 1,000 | 58,871 | 85,518 | 58,894 | 130,101 | 59,289 | 130,565 |
+
+## Results at auto-off2: rows a second by batch size
+
+| Batch | full (default) | no Indexed (default) | no Stat (default) | plain SQLite (default) | full (normal) | plain SQLite (normal) |
+|---|---|---|---|---|---|---|
+| 1 | 4,907 | 6,204 | 4,850 | 11,907 | 5,358 | 15,483 |
+| 1,000 | 59,380 | 85,789 | 59,433 | 130,572 | 59,408 | 131,077 |
+
+## Results at auto-on: rows a second by batch size
+
+| Batch | full (default) | no Indexed (default) | no Stat (default) | plain SQLite (default) | full (normal) | plain SQLite (normal) |
+|---|---|---|---|---|---|---|
+| 1 | 4,853 | 6,112 | 4,869 | 11,892 | 5,353 | 15,659 |
+| 1,000 | 59,371 | 85,652 | 59,322 | 129,850 | 59,271 | 130,563 |
+
+## Results at auto-on1s: rows a second by batch size
+
+| Batch | full (default) | no Indexed (default) | no Stat (default) | plain SQLite (default) | full (normal) | plain SQLite (normal) |
+|---|---|---|---|---|---|---|
+| 1 | 4,889 | 6,161 | 4,874 | 11,952 | 5,373 | 15,610 |
+| 1,000 | 59,166 | 84,964 | 59,176 | 129,879 | 59,209 | 130,463 |
+
+## Results at auto-on2: rows a second by batch size
+
+| Batch | full (default) | no Indexed (default) | no Stat (default) | plain SQLite (default) | full (normal) | plain SQLite (normal) |
+|---|---|---|---|---|---|---|
+| 1 | 4,844 | 6,217 | 4,864 | 11,791 | 5,359 | 15,543 |
+| 1,000 | 59,096 | 85,290 | 58,995 | 130,091 | 59,194 | 131,237 |
+
 ## Sync settings and a loss of power
 
 Both the library's chunks and the plain file are in WAL mode at SQLite's default `synchronous`
@@ -250,3 +285,14 @@ at FULL; on Linux `fsync` reaches the disk. The numbers here are macOS's.
   before and after the change alike; why a fresh process for five seconds runs slower was not
   pinned down, so this phase's rates compare numbers of writers with each other, not with the
   phases above.
+- **Automatic maintenance costs an insert about 1% at most.** The labels `auto-off`, `auto-off2`
+  (`HYPERSQLITE_AUTO_MAINTAIN=0`), `auto-on`, `auto-on2` (the default) and `auto-on1s`
+  (`E35_EVERY=1`) ran the batch phase at batches of 1 and 1,000, 10 seconds a point. On, each
+  fresh table's first insert started one pass; with a pass due every second, 11 to 15 passes ran
+  during each point. Batches of 1,000 with five indexes: 58,900 and 59,400 rows a second off,
+  59,400 and 59,100 on, 59,200 with a pass every second, all within the 0.9% two runs of one
+  setting differ by. Single rows: 4,920 and 4,910 off, 4,850 and 4,840 on, 4,890 with a pass
+  every second; on is about 1% under in both runs, the look each insert takes at the clock. The
+  passes here have little to do (the tables are small and never rotate), so these are the cost
+  of looking and of starting passes. What a pass that seals and warms costs a writer beside it is
+  E12's: 6% for a thread on the extension route, 4% for a subprocess on the streaming route.

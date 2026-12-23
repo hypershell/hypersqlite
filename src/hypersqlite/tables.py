@@ -32,6 +32,7 @@ from typing import Any
 
 from cmdkit.logging import Rotation
 
+from hypersqlite.auto import Auto
 from hypersqlite.backup import BackupReport, Target, run_backup
 from hypersqlite.catalog import connect, immediate, quote, table_columns
 from hypersqlite.chunk import chunk_uri, reads_only
@@ -41,14 +42,14 @@ from hypersqlite.guard import ReadConnection, set_view, view_of
 from hypersqlite.ids import as_blob, as_uuid
 from hypersqlite.maps import MAP_PREFIX, report_name
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
-from hypersqlite.site import CheckReport, DropReport, Site
+from hypersqlite.site import CheckReport, DropReport, Site, _seconds
 from hypersqlite.site import Plan as EnginePlan
 
 __all__ = ['Store', 'Table', 'Column', 'Columns', 'Plan', 'Chunk', 'Policy', 'describe', 'render']
 
 INDEX = 'index.db'
 LIBRARY_TABLES = frozenset(
-    {'_hyper', '_deferred', '_lease', '_claim', '_member', '_backup', '_map'}
+    {'_hyper', '_deferred', '_lease', '_claim', '_member', '_backup', '_map', '_format', '_setting'}
 )
 _WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _DDL_ON_TABLE = {  # action -> position of the table name among the authorizer's arguments
@@ -542,6 +543,7 @@ class Table:
             return
         with self._writer_for().insert() as conn:
             yield conn
+        self.store.auto.poke()  # after the commit: start a maintenance pass if one is due
 
     @contextmanager
     def _insert_batch(self) -> Iterator[sqlite3.Connection]:
@@ -633,6 +635,8 @@ class Table:
                 conn.executemany(
                     f'INSERT INTO {quote(self.name)} ({columns}) VALUES ({marks})', values
                 )
+        if hyper:
+            self.store.auto.poke()  # after the commit: start a maintenance pass if one is due
         return ids if hyper else None
 
     @contextmanager
@@ -778,8 +782,9 @@ class Store:
 
     `store.index` is a connection to index.db for the application's own SQL: ordinary tables,
     and reads of anything. Writes to a hyper table's tracking rows or to the library's tables
-    are refused (sqlite3.DatabaseError: not authorized). Maintenance runs where the application
-    calls it: `store.maintain()`, or `db maintain` from cron; there is no background thread.
+    are refused (sqlite3.DatabaseError: not authorized). An insert into a hyper table starts a
+    maintenance pass when one is due, in a thread that lives for the pass (hypersqlite.auto);
+    `set_auto_maintain(False)` leaves it to `store.maintain()` or `db maintain` from cron.
     """
 
     def __init__(
@@ -794,6 +799,7 @@ class Store:
     ) -> None:
         self.path = Path(path)
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.clock_given = clock is not None  # a subprocess pass could not share it
         if test_mode is None:
             test_mode = os.environ.get('HYPERSQLITE_TEST_MODE', '') not in ('', '0')
         self.test_mode = test_mode
@@ -813,6 +819,7 @@ class Store:
             raise
         self.index.set_authorizer(self._authorizer)
         self._tables: dict[str, Table] = {}
+        self.auto = Auto(self)
         self._lock = threading.Lock()
         self._busy_timeout = busy_timeout
         self._local = threading.local()
@@ -896,6 +903,8 @@ class Store:
         return sqlite3.SQLITE_DENY if found.fetchone() else sqlite3.SQLITE_OK
 
     def close(self) -> None:
+        """Close the store: a maintenance pass this process runs stops between chunks first."""
+        self.auto.close()
         with self._lock:
             writes, self._writes = self._writes, []
         for conn in writes:
@@ -919,9 +928,28 @@ class Store:
         """One maintenance pass over every hyper table, under the lease (None: not ours).
 
         Rotate what is due, seal what grace allows, warm the replicas columnar_after makes
-        due, collect deferred files.
+        due, collect deferred files. It runs whether or not a pass is due, and records the
+        next due time as an automatic pass does.
         """
         return self.site.maintain(keep_lease=keep_lease)
+
+    def set_auto_maintain(self, on: bool, *, every: Duration | None = None) -> None:
+        """Turn the store's automatic maintenance on or off, for every process that opens it,
+        and set the least time from the end of one pass to the start of the next (`every`,
+        default 60 s; it applies from the next pass's end). Off, `db maintain` or `maintain()`
+        takes it over; rotation stays on the insert path."""
+        if every is not None:
+            seconds = float(every) if isinstance(every, (int, float)) else _seconds(every)
+            if not 0 < seconds < float('inf'):  # NaN, zero, negative and infinity all fail
+                raise ValueError(f'every must be a time more than zero, not {every!r}')
+            self.site.set_setting('maintain_every', repr(seconds))
+        self.site.set_setting('auto_maintain', 'on' if on else 'off')
+
+    def auto_maintain(self) -> dict[str, Any]:
+        """The store's automatic maintenance: `on` (the switch), `every` (seconds), `due` (when
+        the next pass may start), `error` (what the last pass could not do), `off_here` (why
+        this process starts none, or None) and `running` (a pass this process started)."""
+        return self.auto.state()
 
     def gc(self) -> list[Path]:
         """Delete files queued for deletion whose grace period has passed (none while a backup

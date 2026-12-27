@@ -20,6 +20,7 @@ from pathlib import Path
 from string.templatelib import Template
 from typing import Any
 
+import duckdb
 import pytest
 from offloading import (
     KEYS,
@@ -49,10 +50,12 @@ from hypersqlite import (
     Store,
     Who,
     count,
+    count_distinct,
 )
 from hypersqlite.backup import BackupError, Directory, restore, verify
 from hypersqlite.catalog import FORMAT, OFFLOADED, read_stamp
 from hypersqlite.chunk import chunk_path, replica_path
+from hypersqlite.duck import DuckSession
 from hypersqlite.ids import id_floor, id_time
 from hypersqlite.remote import ACCESS_KEY, SECRET_KEY, address_of_site
 from hypersqlite.stub import is_marker, is_stub
@@ -1253,3 +1256,38 @@ def test_any_damage_duckdb_trips_on_is_an_offload_error(world: World, folder: Di
             raised += 1
     assert raised > 10
     path.write_bytes(whole)
+
+
+def test_a_replica_gone_from_this_disk_is_not_the_targets_fault(
+    world: World, folder: Directory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = world.db
+    drop_all(db, folder, world.clock.advance, keep='2 chunks')
+    (local, *_) = [ref for ref in sealed(db) if not ref.remote]
+    planned = db.plan(Task.where().agg(n=count_distinct(Task.id)))
+    real = DuckSession._view
+
+    def view(session: DuckSession, table: str) -> Any:  # gc, its grace past, runs just before
+        replica_path(db.engine.path, 'task', local.id, local.version).unlink(missing_ok=True)
+        return real(session, table)
+
+    monkeypatch.setattr(DuckSession, '_view', view)
+    with pytest.raises(HyperError, match='superseded or dropped') as raised:
+        planned.run()
+    assert not isinstance(raised.value, OffloadError)
+    assert str(local.id) in str(raised.value) and str(folder.path) not in str(raised.value)
+
+
+def test_a_release_that_reads_replicas_alone_raises(world: World, folder: Directory) -> None:
+    """0.1.0a1 and 0.1.0a2, with duckdb(live=False), read the replica each row records, and leave
+    out a chunk whose row records none."""
+    db = world.db
+    drop_all(db, folder, world.clock.advance)
+    rows_ = db.engine.site.index.execute(
+        "SELECT id, version, replica FROM task WHERE state = 'sealed'"
+    ).fetchall()
+    assert len(rows_) == 4 and all(replica == version for _, version, replica in rows_)
+    for chunk, version, _ in rows_:
+        path = replica_path(db.engine.path, 'task', uuid.UUID(bytes=bytes(chunk)), version)
+        with pytest.raises(duckdb.Error, match='No magic bytes'):
+            duckdb.sql(f"SELECT * FROM read_parquet('{path}')").fetchall()

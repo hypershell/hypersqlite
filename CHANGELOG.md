@@ -52,6 +52,12 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   the bound, and leaves the choice to SQLite in the others, so a read the column's index serves
   better keeps it. The rows are the same; nothing on disk changes.
 
+### Fixed
+
+- **A store under a folder named like `n=5` read wrong values on DuckDB** if its table had a column
+  of that name, and gained a column if it had none: DuckDB took the folder's name for a partition
+  of the replicas. Every query it ran was affected, with no error; SQLite's reads were right.
+
 ## 0.1.0a2 - 2026-12-20
 
 ### Upgrading

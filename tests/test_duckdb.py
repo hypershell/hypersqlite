@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 from conftest import Clock, insert
 
+from hypersqlite import Hyper, Stat, Store
 from hypersqlite.errors import NotExactError
 from hypersqlite.predicate import Col, Pred
 from hypersqlite.site import Site
@@ -124,3 +125,23 @@ def test_inexact_predicate_is_refused(site: Site, three_states, pred: Pred) -> N
         site.duckdb(plan)
     assert not list(site.path.glob('.tmp-*'))
     assert len(list((site.path / 'events').glob('*.pq'))) == 1  # nothing built
+
+
+def test_a_folder_named_like_a_partition_is_no_column(tmp_path, clock: Clock) -> None:
+    """A site under a folder named `x=5` or `run=5`: DuckDB would read the name as a column."""
+
+    class Event(Hyper, rotate='@hourly', grace='0s', columnar_after='1m'):
+        x: Stat[int]
+        y: Stat[str]
+
+    for folder in ('x=5', 'run=5', 'y=zed'):
+        with Store(tmp_path / folder / 'site', Event, clock=clock) as db:
+            db.set_auto_maintain(False)
+            db.insert_many([Event(x=i, y='a') for i in range(10)])
+            clock.advance(hours=2)
+            db.maintain()
+            clock.advance(minutes=5)
+            db.maintain()
+            assert [ref.fresh for ref in db.engine.site.plan('event').chunks][0]
+            found = db.duck(t'SELECT * FROM {Event} ORDER BY x')
+            assert [row[1:] for row in found] == [(i, 'a') for i in range(10)]

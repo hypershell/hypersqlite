@@ -193,7 +193,10 @@ def test_off_in_a_process_by_the_environment_or_a_network_filesystem(
 
 
 def test_the_same_work_as_maintain(tmp_path: Path) -> None:
-    def build(folder: Path, auto: bool) -> list[tuple]:
+    """Every full chunk sealed and every row kept, as a pass by hand leaves them. Where the chunks
+    are cut may differ: a pass beside the inserts can rotate between two of them."""
+
+    def build(folder: Path, auto: bool) -> tuple[list[str], int, int]:
         clock = Clock()
         with Store(folder, Ev, clock=clock) as db:
             db.set_auto_maintain(auto)
@@ -204,14 +207,14 @@ def test_the_same_work_as_maintain(tmp_path: Path) -> None:
             settle(db)
             if not auto:
                 db.maintain()
-            return db.engine.site.index.execute(
-                'SELECT state, rows, dirty FROM ev ORDER BY id'
-            ).fetchall()
+            chunks = db.engine.site.index.execute('SELECT state, dirty FROM ev ORDER BY id')
+            states, dirty = zip(*chunks.fetchall(), strict=True)
+            return list(states), sum(dirty), len(db.all(Ev.where()))
 
-    auto = build(tmp_path / 'auto', True)
-    by_hand = build(tmp_path / 'hand', False)
-    assert [r[0] for r in auto] == [r[0] for r in by_hand]
-    assert sum(r[1] or 0 for r in auto) == sum(r[1] or 0 for r in by_hand)
+    for auto in (True, False):
+        states, dirty, rows = build(tmp_path / str(auto), auto)
+        assert len(states) > 5 and set(states[:-1]) == {'sealed'} and states[-1] == 'active'
+        assert (dirty, rows) == (0, 2200)
 
 
 def test_close_stops_a_pass_between_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

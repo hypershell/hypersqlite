@@ -181,7 +181,8 @@ class DuckSession:
             listed = ', '.join("'" + str(path).replace("'", "''") + "'" for path in files)
             self.connection.execute(
                 f'CREATE VIEW {name} AS SELECT * FROM read_parquet([{listed}], '
-                f'union_by_name = true) WHERE {self.filters[table]}'
+                # A folder of the site's path named like `n=5` is no column of the table.
+                f'union_by_name = true, hive_partitioning = false) WHERE {self.filters[table]}'
             )
         else:  # no rows to show: an empty relation with the table's columns
             columns = table_columns(info.ddl[0])

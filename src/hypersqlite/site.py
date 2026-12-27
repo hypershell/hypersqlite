@@ -16,6 +16,7 @@ import shutil
 import socket
 import sqlite3
 import threading
+import time
 import uuid
 import weakref
 from bisect import bisect_left, bisect_right
@@ -35,22 +36,26 @@ from hypersqlite.catalog import (
     ABOVE_EVERY_KEY,
     COLLATE,
     DIRTY_WHERE,
-    FORMAT,
+    KNOWN,
     LIVE_WHERE,
+    OFFLOADED,
     REACH,
     SCHEMA_VERSION,
     HyperInfo,
+    add_offloaded,
     bound_columns,
     connect,
     db_uri,
     declared_types,
     give_lease,
+    guard_offloaded,
     held_alone,
     hold,
     immediate,
     load_hyper,
     open_index,
     quote,
+    raise_stamp,
     read_stamp,
     registration,
     release,
@@ -80,7 +85,7 @@ from hypersqlite.chunk import (
     second_names,
     update_refused,
 )
-from hypersqlite.errors import FormatError, HyperError, IdRangeError
+from hypersqlite.errors import FormatError, HyperError, IdRangeError, OffloadError
 from hypersqlite.guard import ReadConnection
 from hypersqlite.ids import (
     MILLISECOND,
@@ -96,6 +101,7 @@ from hypersqlite.ids import (
     parse_time,
     register_functions,
 )
+from hypersqlite.keep import Keep
 from hypersqlite.maps import (
     MAP_GRACE,
     MAP_PREFIX,
@@ -112,7 +118,19 @@ from hypersqlite.maps import (
     report_name,
 )
 from hypersqlite.predicate import CANDIDATE, Col, Pred, bounds_sql, key_range, prune_sql, row_sql
+from hypersqlite.remote import Offloaded, Remote, address_of_site, names
 from hypersqlite.replica import convert, duckdb_connect, remove_database, snapshot
+from hypersqlite.stub import (
+    STATE,
+    Stub,
+    is_marker,
+    is_stub,
+    read_stub,
+    replace_file,
+    stub_of,
+    write_marker,
+    write_stub,
+)
 
 if TYPE_CHECKING:
     from hypersqlite.duck import DuckSession
@@ -124,6 +142,7 @@ RETRIES = 10
 ID_TOLERANCE = 300.0  # seconds: the default for how far from now an inserted id may lie
 LEASE_TTL = 300.0  # seconds a maintenance lease lasts unless renewed
 MAINTAIN_EVERY = 60.0  # seconds from the end of one pass to the next automatic one
+STAGED = '.staged'  # the suffix of a file made whole before it takes a chunk's name
 BACKUP_LEASE = 'backup'  # held by a running backup (hypersqlite.backup); gc waits
 CACHE_SIZE = 32
 # A connection whose commits are on disk when they return: the WAL synced at every commit, with
@@ -137,6 +156,7 @@ HOST = socket.gethostname()
 
 type Clock = Callable[[], datetime]
 type Duration = str | float | timedelta
+type Credentials = Callable[[], tuple[str, str]]  # an S3 target's access key and secret key
 
 
 def _utc_now() -> datetime:
@@ -331,13 +351,13 @@ def _refuse_chunk_format(path: Path, meta: dict[str, Any]) -> None:
     """Refuse a chunk file whose _meta says a newer release wrote it in a newer store format
     (a chunk with no `format`, as 0.1.0a1 and 0.1.0a2 make them, is format 1)."""
     found = meta.get('format', 1)
-    if isinstance(found, int) and found > FORMAT:
+    if isinstance(found, int) and found > KNOWN:
         from hypersqlite import __version__
 
         raise FormatError(
             f'{path} is a chunk of store format {found}; hypersqlite {__version__} writes '
-            f'store format {FORMAT}, and so does not register it: rebuild with a release that '
-            f'knows format {found}'
+            f'store format {KNOWN} at most, and so does not register it: rebuild with a release '
+            f'that knows format {found}'
         )
 
 
@@ -420,6 +440,7 @@ class _Found:
     rows: int
     size: int
     top: bytes  # its newest key, floor or id: what a new active chunk's keys go above
+    stub: Stub | None = None  # the file is a stub: the chunk is offloaded
 
 
 @dataclass
@@ -442,6 +463,12 @@ class ChunkRef:
     key_max: bytes | None
     reach: bytes | None = None  # set by walk() on sealed chunks: see Site.walk
     rows: int | None = None  # recorded when the chunk seals (None while live)
+    offloaded: Offloaded | None = None  # the objects that hold its rows, once only they do
+
+    @property
+    def remote(self) -> bool:
+        """Whether the chunk's rows are only in the backup target."""
+        return self.offloaded is not None
 
     @property
     def path(self) -> Path:
@@ -450,14 +477,21 @@ class ChunkRef:
     @property
     def fresh(self) -> bool:
         """Whether the kept replica matches the chunk as it stands (sealed and clean)."""
-        return self.state == 'sealed' and not self.dirty and self.replica == self.version
+        return (
+            self.state == 'sealed'
+            and not self.dirty
+            and self.replica == self.version
+            and self.offloaded is None  # its row keeps the version, and its file is a marker
+        )
 
     def read(self) -> sqlite3.Connection:
         """A read-only SQLite connection to this chunk's .db; the caller closes it.
 
         index.db is attached read-only as idx, and ts() is registered, so the same query runs
-        on any chunk.
+        on any chunk. An offloaded chunk has no SQLite file here to read: OffloadError.
         """
+        if self.remote:
+            raise offloaded_error(self.table, [self.id], "SQLite's SQL cannot read it")
         self.site._ensure_file(self.table, self.id)
         conn = sqlite3.connect(
             chunk_uri(self.path, 'ro'),
@@ -475,6 +509,16 @@ class ChunkRef:
             conn.close()
             raise
         return conn
+
+
+def offloaded_error(table: str, chunks: Sequence[uuid.UUID], why: str) -> OffloadError:
+    """The refusal of a call that needs a chunk's own file, for chunks that are offloaded."""
+    one = len(chunks) == 1
+    return OffloadError(
+        f'{table!r}: chunk{"" if one else "s"} {names(chunks)} {"is" if one else "are"} offloaded '
+        f'to the backup target, and {why}: bring {"it" if one else "them"} back with '
+        f'restore_chunk({table!r}, chunk), or `db restore-chunk {table} CHUNK`'
+    )
 
 
 @dataclass
@@ -521,7 +565,9 @@ class Plan:
             f'chunks: {self.considered} considered, {len(self.chunks)} kept, {self.pruned} pruned',
         ]
         for ref in self.chunks:
-            if ref.replica is None:
+            if ref.offloaded is not None:
+                copy = f'offloaded ({ref.offloaded.bytes:,} bytes in the target)'
+            elif ref.replica is None:
                 copy = 'no replica'
             elif ref.fresh:
                 copy = f'replica v{ref.replica}'
@@ -538,6 +584,7 @@ class DropReport:
     table: str
     dropped: list[uuid.UUID] = field(default_factory=list)  # unregistered whole
     trimmed: dict[uuid.UUID, int] = field(default_factory=dict)  # rows deleted, by chunk
+    kept: list[uuid.UUID] = field(default_factory=list)  # offloaded, and holding newer rows too
 
 
 @dataclass(frozen=True)
@@ -564,6 +611,10 @@ class CheckReport:
     missing: list[uuid.UUID] = field(default_factory=list)
     repaired: list[uuid.UUID] = field(default_factory=list)
     removed: list[Path] = field(default_factory=list)  # second names, under repair (_create)
+    offloaded: int = 0  # chunks whose rows are only in the backup target
+    unswapped: list[uuid.UUID] = field(default_factory=list)  # of those, waiting for gc's stub
+    unstubbed: list[uuid.UUID] = field(default_factory=list)  # and with neither stub nor turn
+    stubs: list[uuid.UUID] = field(default_factory=list)  # recorded local, their file a stub
 
     @property
     def ok(self) -> bool:
@@ -574,6 +625,8 @@ class CheckReport:
             or self.stale_claims
             or self.unclaimed
             or self.missing
+            or self.unstubbed
+            or self.stubs
         )
 
 
@@ -841,6 +894,10 @@ def unregistered(
                 meta = dict(conn.execute('SELECT key, value FROM _meta').fetchall())
                 if meta.get('table') != table:
                     continue
+                if meta.get('state') == STATE:  # a stub: its rows are in the backup target
+                    if meta.get('rows'):
+                        return found
+                    continue
                 if index is None:
                     if conn.execute(f'SELECT 1 FROM {quote(table)} LIMIT 1').fetchone():
                         return found
@@ -964,8 +1021,11 @@ class Site:
         exclusive: bool = False,
         holder: sqlite3.Connection | None = None,
         refusal: str | None = None,
+        credentials: Credentials | None = None,
     ) -> None:
         self.path = path
+        self.credentials = credentials  # the reader's keys for an S3 target (hypersqlite.remote)
+        self.remote = Remote(self)  # the way to offloaded chunks
         self.refusal = refusal  # why this release may not write the site, if it may not
         if refusal is not None:
             index.execute('PRAGMA query_only = ON')
@@ -1006,13 +1066,15 @@ class Site:
         cache_size: int = CACHE_SIZE,
         use_extension: bool = True,
         exclusive: bool = False,
+        credentials: Credentials | None = None,
     ) -> Self:
         """Open a site directory, creating it if allowed.
 
         `cache_size` bounds the open chunk write connections kept per thread.
         `extension_directory` is where DuckDB finds its sqlite extension, which converts
         snapshots to Parquet; without it (or with `use_extension=False`) rows stream through
-        Python instead (E10). Nothing is ever installed.
+        Python instead (E10). Nothing is ever installed. `credentials` returns the keys an
+        offloaded chunk's S3 target is read with (hypersqlite.remote), asked for when one is.
 
         `exclusive` holds the site for this process alone until it closes: every file is
         opened with SQLite's unix-excl VFS, which takes an exclusive lock on it and keeps its
@@ -1050,6 +1112,7 @@ class Site:
             exclusive=exclusive,
             holder=holder,
             refusal=refusal,
+            credentials=credentials,
         )
 
     def writes(self) -> None:
@@ -1085,6 +1148,7 @@ class Site:
             writer.close()
         self._writers.clear()
         self._chunks.close()
+        self.remote.close()
         with self._duck_lock:
             if self._duck is not None:
                 self._duck.close()
@@ -1116,6 +1180,16 @@ class Site:
 
     # ---------------------------------------------------------------- helpers
 
+    def adopt(self, table: str) -> None:
+        """Give a hyper table its `offloaded` column where it has none: one made by an older
+        release after this site was opened (open_index gives every other its own)."""
+        columns = {row[1] for row in self.index.execute(f'PRAGMA table_info({quote(table)})')}
+        if 'dirty' not in columns or 'offloaded' in columns or self.refusal is not None:
+            return
+        with immediate(self.index):
+            if self.index.execute('SELECT 1 FROM "_hyper" WHERE name = ?', (table,)).fetchone():
+                add_offloaded(self.index, table)
+
     def info(self, table: str) -> HyperInfo:
         """A hyper table's registration."""
         return load_hyper(self.index, table)
@@ -1136,10 +1210,12 @@ class Site:
             return self._duck.cursor()
 
     def _chunk(
-        self, info: HyperInfo, chunk_id: uuid.UUID
+        self, info: HyperInfo, chunk_id: uuid.UUID, *, sealed: bool = False
     ) -> AbstractContextManager[sqlite3.Connection]:
-        """Borrow this thread's cached write connection to a live chunk."""
-        return self._chunks.use(chunk_path(self.path, info.name, chunk_id), info, chunk_id)
+        """Borrow this thread's cached write connection to a chunk. `sealed`: one whose file may
+        have been replaced since (offloaded, then brought back), so the connection is checked."""
+        path = chunk_path(self.path, info.name, chunk_id)
+        return self._chunks.use(path, info, chunk_id, check=sealed)
 
     def _open_chunk(self, info: HyperInfo, chunk_id: uuid.UUID) -> sqlite3.Connection:
         return open_chunk(
@@ -1150,9 +1226,21 @@ class Site:
         )
 
     def _ensure_file(self, table: str, chunk_id: uuid.UUID) -> None:
-        """Create an empty chunk's file (a catalog row with no file yet is an empty chunk)."""
+        """Create an empty chunk's file (a catalog row with no file yet is an empty chunk). A
+        sealed chunk recorded with rows is not empty: with no file, its read raises."""
         if not chunk_path(self.path, table, chunk_id).exists():
-            self._chunk_row(table, chunk_id)  # still registered?
+            row = self.index.execute(
+                f'SELECT state, rows, offloaded FROM {quote(table)} WHERE id = ?', (chunk_id.bytes,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f'no chunk {chunk_id} in {table!r}')
+            if row[2] is not None:
+                raise offloaded_error(table, [chunk_id], 'this call reads its file')
+            if row[0] == 'sealed' and row[1]:
+                raise HyperError(
+                    f'{table!r}: the file of chunk {chunk_id} is gone, and it held {row[1]:,} rows '
+                    '(`db check` lists such chunks; a backup holds them)'
+                )
             self._open_chunk(self.info(table), chunk_id).close()
 
     def _chunk_row(self, table: str, chunk_id: uuid.UUID) -> tuple[str, int, int, int | None]:
@@ -1204,6 +1292,7 @@ class Site:
         key: str = 'id',
         grace: Duration = '60s',
         columnar_after: Duration | None = None,
+        offload_after: Duration | None = None,
         id_tolerance: Duration = ID_TOLERANCE,
         maps: Mapping[str, Rotation | str | int] | None = None,
     ) -> HyperInfo:
@@ -1211,7 +1300,10 @@ class Site:
 
         Stats are opt-in: the key always carries them, other columns only when named.
         `columnar_after` builds a sealed chunk's replica ahead of time once its newest row is
-        that old (None: replicas are built only when a session needs them). `id_tolerance` is
+        that old (None: replicas are built only when a session needs them). `offload_after` says
+        which sealed chunks `offload` may move to the backup target (hypersqlite.offload): those
+        whose newest row is that old, or with '24 chunks' all but the newest 24. It moves nothing
+        by itself, and needs `columnar_after`. `id_tolerance` is
         how far from now an inserted id may lie (default five minutes). `maps` names columns to
         keep a map for (hypersqlite.maps), each with its map's rotation: each column needs an
         index of its own, and the maps are made in the same transaction as the table.
@@ -1230,6 +1322,7 @@ class Site:
                     key=key,
                     grace=grace,
                     columnar_after=columnar_after,
+                    offload_after=offload_after,
                     id_tolerance=id_tolerance,
                     made=made,
                 )
@@ -1252,6 +1345,7 @@ class Site:
         columnar_after: Duration | None,
         id_tolerance: Duration,
         made: list[Path],
+        offload_after: Duration | None = None,
         copy: bool = True,
     ) -> HyperInfo:
         """make_hyper's work, inside the caller's index transaction; the files it makes go in
@@ -1299,13 +1393,15 @@ class Site:
             )
         ]
         now = self.clock()
+        warm = None if columnar_after is None else _seconds(columnar_after)
         info = HyperInfo(
             name=table,
             key=key,
             rotation=rotation,
             stats=tuple(chosen),
             grace=_seconds(grace),
-            columnar_after=None if columnar_after is None else _seconds(columnar_after),
+            columnar_after=warm,
+            offload_after=Keep.checked(offload_after, warm, table),
             id_tolerance=_seconds(id_tolerance),
             schema_version=SCHEMA_VERSION,
             ddl=(create, *indexes),
@@ -1334,8 +1430,8 @@ class Site:
         os.replace(temp, final)
         idx.execute(
             'INSERT INTO "_hyper" (name, key, rotation, stats, grace, columnar_after, '
-            'id_tolerance, schema_version, ddl, created) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'id_tolerance, schema_version, ddl, created, offload_after) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 table,
                 key,
@@ -1347,6 +1443,7 @@ class Site:
                 SCHEMA_VERSION,
                 json.dumps(list(info.ddl)),
                 info.created,
+                info.offload_after,
             ),
         )
         idx.execute(f'DROP TABLE {name}')
@@ -1412,12 +1509,27 @@ class Site:
             )
 
     def set_columnar_after(self, table: str, age: Duration | None) -> None:
-        """Change when replicas are built ahead of time (None: only on demand)."""
+        """Change when replicas are built ahead of time (None: only on demand). Refused where it
+        would leave `offload_after` with no replicas to offload by."""
+        self.writes()
+        warm = None if age is None else _seconds(age)
+        with immediate(self.index):
+            Keep.checked(load_hyper(self.index, table).offload_after, warm, table)
+            self.index.execute(
+                'UPDATE "_hyper" SET columnar_after = ? WHERE name = ?', (warm, table)
+            )
+
+    def set_offload_after(self, table: str, keep: Duration | None) -> None:
+        """Change which sealed chunks `offload` may move to the backup target (None: none). It
+        moves nothing, and brings nothing back."""
         self.writes()
         with immediate(self.index):
+            info = load_hyper(self.index, table)
+            if table.startswith(MAP_PREFIX):
+                raise ValueError(f'{table!r} is a map, and is never offloaded')
             self.index.execute(
-                'UPDATE "_hyper" SET columnar_after = ? WHERE name = ?',
-                (None if age is None else _seconds(age), table),
+                'UPDATE "_hyper" SET offload_after = ? WHERE name = ?',
+                (Keep.checked(keep, info.columnar_after, table), table),
             )
 
     def set_id_tolerance(self, table: str, tolerance: Duration) -> None:
@@ -1498,18 +1610,25 @@ class Site:
         self.writes()
         info = self.info(table)
         key = as_blob(row_id)
-        candidates = self._chunk_rows(info, Col(info.key) == key, 'id')[2][::-1]  # newest first
-        for (chunk_bytes,) in candidates:
-            chunk_id = as_uuid(chunk_bytes)
-            if not chunk_path(self.path, table, chunk_id).exists():
+        columns = self._ref_columns(info)
+        candidates = [
+            self._ref(table, row)
+            for row in self._chunk_rows(info, Col(info.key) == key, columns)[2][::-1]
+        ]  # newest first
+        for ref in candidates:
+            chunk_id = ref.id
+            if ref.remote or not ref.path.exists():
                 continue
-            with self._chunk(info, chunk_id) as conn:
+            with self._chunk(info, chunk_id, sealed=True) as conn:
                 hit = conn.execute(
                     f'SELECT 1 FROM {quote(table)} WHERE {quote(info.key)} = ?', (key,)
                 ).fetchone()
             if hit:
                 break
         else:
+            away = [ref for ref in candidates if ref.remote]
+            if held := self.remote.holding(info, away, [key]):
+                raise offloaded_error(table, held, 'its rows cannot be changed there')
             raise KeyError(f'no row {as_uuid(key)} in {table!r}')
         try:
             with self.write_chunk(table, chunk_id, guard=True) as conn:
@@ -1580,9 +1699,14 @@ class Site:
         token = uuid.uuid4().hex
         with immediate(self.index):
             marked = self.index.execute(
-                f'UPDATE {name} SET dirty = dirty + 1 WHERE id = ?', (chunk_id.bytes,)
+                f'UPDATE {name} SET dirty = dirty + 1 WHERE id = ? AND offloaded IS NULL',
+                (chunk_id.bytes,),
             )
             if marked.rowcount != 1:
+                if self.index.execute(
+                    f'SELECT 1 FROM {name} WHERE id = ?', (chunk_id.bytes,)
+                ).fetchone():
+                    raise offloaded_error(info.name, [chunk_id], 'its rows cannot be changed there')
                 raise KeyError(f'chunk {chunk_id} is no longer registered in {info.name!r}')
             self.index.execute(
                 'INSERT INTO "_claim" (token, tbl, chunk, host, pid, started) '
@@ -1591,7 +1715,7 @@ class Site:
             )
         released = written = False
         try:
-            with self._chunk(info, chunk_id) as conn:
+            with self._chunk(info, chunk_id, sealed=True) as conn:
                 try:
                     with immediate(conn):
                         if guard:
@@ -1725,7 +1849,7 @@ class Site:
         return sql, params, [rows[key] for key in sorted(rows)]
 
     def _ref(self, table: str, row: tuple[Any, ...]) -> ChunkRef:
-        chunk_id, state, dirty, version, replica, key_min, key_max, rows = row
+        chunk_id, state, dirty, version, replica, key_min, key_max, rows, offloaded = row
         known = state == 'sealed' and not dirty
         return ChunkRef(
             self,
@@ -1738,11 +1862,12 @@ class Site:
             key_min if known else None,
             key_max if known else None,
             rows=rows if state == 'sealed' else None,
+            offloaded=None if offloaded is None else Offloaded.parse(offloaded),
         )
 
     def _ref_columns(self, info: HyperInfo) -> str:
         low, high = (quote(column) for column in bound_columns(info.key)[:2])
-        return f'id, state, dirty, version, replica, {low}, {high}, rows'
+        return f'id, state, dirty, version, replica, {low}, {high}, rows, offloaded'
 
     def plan(self, table: str, predicate: Pred | None = None, *, prune: bool = True) -> Plan:
         """The chunks that may hold rows matching a predicate, ordered by chunk id."""
@@ -1820,6 +1945,13 @@ class Site:
                 low, high = bounds[chunk.id]
                 wanted = ordered[bisect_left(ordered, low) : bisect_right(ordered, high)]
             wanted = [value for value in wanted if value not in found]
+            if wanted and chunk.remote:  # no request to a target under the writer's lock
+                raise offloaded_error(
+                    info.name,
+                    [chunk.id],
+                    f'its {column} values may be among these: whether a row is present cannot be '
+                    'told here',
+                )
             if wanted and chunk.path.exists():
                 with closing(chunk.read()) as reader:
                     probe(reader, wanted)
@@ -2002,7 +2134,7 @@ class Site:
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
         state, dirty, version, replica = self._chunk_row(table, chunk_id)
-        if state != 'sealed' or dirty:
+        if state != 'sealed' or dirty or self._is_offloaded(table, chunk_id):
             return None
         target = replica_path(self.path, table, chunk_id, version)
         if replica == version and target.exists():
@@ -2044,7 +2176,8 @@ class Site:
             recorded = self.index.execute(
                 f'UPDATE {name} SET replica = ?, replicated = ?, rows = ?'
                 f'{", " + sets if sets else ""} '
-                "WHERE id = ? AND version = ? AND state = 'sealed' AND dirty = 0",
+                "WHERE id = ? AND version = ? AND state = 'sealed' AND dirty = 0 "
+                'AND offloaded IS NULL',
                 (version, format_time(now), replica_rows, *params, chunk_id.bytes, version),
             )
             if recorded.rowcount == 1 and previous is not None and previous != version:
@@ -2066,6 +2199,12 @@ class Site:
 
         return DuckSession(self, plans, live=live, tables=tables)
 
+    def _is_offloaded(self, table: str, chunk_id: uuid.UUID) -> bool:
+        row = self.index.execute(
+            f'SELECT offloaded IS NOT NULL FROM {quote(table)} WHERE id = ?', (chunk_id.bytes,)
+        ).fetchone()
+        return row is not None and bool(row[0])
+
     def snapshot_replica(
         self, table: str, chunk_id: uuid.UUID | bytes | str, folder: Path
     ) -> tuple[Path, str]:
@@ -2076,6 +2215,8 @@ class Site:
         """
         info = self.info(table)
         chunk_id = as_uuid(chunk_id)
+        if self._is_offloaded(table, chunk_id):
+            raise offloaded_error(table, [chunk_id], 'it was offloaded while this query ran')
         self._ensure_file(table, chunk_id)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f'{table}.{chunk_id}.pq'
@@ -2103,7 +2244,8 @@ class Site:
             as_uuid(row[0])
             for row in self.index.execute(
                 f"SELECT id FROM {quote(table)} WHERE state = 'sealed' AND dirty = 0 "
-                f'AND (replica IS NULL OR replica != version) AND {high} < ? ORDER BY id',
+                f'AND offloaded IS NULL AND (replica IS NULL OR replica != version) '
+                f'AND {high} < ? ORDER BY id',
                 (cutoff.bytes,),
             )
         ]
@@ -2238,6 +2380,7 @@ class Site:
             self._heartbeat = ('maintain', _seconds(LEASE_TTL), self.clock())
             try:
                 for table in self.hyper_tables() if tables is None else list(tables):
+                    self.adopt(table)
                     done: dict[str, Any] = {}
                     has_maps = bool(maps_of(self.index, table))
                     for label, step in (*steps[:2], *mapped, *steps[2:]) if has_maps else steps:
@@ -2299,6 +2442,10 @@ class Site:
         before it) are unregistered in one index transaction; their .db and any replica are
         queued for deletion after grace. Every other chunk that may hold older rows (active,
         closing, dirty, or straddling the cutoff) has them deleted through write_chunk.
+
+        An offloaded chunk wholly before the cutoff is unregistered the same way, with its stub;
+        its objects stay in the target, which is never deleted from. One that straddles it keeps
+        every row, and is listed in the report's `kept`: it goes once its newest row is past.
         """
         self.writes()
         info = self.info(table)
@@ -2316,6 +2463,9 @@ class Site:
             for chunk_bytes, replica in whole:
                 chunk_id = as_uuid(chunk_bytes)
                 self.index.execute(f'DELETE FROM {name} WHERE id = ?', (chunk_bytes,))
+                self.index.execute(
+                    'DELETE FROM "_stub" WHERE path = ?', (f'{table}/{chunk_id}.db',)
+                )
                 self._defer(f'{table}/{chunk_id}.db', now, info.grace)
                 if replica is not None:
                     old = replica_path(self.path, table, chunk_id, replica)
@@ -2325,11 +2475,14 @@ class Site:
             self._chunks.discard(chunk_path(self.path, table, chunk_id))
         sql, params = prune_sql(Col(info.key) < cutoff, info.stats)
         straddlers = self.index.execute(
-            f'SELECT id FROM {name} WHERE {sql} ORDER BY id', params
+            f'SELECT id, offloaded IS NOT NULL FROM {name} WHERE {sql} ORDER BY id', params
         ).fetchall()
         delete = f'DELETE FROM {name} WHERE {quote(info.key)} < ?'
-        for (chunk_bytes,) in straddlers:
+        for chunk_bytes, away in straddlers:
             chunk_id = as_uuid(chunk_bytes)
+            if away:
+                report.kept.append(chunk_id)
+                continue
             try:
                 with self.write_chunk(table, chunk_id) as conn:
                     count = conn.execute(delete, (cutoff.bytes,)).rowcount
@@ -2362,8 +2515,8 @@ class Site:
         with immediate(self.index):
             self.index.execute(
                 'INSERT OR IGNORE INTO "_hyper" (name, key, rotation, stats, grace, '
-                'columnar_after, id_tolerance, schema_version, ddl, created) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'columnar_after, id_tolerance, schema_version, ddl, created, offload_after) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     table,
                     newest['key'],
@@ -2375,6 +2528,7 @@ class Site:
                     newest['schema_version'],
                     json.dumps(newest['ddl']),
                     newest['created'],
+                    newest.get('offload_after'),
                 ),
             )
 
@@ -2396,6 +2550,14 @@ class Site:
         When any chunk is added, the store forgets its last backup, so the next backup names
         no object by version and copies every sealed chunk. Times the files do not record
         (closing, sealed) are set to now; created comes from the chunk id.
+
+        An offloaded chunk comes back from its stub: sealed and offloaded still, with the bounds,
+        rows, version and objects the stub records, and nothing asked of the target. If index.db
+        lost the target's address too, the one the newest stub names is recorded again. Its maps
+        have no mark for it, so a read by a mapped column always reads it, until it is brought
+        back. One whose stub was not yet in place comes back as the local chunk its file still is.
+        A chunk index.db records as local while its file is a stub (index.db was put back from a
+        copy taken before the chunk was offloaded) is registered from the stub in the same way.
         """
         self.writes()
         if table.startswith(MAP_PREFIX) and map_of(self.index, table) is None:
@@ -2494,7 +2656,10 @@ class Site:
         )
         found_chunks: list[_Found] = []
         for chunk_id, path in sorted(databases.items()):
-            if chunk_id in known:
+            if chunk_id in known and (
+                self._is_offloaded(table, chunk_id)
+                or not is_stub(path, busy_timeout=self.busy_timeout)
+            ):
                 continue
             with closing(
                 sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
@@ -2503,6 +2668,21 @@ class Site:
                 if not _belongs(meta, info, chunk_id):
                     continue
                 _refuse_chunk_format(path, meta)
+                if (stub := read_stub(conn)) is not None:
+                    found_chunks.append(
+                        _Found(
+                            chunk_id,
+                            'sealed',
+                            stub.bounds,
+                            stub.rows,
+                            stub.bytes or 0,
+                            max(
+                                chunk_id.bytes, (stub.bounds.get(info.key) or (None, b''))[1] or b''
+                            ),
+                            stub,
+                        )  # fmt: skip
+                    )
+                    continue
                 state = 'sealed' if meta.get('state') == 'sealed' else 'closing'
                 bounds = (read_bounds(conn) or {}) if state == 'sealed' else {}
                 rows = conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0]
@@ -2516,6 +2696,11 @@ class Site:
             if not exists:
                 for statement in tracking_ddl(table, info.key, info.stats, info.types):
                     self.index.execute(statement)
+            for item in found_chunks:  # recorded local by an index.db older than its stub
+                if item.id in known:
+                    self.index.execute(
+                        f'DELETE FROM {name} WHERE id = ? AND offloaded IS NULL', (item.id.bytes,)
+                    )
             has_active = self.index.execute(
                 f"SELECT 1 FROM {name} WHERE state = 'active'"
             ).fetchone()
@@ -2543,6 +2728,10 @@ class Site:
                     if (value := item.bounds.get(column)) is not None:
                         columns += list(bound_columns(column))
                         values += list(value)
+                if item.stub is not None:
+                    columns += ['offloaded', 'replica']
+                    values += [item.stub.record, item.stub.version]
+                    values[2] = item.stub.version  # the version its objects are named by
                 marks = ', '.join('?' * len(values))
                 inserted = self.index.execute(
                     f'INSERT OR IGNORE INTO {name} ({", ".join(quote(c) for c in columns)}) '
@@ -2552,8 +2741,19 @@ class Site:
                 if inserted.rowcount != 1:  # registered meanwhile
                     continue
                 for path in replicas.get(item.id, []):
-                    self._defer(f'{table}/{path.name}', now, info.grace)
+                    if item.stub is None or replica_version(path)[1] != item.stub.version:
+                        self._defer(f'{table}/{path.name}', now, info.grace)
+                if item.stub is not None:  # gc sees to its marker
+                    self._queue_stub(table, item.id, now, 0.0)
                 added.append(item.id)
+            stubs = [item.stub for item in found_chunks if item.stub is not None]
+            if any(item.id in added for item in found_chunks if item.stub is not None):
+                raise_stamp(self.index, OFFLOADED, OFFLOADED, stamp)
+                guard_offloaded(self.index, table)
+                self.index.execute(  # as recorded, if index.db kept it
+                    'INSERT OR IGNORE INTO "_backup" (key, value) VALUES (\'offload\', ?)',
+                    (max(stubs, key=lambda stub: Offloaded.parse(stub.record).when).target,),
+                )
             if added:  # versions restarted: the last backup's names no longer follow from them
                 self.index.execute('DELETE FROM "_backup" WHERE key = \'parent\'')
             if not has_active:  # its keys go above every key the table holds, as after a rotation
@@ -2585,6 +2785,9 @@ class Site:
         file deferred after that copy was taken, so gc holds off until the lease is given back
         or lapses. The lease and the list are read in one transaction: a list read before the
         lease was taken holds only files unregistered before any index copy under it.
+
+        A chunk offloaded longer ago than its grace has its file replaced by its stub here
+        (hypersqlite.stub), in one step, and is listed too.
         """
         self.writes()
         clock = self.clock()
@@ -2605,6 +2808,15 @@ class Site:
                 if lease is not None and parse_time(lease[0]) > clock
                 else self.index.execute(query, params).fetchall()
             )
+            swaps = (
+                []
+                if lease is not None and parse_time(lease[0]) > clock
+                else self.index.execute(
+                    'SELECT tbl, chunk FROM "_stub" WHERE after <= ? AND tbl = coalesce(?, tbl) '
+                    'ORDER BY path',
+                    (now, table),
+                ).fetchall()
+            )
         finally:
             self.index.execute('COMMIT')
         # A second name left on a chunk's file would keep its rows on disk (chunk._create):
@@ -2615,21 +2827,81 @@ class Site:
                 path = self.path / relative
                 chunks.setdefault(path.parent, []).append(path.name)
         seconds: dict[Path, list[Path]] = {}
-        for folder, names in chunks.items():
-            for hidden in second_names(folder, names):
+        for folder, files in chunks.items():
+            for hidden in second_names(folder, files):
                 seconds.setdefault(folder / hidden.name[1:].rsplit('.', 2)[0], []).append(hidden)
         removed = []
         for (relative,) in due:
             self._beat()
             path = self.path / relative
             self._chunks.discard(path)
-            for found in (*seconds.get(path, ()), path):
-                for suffix in ('', '-wal', '-shm'):
-                    Path(f'{found}{suffix}').unlink(missing_ok=True)
-            with immediate(self.index):
-                self.index.execute('DELETE FROM "_deferred" WHERE path = ?', (relative,))
+            with immediate(self.index):  # still queued: a chunk brought back takes its replica off
+                gone = self.index.execute('DELETE FROM "_deferred" WHERE path = ?', (relative,))
+                if gone.rowcount != 1:
+                    continue
+                for found in (*seconds.get(path, ()), path):
+                    for suffix in ('', '-wal', '-shm'):
+                        Path(f'{found}{suffix}').unlink(missing_ok=True)
             removed.append(path)
+        for owner, chunk in swaps:
+            self._beat()
+            if self._swap_stub(owner, as_uuid(chunk)):
+                removed.append(chunk_path(self.path, owner, as_uuid(chunk)))
         return removed
+
+    def _swap_stub(self, table: str, chunk_id: uuid.UUID) -> bool:
+        """Put an offloaded chunk's stub in the place of its file and a marker in its replica's,
+        and take it off the queue.
+
+        Under index.db's write lock, so nothing brings the chunk back, drops it or queues it
+        meanwhile. The file's WAL is emptied into it first: a connection that opened the file
+        before now, and reads it later, then finds every row in the file itself. A reader still
+        at work on it keeps the WAL from being emptied, and the chunk waits for the next pass.
+        """
+        path = chunk_path(self.path, table, chunk_id)
+        relative = f'{table}/{path.name}'
+        self._chunks.discard(path)
+        staged = path.with_name(f'.{path.name}.{uuid.uuid4().hex[:12]}{STAGED}')
+        swapped = True
+        try:
+            with immediate(self.index):
+                # Stubs are staged under this lock alone: one here is a dead process's.
+                for left in path.parent.glob(f'.{chunk_id}.*{STAGED}*'):
+                    left.unlink(missing_ok=True)
+                stub = stub_of(self.index, self.info(table), chunk_id, address_of_site(self) or {})
+                if stub is not None and not self._stubbed(path, stub):
+                    write_stub(staged, self.info(table), stub)
+                    swapped = not path.exists() or self._emptied(path)
+                    if swapped:
+                        for hidden in second_names(path.parent, [path.name]):
+                            hidden.unlink(missing_ok=True)
+                        replace_file(staged, path)
+                if swapped and stub is not None:
+                    replica = replica_path(self.path, table, chunk_id, stub.version)
+                    if not is_marker(replica):
+                        write_marker(replica, chunk_id)
+                if swapped:
+                    self.index.execute('DELETE FROM "_stub" WHERE path = ?', (relative,))
+        finally:
+            for suffix in ('', '-journal'):
+                Path(f'{staged}{suffix}').unlink(missing_ok=True)
+        return swapped and stub is not None
+
+    def _stubbed(self, path: Path, stub: Stub) -> bool:
+        """Whether the file under a chunk's name is this very stub."""
+        if not is_stub(path, busy_timeout=self.busy_timeout):
+            return False
+        with closing(sqlite3.connect(chunk_uri(path, 'ro'), uri=True)) as conn:
+            return read_stub(conn) == stub
+
+    def _emptied(self, path: Path) -> bool:
+        """Move a chunk file's WAL into the file; False where a reader still needs the WAL."""
+        with closing(connect(path, busy_timeout=0.1, wal=False)) as conn:
+            try:
+                busy, _, _ = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            except sqlite3.OperationalError:
+                return False
+            return not busy
 
     def check(self, table: str, *, repair: bool = False) -> CheckReport:
         """Verify sealed bounds, and report orphan files, chunks left dirty, and stale claims.
@@ -2696,7 +2968,8 @@ class Site:
         labels = [label for column in info.stats for label in bound_columns(column)]
         select = ', '.join(quote(label) for label in labels)
         rows = self.index.execute(
-            f'SELECT id, state, dirty, replica, {select} FROM {name} ORDER BY id'
+            f'SELECT id, state, dirty, replica, offloaded IS NOT NULL, {select} FROM {name} '
+            'ORDER BY id'
         ).fetchall()
         known_files = {f'{as_uuid(row[0])}.db' for row in rows}
         known_files |= {
@@ -2713,13 +2986,25 @@ class Site:
         for path in sorted(folder.iterdir()) if folder.exists() else []:
             if path.name.endswith(('-wal', '-shm', '-journal')) or creating(path):
                 continue  # a chunk being made: it appears under its own name when whole
+            if path.name.startswith('.') and path.name.endswith(STAGED):
+                if repair and self._stale(path):  # its maker died before it was in place
+                    path.unlink(missing_ok=True)
+                    report.removed.append(path)
+                continue
             if path.name in known_files or f'{table}/{path.name}' in deferred:
                 continue
             report.orphans.append(path)
         report.repaired.extend(sorted(repaired))
-        for chunk_bytes, state, dirty, _replica, *stored in rows:
+        waiting = {row[0] for row in self.index.execute('SELECT path FROM "_stub"')}
+        for chunk_bytes, state, dirty, replica, away, *stored in rows:
             chunk_id = as_uuid(chunk_bytes)
             broken = False
+            if away:  # its rows are in the target, which `verify` checks
+                marked = replica is not None and is_marker(
+                    replica_path(self.path, table, chunk_id, replica)
+                )
+                self._check_offloaded(table, chunk_id, marked, waiting, report, repair)
+                continue
             if dirty:
                 report.dirty.append(chunk_id)
             if state != 'sealed' or dirty:  # a live writer's bounds reach the row at release
@@ -2727,6 +3012,9 @@ class Site:
             path = chunk_path(self.path, table, chunk_id)
             if not path.exists():
                 report.missing.append(chunk_id)
+                continue
+            if is_stub(path, busy_timeout=self.busy_timeout):
+                report.stubs.append(chunk_id)
                 continue
             with closing(
                 sqlite3.connect(chunk_uri(path, 'ro'), uri=True, timeout=self.busy_timeout)
@@ -2757,6 +3045,49 @@ class Site:
                     report.repaired.append(chunk_id)
                 report.bad_bounds = [item for item in report.bad_bounds if item[0] != chunk_id]
         return report
+
+    def _check_offloaded(
+        self,
+        table: str,
+        chunk_id: uuid.UUID,
+        marked: bool,
+        waiting: set[str],
+        report: CheckReport,
+        repair: bool,
+    ) -> None:
+        """check() for one offloaded chunk: whether its stub and its marker are in place, or
+        wait for gc."""
+        report.offloaded += 1
+        path = chunk_path(self.path, table, chunk_id)
+        if is_stub(path, busy_timeout=self.busy_timeout) and marked:
+            return
+        if f'{table}/{path.name}' in waiting:
+            report.unswapped.append(chunk_id)
+        elif repair:
+            self._queue_stub(table, chunk_id, self.clock(), 0.0)
+            report.repaired.append(chunk_id)
+            report.unswapped.append(chunk_id)
+        else:
+            report.unstubbed.append(chunk_id)
+
+    def _queue_stub(self, table: str, chunk_id: uuid.UUID, now: datetime, grace: float) -> None:
+        """Queue an offloaded chunk's file for gc to replace by its stub once grace has passed."""
+        self.index.execute(
+            'INSERT OR REPLACE INTO "_stub" (path, tbl, chunk, after) VALUES (?, ?, ?, ?)',
+            (
+                f'{table}/{chunk_id}.db',
+                table,
+                chunk_id.bytes,
+                format_time(now + timedelta(seconds=grace)),
+            ),
+        )
+
+    def _stale(self, path: Path) -> bool:
+        """Whether a file staged for a chunk's name is an hour old: its maker is gone."""
+        try:
+            return time.time() - path.stat().st_mtime > 3600
+        except FileNotFoundError:
+            return False
 
     def _bound_problems(
         self, info: HyperInfo, actual: dict[str, Any], stored: list[Any]

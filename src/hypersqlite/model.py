@@ -22,9 +22,9 @@ time). To a type checker each marker is a descriptor: the class attribute is a t
 but a checker sees its value type on the class, so a column used in a query is marked (E13).
 
 Class keywords carry policy in CmdKit's string forms: `rotate='@hourly'` or `rotate='64M'`,
-`grace='60s'`, `columnar_after='2h'`, `id_tolerance='5m'`, `map_rotate='64M'` (the rotation of
-the maps the table keeps); `table='name'` overrides the table name (default: the class name, lower
-case).
+`grace='60s'`, `columnar_after='2h'`, `offload_after='90d'` or `'24 chunks'` (which chunks
+`offload` may take), `id_tolerance='5m'`, `map_rotate='64M'` (the rotation of the maps the table
+keeps); `table='name'` overrides the table name (default: the class name, lower case).
 """
 
 from __future__ import annotations
@@ -92,7 +92,9 @@ SQL_TYPES: dict[type, str] = {
     datetime: 'TEXT',
     bool: 'INTEGER',  # stored as 0 or 1, read back as False or True
 }
-POLICY_KEYWORDS = ('table', 'rotate', 'grace', 'columnar_after', 'id_tolerance', 'map_rotate')
+POLICY_KEYWORDS = (
+    'table', 'rotate', 'grace', 'columnar_after', 'offload_after', 'id_tolerance', 'map_rotate',
+)  # fmt: skip
 MAP_TYPES = (uuid.UUID, str, int, bytes)  # the types a Mapped column may hold
 
 
@@ -405,6 +407,7 @@ class _ModelMeta(msgspec.StructMeta):
         rotate: str | int | None = None,
         grace: str | None = None,
         columnar_after: str | None = None,
+        offload_after: str | None = None,
         id_tolerance: str | None = None,
         map_rotate: str | int | None = None,
         **struct: Unpack[_StructOptions],
@@ -439,6 +442,7 @@ class _ModelMeta(msgspec.StructMeta):
                 rotate=rotate,
                 grace=grace,
                 columnar_after=columnar_after,
+                offload_after=offload_after,
                 id_tolerance=id_tolerance,
                 map_rotate=map_rotate,
             ).items()

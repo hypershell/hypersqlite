@@ -29,9 +29,11 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
-from hypersqlite.chunk import chunk_uri, reads_only
+from hypersqlite.chunk import chunk_uri, inode, reads_only
+from hypersqlite.errors import OffloadError
 from hypersqlite.guard import ReadConnection, View, library, private, set_view
 from hypersqlite.ids import register_functions
+from hypersqlite.remote import RemoteRead
 
 __all__ = [
     'Fragment', 'StandIn', 'Executor', 'WORKERS', 'PARALLEL_ROWS', 'CONNECTIONS', 'WALK_ROWS',
@@ -65,6 +67,8 @@ class Fragment:
     walk: tuple[str, str, tuple[Any, ...]] | None = None
     # under a scope: the view of the table the connection carries, and its guard (guard.py)
     view: View | None = None
+    # offloaded chunks: their rows come from this read of the backup target, not from `path`
+    remote: RemoteRead | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,12 +88,13 @@ def _close_all(entries: OrderedDict[Any, sqlite3.Connection]) -> None:
 class _Readers:
     """One thread's read connections: closed when the thread's locals are collected."""
 
-    __slots__ = ('__weakref__', '_finalizer', 'entries')
+    __slots__ = ('__weakref__', '_finalizer', 'entries', 'files')
 
     def __init__(self) -> None:
         self.entries: OrderedDict[tuple[Path, Path | None, bool], sqlite3.Connection] = (
             OrderedDict()
         )
+        self.files: dict[tuple[Path, Path | None, bool], tuple[int, int] | None] = {}
         self._finalizer = weakref.finalize(self, _close_all, self.entries)
 
     def close(self) -> None:
@@ -142,18 +147,31 @@ class Executor:
         return self._connect(path, index, keep=True)[0]
 
     def _connect(
-        self, path: Path, index: Path | None, *, keep: bool, guarded: bool = False
+        self,
+        path: Path,
+        index: Path | None,
+        *,
+        keep: bool,
+        guarded: bool = False,
+        sealed: bool = False,
     ) -> tuple[sqlite3.Connection | None, bool]:
         """A held connection, or a new one: held when `keep` (the least recently used one past
         the bound closes), else transient (True: the caller closes it). `guarded`: one that
-        carries a scope's guard, never shared with a read under no scope."""
+        carries a scope's guard, never shared with a read under no scope. `sealed`: a held one
+        is used only while its file is still the one under the name, since a sealed chunk's is
+        replaced when it is offloaded, and again when it is brought back."""
         entries = self._entries()
+        files = self._local.readers.files
         key = (path, index, guarded)
         conn = entries.get(key)
+        file = inode(path) if sealed or conn is None else None
+        if conn is not None and sealed and files.get(key) != file:
+            entries.pop(key).close()
+            conn = None
         if conn is not None:
             entries.move_to_end(key)
             return conn, False
-        if not path.exists():
+        if file is None:
             return None, False
         conn = sqlite3.connect(
             chunk_uri(path, 'ro'),
@@ -175,17 +193,30 @@ class Executor:
             raise
         if not keep:
             return conn, True
-        entries[key] = conn
+        entries[key], files[key] = conn, file
         while len(entries) > self.connections:
-            entries.popitem(last=False)[1].close()
+            gone, old = entries.popitem(last=False)
+            files.pop(gone, None)
+            old.close()
         return conn, False
 
     def fetch(self, fragment: Fragment, *, keep: bool = True) -> list[Any]:
         """Run one fragment in the calling thread. `keep=False`: a connection not already held
         is opened for this fragment only, and the held ones are left as they are."""
+        if fragment.remote is not None:
+            rows = fragment.remote.rows()
+            with self._lock:
+                self.fragments_run += 1
+            return fragment.decode(rows) if fragment.decode is not None else rows
         view = fragment.view
         guarded = view is not None and view.guard
-        conn, transient = self._connect(fragment.path, fragment.index, keep=keep, guarded=guarded)
+        conn, transient = self._connect(
+            fragment.path,
+            fragment.index,
+            keep=keep,
+            guarded=guarded,
+            sealed=fragment.rows is not None,
+        )
         try:
             sql = fragment.sql
             if conn is not None and view is not None:
@@ -197,6 +228,14 @@ class Executor:
                 if past < WALK_ROWS:
                     sql = walked
             rows = [] if conn is None else conn.execute(sql, fragment.params).fetchall()
+        except sqlite3.OperationalError as error:
+            if 'is offloaded' not in str(error):
+                raise
+            raise OffloadError(  # its stub took the file's place since the plan
+                'the file of a chunk gave way to its stub while this query ran, its grace shorter '
+                'than the query: run it again. If it fails again, index.db is older than the '
+                'files (put back from a copy?): `db rebuild TABLE` sets it right'
+            ) from None
         finally:
             if transient and conn is not None:
                 conn.close()

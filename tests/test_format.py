@@ -18,7 +18,7 @@ from world import Host, Task, World, build
 from hypersqlite import FormatError, Store, __version__
 from hypersqlite import backup as backup_module
 from hypersqlite.backup import restore
-from hypersqlite.catalog import FORMAT, READS, raise_stamp, read_stamp
+from hypersqlite.catalog import FORMAT, KNOWN, READS, raise_stamp, read_stamp
 from hypersqlite.chunk import chunk_path
 
 
@@ -100,9 +100,9 @@ def test_a_newer_format_is_read_and_never_written(made: World) -> None:
     hosts = made.db.all(Host.where())
     key = rows[-1].id
     made.close()
-    set_stamp(site, FORMAT + 1, READS)
+    set_stamp(site, KNOWN + 1, READS)
     files = {p: p.read_bytes() for p in sorted((site / 'task').glob('*.db'))}
-    both = rf'store format {FORMAT + 1}\b.*writes store format {FORMAT}\b'
+    both = rf'store format {KNOWN + 1}\b.*writes store format {KNOWN}\b'
     with Store(site, Host, Task, clock=made.clock) as db:
         assert snapshot(db) == rows  # reads: every row
         assert db.all(Host.where()) == hosts
@@ -131,7 +131,7 @@ def test_a_newer_format_is_read_and_never_written(made: World) -> None:
         assert snapshot(db) == rows
         with pytest.raises(FormatError, match=both):
             db.insert(Task(owner='ada', status='queued'))
-    assert stamp_of(site) == (FORMAT + 1, READS, '9.9.9')
+    assert stamp_of(site) == (KNOWN + 1, READS, '9.9.9')
     assert {p: p.read_bytes() for p in sorted((site / 'task').glob('*.db'))} == files
     assert not (made.folder / 'target').exists()
 
@@ -139,14 +139,14 @@ def test_a_newer_format_is_read_and_never_written(made: World) -> None:
 def test_a_format_a_reader_must_know_is_not_opened(made: World) -> None:
     site = made.folder / 'site'
     made.close()
-    set_stamp(site, FORMAT + 1, FORMAT + 1)
+    set_stamp(site, KNOWN + 1, KNOWN + 1)
     before = (site / 'index.db').read_bytes()
     for exclusive in (False, True):
         with pytest.raises(FormatError) as raised:
             Store(site, Host, Task, clock=made.clock, exclusive=exclusive)
         message = str(raised.value)
-        assert f'store format {FORMAT + 1}' in message
-        assert f'knows store format {FORMAT} at most' in message
+        assert f'store format {KNOWN + 1}' in message
+        assert f'knows store format {KNOWN} at most' in message
         assert 'hypersqlite 9.9.9 or later' in message
     assert (site / 'index.db').read_bytes() == before
     assert not (site / '.held').exists()
@@ -168,11 +168,11 @@ def test_a_restore_of_a_newer_format_is_refused(
     def stamped(source: Path, target: Path, **options: object) -> None:
         original(source, target, **options)
         if target.name == 'index.db':
-            set_stamp(target.parent, FORMAT + 1, READS)
+            set_stamp(target.parent, KNOWN + 1, READS)
 
     monkeypatch.setattr(backup_module, 'copy_database', stamped)
     assert made.db.backup(tmp_path / 'target') is not None
-    with pytest.raises(FormatError, match=rf'store format {FORMAT + 1}\b'):
+    with pytest.raises(FormatError, match=rf'store format {KNOWN + 1}\b'):
         restore(tmp_path / 'target', tmp_path / 'restored')
     assert not (tmp_path / 'restored').exists()
 
@@ -200,10 +200,10 @@ def test_a_rebuild_refuses_a_chunk_of_a_newer_format(made: World) -> None:
     made.close()
     path = chunk_path(site, 'task', uuid.UUID(bytes=newest))
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:
-        conn.execute("UPDATE _meta SET value = ? WHERE key = 'format'", (FORMAT + 1,))
+        conn.execute("UPDATE _meta SET value = ? WHERE key = 'format'", (KNOWN + 1,))
     for name in ('index.db', 'index.db-wal', 'index.db-shm'):
         (site / name).unlink(missing_ok=True)
     with Store(site, clock=made.clock) as bare:
-        refused = rf'chunk of store format {FORMAT + 1}\b.*writes store format {FORMAT}\b'
+        refused = rf'chunk of store format {KNOWN + 1}\b.*writes store format {KNOWN}\b'
         with pytest.raises(FormatError, match=refused):
             bare.engine.rebuild_index('task')

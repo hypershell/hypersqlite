@@ -187,7 +187,7 @@ def _map_one(site: Site, m: MapInfo, limit: int | None = None) -> list[uuid.UUID
     name = quote(m.table)
     pending = site.index.execute(
         f'SELECT id, version, {quote(bound_columns(site.info(m.table).key)[1])} FROM {name} '
-        f'WHERE {unmarked_where(m.mark)} ORDER BY id LIMIT ?',
+        f'WHERE {unmarked_where(m.mark)} AND offloaded IS NULL ORDER BY id LIMIT ?',
         (-1 if limit is None else limit,),
     ).fetchall()
     if not pending:

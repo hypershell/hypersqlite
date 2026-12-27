@@ -25,6 +25,10 @@ never cut short. They are copied into temporary tables, the engine's own relatio
 every replica, a copy of every ordinary table) are dropped, DuckDB's file access is switched
 off and its configuration locked, so the SQL cannot reach a row around the scope by name or by
 file (E18, E19). An unscoped store keeps plain views, which read lazily.
+
+Where a relation keeps offloaded chunks, scoped or not, the SQL runs in a DuckDB that cannot
+reach the backup target: their rows are copied in, the target's keys are dropped, and access to
+files and the network is off (`DuckSession`).
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from hypersqlite.duck import DuckSession
 from hypersqlite.errors import ScopeError
 from hypersqlite.expr import Column, resolve
 from hypersqlite.model import info_of
+from hypersqlite.planner import veil
 from hypersqlite.predicate import And, Or, Pred, duckdb_filter
 from hypersqlite.query import Query
 
@@ -134,8 +139,18 @@ def run(store: Store, template: Template, into: type | None) -> list[Any]:
         else:
             union = Or(tuple(p for p in preds if p is not None))
         plans.append(site.plan(table, union, prune=not store.engine.test_mode))
+    if scoped:
+        for model, pred in sources:
+            veil(store, model, pred, force=True)
     threads = store.executor.workers
-    with DuckSession(site, plans, tables=ordinary, threads=threads) as session:
+    with DuckSession(
+        site,
+        plans,
+        tables=ordinary,
+        threads=threads,
+        runs='copies' if scoped else 'application',
+        named=not scoped,
+    ) as session:
         conn = session.connection
         wheres = []
         for model, pred in sources:
@@ -155,7 +170,7 @@ def run(store: Store, template: Template, into: type | None) -> list[Any]:
             total = 0
             for (model, _), where in zip(sources, wheres, strict=True):
                 table = quote(info_of(model).table)
-                found = conn.execute(f'SELECT count(*) FROM {table} WHERE {where}').fetchone()
+                found = session.execute(f'SELECT count(*) FROM {table} WHERE {where}').fetchone()
                 total += found[0] if found else 0
                 if total > limit:
                     raise ScopeError(
@@ -165,15 +180,14 @@ def run(store: Store, template: Template, into: type | None) -> list[Any]:
         kind = 'TEMP TABLE' if scoped else 'TEMP VIEW'
         for n, ((model, _), where) in enumerate(zip(sources, wheres, strict=True), start=1):
             table = quote(info_of(model).table)
-            conn.execute(f'CREATE {kind} _hsq_{n} AS SELECT * FROM {table} WHERE {where}')
+            session.execute(f'CREATE {kind} _hsq_{n} AS SELECT * FROM {table} WHERE {where}')
         if scoped:  # only the scoped copies remain: the engine's own relations hold every row
             for table_name in by_table:
                 conn.execute(f'DROP VIEW {quote(table_name)}')
             for table_name in ordinary:
                 conn.execute(f'DROP TABLE {quote(table_name)}')
-            conn.execute('SET enable_external_access = false')
-            conn.execute('SET lock_configuration = true')
-        cursor = conn.execute(sql, params or None)
+            session.shut()
+        cursor = session.execute(sql, params or None)
         rows = cursor.fetchall()
         names = [d[0] for d in cursor.description]
     if into is None:

@@ -35,11 +35,12 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
       # The library never installs a DuckDB extension itself. Installing the sqlite extension
-      # into a directory here lets the tests convert replicas through it, as well as by streaming.
-      - name: Install DuckDB's sqlite extension
+      # into a directory here lets the tests convert replicas through it, as well as by streaming;
+      # httpfs, beside it, reads offloaded chunks from the S3 server below.
+      - name: Install DuckDB's sqlite and httpfs extensions
         run: |
           directory="$RUNNER_TEMP/duckdb-extensions"
-          uv run python -c 'import sys, duckdb; duckdb.connect(config={"extension_directory": sys.argv[1]}).install_extension("sqlite")' "$directory"
+          uv run python -c 'import sys, duckdb; conn = duckdb.connect(config={"extension_directory": sys.argv[1]}); conn.install_extension("sqlite"); conn.install_extension("httpfs")' "$directory"
           echo "HYPERSQLITE_DUCKDB_EXTENSIONS=$directory" >> "$GITHUB_ENV"
       # On Linux the S3 tests run against a real S3-compatible server: Versity Gateway, one
       # pinned binary checked against its published checksum, serving a scratch directory on

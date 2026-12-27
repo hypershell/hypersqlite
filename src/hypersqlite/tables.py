@@ -40,16 +40,42 @@ from hypersqlite.duck import DuckSession
 from hypersqlite.errors import PlanMismatchError
 from hypersqlite.guard import ReadConnection, set_view, view_of
 from hypersqlite.ids import as_blob, as_uuid
+from hypersqlite.keep import Keep
 from hypersqlite.maps import MAP_PREFIX, report_name
+from hypersqlite.offload import (
+    OffloadReport,
+    RetargetReport,
+    offload,
+    restore_chunk,
+    retarget,
+)
 from hypersqlite.predicate import And, Atom, Col, Not, Or, Pred, row_sql
-from hypersqlite.site import CheckReport, DropReport, Site, _seconds
+from hypersqlite.site import (
+    CheckReport,
+    Credentials,
+    DropReport,
+    Site,
+    _seconds,
+    offloaded_error,
+)
 from hypersqlite.site import Plan as EnginePlan
 
 __all__ = ['Store', 'Table', 'Column', 'Columns', 'Plan', 'Chunk', 'Policy', 'describe', 'render']
 
 INDEX = 'index.db'
 LIBRARY_TABLES = frozenset(
-    {'_hyper', '_deferred', '_lease', '_claim', '_member', '_backup', '_map', '_format', '_setting'}
+    {
+        '_hyper',
+        '_deferred',
+        '_lease',
+        '_claim',
+        '_member',
+        '_backup',
+        '_map',
+        '_format',
+        '_setting',
+        '_stub',
+    }  # fmt: skip
 )
 _WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _DDL_ON_TABLE = {  # action -> position of the table name among the authorizer's arguments
@@ -126,6 +152,7 @@ class Policy:
     grace: float  # seconds a closing chunk waits before it is sealed
     columnar_after: float | None  # seconds; warm a chunk's replica once its newest row is this old
     id_tolerance: float  # seconds an inserted id may lie from now
+    offload_after: str | None = None  # which sealed chunks offload() may take (hypersqlite.keep)
 
 
 class Column(Col):
@@ -456,7 +483,10 @@ class Table:
         if not self.is_hyper:
             return None
         info = self.store.site.info(self.name)
-        return Policy(info.rotation, info.stats, info.grace, info.columnar_after, info.id_tolerance)
+        return Policy(
+            info.rotation, info.stats, info.grace, info.columnar_after, info.id_tolerance,
+            info.offload_after,
+        )  # fmt: skip
 
     # ------------------------------------------------------------ marking hyper
 
@@ -466,6 +496,7 @@ class Table:
         *,
         stats: Iterable[str] = (),
         columnar_after: Duration | None = None,
+        offload_after: Duration | None = None,
         id_tolerance: Duration = '5m',
         grace: Duration = '60s',
         maps: Mapping[str, Rotation | str | int] | None = None,
@@ -475,7 +506,9 @@ class Table:
         `rotation` is a size ('1G') or a schedule ('@daily'), never both. `stats` names the
         columns whose bounds sealed chunks record, so predicates on them prune; the key always
         has them. `columnar_after` builds a chunk's Parquet replica ahead of time once its
-        newest row is that old. `id_tolerance` is how far from now an inserted id may lie.
+        newest row is that old. `offload_after` lets `offload` move a sealed chunk to the backup
+        target once its newest row is that old, or with '24 chunks' all but the newest 24
+        (hypersqlite.offload). `id_tolerance` is how far from now an inserted id may lie.
         `maps` names columns, each with an index of its own, to keep a map for, with the map's
         rotation (hypersqlite.maps).
         """
@@ -485,6 +518,7 @@ class Table:
             stats=stats,
             grace=grace,
             columnar_after=columnar_after,
+            offload_after=offload_after,
             id_tolerance=id_tolerance,
             maps=maps,
         )
@@ -499,12 +533,16 @@ class Table:
         rotation: Rotation | str | None = None,
         columnar_after: Duration | None | bool = False,
         id_tolerance: Duration | None = None,
+        offload_after: Duration | None | bool = False,
     ) -> Policy:
-        """Change policies; each governs only what happens next. columnar_after=None: never."""
+        """Change policies; each governs only what happens next. columnar_after=None: never;
+        offload_after=None: no chunk may be offloaded."""
         if rotation is not None:
             self.store.site.set_rotation(self.name, rotation)
         if columnar_after is not False:
             self.store.site.set_columnar_after(self.name, columnar_after)  # type: ignore[arg-type]
+        if offload_after is not False:
+            self.store.site.set_offload_after(self.name, offload_after)  # type: ignore[arg-type]
         if id_tolerance is not None:
             self.store.site.set_id_tolerance(self.name, id_tolerance)
         policy = self.policy
@@ -676,7 +714,11 @@ class Table:
             return
         key = self.c[self.key]  # type: ignore[index]
         found: dict[uuid.UUID, list[bytes]] = {}
+        away = []
         for chunk in self.plan(key.between(as_uuid(wanted[0]), as_uuid(wanted[-1]))):
+            if chunk.ref.remote:
+                away.append(chunk.ref)
+                continue
             with chunk as conn:
                 for start in range(0, len(wanted), 500):
                     part = wanted[start : start + 500]
@@ -689,6 +731,9 @@ class Table:
                     if hits:
                         found.setdefault(chunk.id, []).extend(hit[0] for hit in hits)  # type: ignore[arg-type]
         if missing := set(wanted) - {hit for hits in found.values() for hit in hits}:
+            site = self.store.site
+            if held := site.remote.holding(site.info(self.name), away, sorted(missing)):
+                raise offloaded_error(self.name, held, 'its rows cannot be changed there')
             raise KeyError(
                 f'{len(missing)} ids not in {self.name!r}, such as {as_uuid(min(missing))}'
             )
@@ -757,8 +802,10 @@ class Table:
         states = dict(idx.execute(f'SELECT state, count(*) FROM {name} GROUP BY state'))
         rows, size, dirty, fresh = idx.execute(
             f'SELECT sum(rows), sum(bytes), sum(dirty > 0), '
-            f"sum(state = 'sealed' AND dirty = 0 AND replica = version) FROM {name}"
+            f"sum(state = 'sealed' AND dirty = 0 AND replica = version "
+            f'AND offloaded IS NULL) FROM {name}'
         ).fetchone()
+        away = idx.execute(f'SELECT count(*) FROM {name} WHERE offloaded IS NOT NULL').fetchone()[0]
         return {
             'table': self.name,
             'hyper': True,
@@ -771,6 +818,8 @@ class Table:
             'rows_recorded': rows or 0,
             'bytes_sealed': size or 0,
             'dirty_chunks': dirty or 0,
+            'offload_after': policy.offload_after,
+            'offloaded_chunks': away,
         }
 
     def __repr__(self) -> str:
@@ -796,6 +845,7 @@ class Store:
         busy_timeout: float = 30.0,
         extension_directory: str | os.PathLike[str] | None = None,
         exclusive: bool = False,
+        credentials: Credentials | None = None,
     ) -> None:
         self.path = Path(path)
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -811,6 +861,7 @@ class Store:
             busy_timeout=busy_timeout,
             extension_directory=extension_directory,
             exclusive=exclusive,
+            credentials=credentials,
         )
         try:
             self.index = self.site.connect_index()  # reads only, on a store of a newer format
@@ -852,6 +903,7 @@ class Store:
             if name not in self._tables:
                 table = Table(self, name)
                 table.columns  # noqa: B018 - raises KeyError for an unknown table
+                self.site.adopt(name)
                 self._tables[name] = table
             return self._tables[name]
 
@@ -965,6 +1017,33 @@ class Store:
         sealed chunks' Parquet replicas are left out."""
         return run_backup(self.site, target, replicas=replicas)
 
+    def offload(
+        self, target: Target | str | os.PathLike[str], table: str | None = None
+    ) -> OffloadReport | None:
+        """Offload the sealed chunks that `offload_after` lets go and the target is proven to hold
+        (hypersqlite.offload): from then on their rows are only there. None while a backup of
+        this site runs."""
+        return offload(self.site, target, table)
+
+    def restore_chunk(
+        self,
+        table: str,
+        chunk: uuid.UUID | bytes | str,
+        target: Target | str | os.PathLike[str] | None = None,
+    ) -> bool | None:
+        """Bring one offloaded chunk's file back. True once it is local; None while a backup of
+        this site runs. `target`: the target itself, to read it with keys other than the
+        store's own."""
+        return restore_chunk(self.site, table, chunk, target)
+
+    def retarget(
+        self, target: Target | str | os.PathLike[str], *, full: bool = False
+    ) -> RetargetReport | None:
+        """Record that the target that holds the offloaded chunks is now this one, once every
+        one's objects are listed there at their sizes, and with `full` read and checked too.
+        Copies nothing. None while a backup of this site runs."""
+        return retarget(self.site, target, full=full)
+
     def check(self, *, repair: bool = False) -> dict[str, CheckReport]:
         """check() for every hyper table, a map's under its table and column
         (`task (map of thing)`), as maintain() reports it."""
@@ -1005,4 +1084,10 @@ def describe(info: list[dict[str, Any]]) -> str:
             f'replicas; {item["rows_recorded"]} rows recorded in closed chunks; '
             f'{item["dirty_chunks"]} dirty'
         )
+        if item['offload_after'] is not None or item['offloaded_chunks']:
+            keep = item['offload_after']
+            lines[-1] += (
+                f'; {item["offloaded_chunks"]} offloaded (offload: '
+                f'{"never" if keep is None else Keep.parse(keep)})'
+            )
     return '\n'.join(lines)

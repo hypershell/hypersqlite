@@ -10,7 +10,7 @@ need none of it to use the library.
 site/
   index.db                       ordinary tables, the library's tables, one tracking table per hyper table
   task/                          one folder per hyper table
-    019b8d3a-3200-79ed-….db      a chunk (every chunk keeps its .db for life)
+    019b8d3a-3200-79ed-….db      a chunk (its .db is there for life: a stub once it is offloaded)
     019b8d3a-3200-79ed-….v3.pq   a replica of that chunk, built from version 3
   _map_task_job/                 the map of a Mapped column (task.job): a hyper table of the library's
   .tmp-019b…/                    a DuckDB session's private snapshots (removed when it closes)
@@ -24,12 +24,13 @@ The application's ordinary tables, plus:
 
 | Table | Holds |
 |---|---|
-| `_hyper` | One row per hyper table: key, rotation, stats columns, grace, `columnar_after`, `id_tolerance`, schema version, the recorded `CREATE TABLE` and `CREATE INDEX` statements, and when it was made hyper. |
+| `_hyper` | One row per hyper table: key, rotation, stats columns, grace, `columnar_after`, `offload_after`, `id_tolerance`, schema version, the recorded `CREATE TABLE` and `CREATE INDEX` statements, and when it was made hyper. |
 | `<table>` | The tracking table, named after the hyper table. One row per chunk (described below). A partial unique index allows exactly one `active` row. Other indexes find the live chunks, the dirty ones, and the chunks that can hold a key (E20). |
 | `_deferred` | Files to delete once their grace has passed: superseded replicas and dropped chunks. |
+| `_stub` | Offloaded chunks whose file is not yet replaced by its stub: the path, the table, the chunk, and the time after which `gc` does it. |
 | `_claim` | One row per write context holding a closing or sealed chunk: table, chunk, host, process id, start time. |
 | `_lease` | Named leases (`maintain`, and `backup` while a backup runs): owner and expiry, and on the `maintain` row the time the next pass is due (`due`) and what the last pass could not do (`error`). A lease given back keeps its row, with no owner and an expiry in 1970. |
-| `_backup` | Backup bookkeeping: `parent`, the name and manifest id of the backup this site made, or was restored from, last. |
+| `_backup` | Backup bookkeeping: `parent`, the name and manifest id of the backup this site made, or was restored from, last; and `offload`, the address of the target that holds the offloaded chunks, once there is one: a directory's path, or an endpoint, region, bucket, prefix, addressing and `ca_file`. Never a key. |
 | `_map` | One row per map: the map's table (`_map_{table}_{column}`), the table and column it maps, and the column of the table's tracking rows that holds the mark. |
 | `_map_{table}_{column}` | A map's tracking table: the map is a hyper table, registered in `_hyper` like any other. |
 | `_format` | The format stamp: one row (below). |
@@ -50,6 +51,11 @@ A tracking row has these columns:
   triggers keep it whenever key bounds are written. It never decreases in key-minimum order, so a
   key lookup searches one short stretch of an index on the key minimum, and newest N reads sealed
   chunks by `reach` descending and stops early. Both stay flat as chunks grow (E20).
+- `offloaded`: NULL, or for an offloaded chunk the record of where its rows are, as JSON: the
+  backup that vouched for it (`manifest`, its name, and `id`), the `version` its objects hold, and
+  the two objects, `object` (the chunk's file, compressed) and `replica` (its Parquet replica),
+  each with its key, its size in the target, and the sha256 and length of its content. A chunk
+  is offloaded exactly when this is not NULL ([below](#an-offloaded-chunk)).
 - For each `Mapped` column `c`, the mark `c_map`: the version of the chunk its pairs were written
   from, NULL until then. A partial index holds the sealed, clean chunks whose mark is not their
   version, so the pass finds them, and a read finds the chunks the map cannot vouch for, without
@@ -64,7 +70,16 @@ then, with the other library tables), and no mark column; neither is added to a 
 `_format` holds one row: `format`, the highest store format any writer of the store has used;
 `reads`, the lowest format a reader must know to read the store; `release`, the release of the
 library that last raised it; and `stamped`, when. A store with no row, as `0.1.0a1` and
-`0.1.0a2` leave it, is format 1. This release writes format 1.
+`0.1.0a2` leave it, is format 1.
+
+| Format | `reads` | What it adds |
+|---|---|---|
+| 1 | 1 | The layout of `0.1.0a1` and `0.1.0a2`, and of every store with no offloaded chunk. |
+| 2 | 2 | A sealed chunk may be offloaded: a stub under its name, its rows only in the target. |
+
+This release knows format 2, and gives a store format 1: the transaction that offloads its first
+chunk raises the stamp to 2, and nothing before it does. So a store that never offloads stays at
+format 1, and `0.1.0a2` uses it as before.
 
 - **At open,** a release whose format is higher than the stamp (or that finds none) raises it in
   the open's own write transaction, the one that creates any library table missing. Nothing
@@ -92,8 +107,9 @@ format refuses the restore.
 `0.1.0a1` and `0.1.0a2` read no stamp. They open, read and write a store this release has
 written as before, and leave its stamp as it is.
 
-This release adds `_lease.due`, `_lease.error` and `_setting` at open; none of them raises the
-format. `0.1.0a2` passes over all three: it reads no setting, and its lease replaces or deletes
+This release adds `_lease.due`, `_lease.error`, `_setting`, `_stub`, `_hyper.offload_after` and
+each tracking table's `offloaded` column at open; none of them raises the format. `0.1.0a2` passes
+over them all: it reads no setting, and its lease replaces or deletes
 the `maintain` row, so the due time and the last error go with it. The next insert under this
 release then finds a pass due: one early pass, no more.
 
@@ -131,6 +147,91 @@ died after the link, before it removed the hidden name, is a second name of the 
 holds its rows: `check(repair=True)` removes it, and `gc` removes it with the chunk's file. Each
 removes a hidden name only when it is the same file as the chunk's, so never while its maker may
 still be at work.
+
+## An offloaded chunk
+
+An offloaded chunk's rows are in one place, the backup target, in the two objects its tracking row
+records. Its file is replaced by a **stub**, a small SQLite file under the same name, so that a
+rebuild can find the chunk, and so that no release takes it for an empty one:
+
+- `_meta` holds what every chunk's does, with `state` = `offloaded` and `format` = 2, and `rows`,
+  `bytes`, `version`, the `offloaded` record and `target`, the target's address (never a key).
+- `_bounds` holds the chunk's recorded bounds.
+- Under the table's name is a view over a table that does not exist, whose name is the message:
+  any SQL on it fails with `no such table: main.chunk 019b8d3a-… is offloaded: …`.
+
+Its local replica is replaced too, by a **marker**: one line of text under the replica's name. It is
+there for `0.1.0a1` and `0.1.0a2`, which leave a chunk with no replica out of
+`duckdb(live=False)`, and raise on a file that is no Parquet.
+
+The chunk's row stays `sealed` and clean, with its rows, bounds, version, `replica` and marks, so
+plans prune it as before. From the first one, the tracking table has a trigger, `{table}_offloaded`, that
+refuses a claim on an offloaded chunk and a change to its version, whichever release asks.
+
+**A drop, step by step** (`offload`, under the `backup` lease, so not beside a backup):
+
+1. *The proof.* It reads the site's own last backup's manifest, and lists both objects at their
+   sizes. It downloads both, whole, and checks each against the manifest's sha256: a listing
+   does not show a damaged object. It checks that the first is this chunk's file, by its sha256 or
+   else row by row, and that the replica holds exactly the same rows. Then DuckDB reads the replica
+   in the target, as a query will. Nothing in the site is written, except a scratch folder
+   `.offload-*`, removed at the end, and by the next backup or offload if the process died.
+2. *The drop.* One `index.db` transaction: if the chunk is still sealed, clean and at the proven
+   version, and the lease still held, it sets `offloaded`, records the target's address, raises
+   the stamp, makes the trigger, and queues the chunk in `_stub` for the table's `grace` from
+   now. From its commit, reads go to the target and writes are refused.
+3. *The swap.* `gc`, once grace has passed, under `index.db`'s write lock: it moves the file's WAL
+   into the file, writes the stub under a hidden name (`.{chunk}.db.{random}.staged`), flushes
+   it, renames it over the file, renames the marker over the local replica, and takes the chunk
+   off `_stub`. A chunk a reader still holds open in WAL waits for the next pass.
+
+**What a process killed there leaves:**
+
+| Killed | State | What finishes it |
+|---|---|---|
+| in the proof | the chunk is local, as before | the next `offload` |
+| after the drop, before the swap | offloaded, its file still here; `check` counts it as waiting | the next `gc` |
+| in the swap, before the rename | the same, and perhaps a `.staged` file | the next `gc` |
+| after the rename, before the queue's row goes | offloaded, its stub in place, its local replica or the marker beside it | the next `gc` writes the marker if it is missing, and takes the row off |
+
+At every one of them the rows are in the target, and until the rename in the file here too.
+There is never a moment with no file under the chunk's name.
+
+**`restore_chunk`** runs under the same lease. If the chunk's file has not been replaced yet, one
+transaction makes it local again. Otherwise it downloads the chunk's file (not its replica) into
+`.offload-*`, checks it against the record's size and sha256 and the tracking row's count and
+bounds, and then, in one `index.db` transaction, clears `offloaded` and renames the file over the
+stub. The marker goes, and a replica is built again when one is due; a local replica that `gc` had
+not reached is kept. Killed before the commit, the chunk is offloaded still, with either its stub
+or its own file under its name. `check` lists one that lacks its stub or its marker and has no place
+in the queue, `check(repair=True)` queues it for `gc`, and calling
+`restore_chunk` again finishes it. The objects stay in the target.
+
+**`retarget`** changes the recorded address in one transaction, once every offloaded chunk's
+objects are listed at the new address at their recorded sizes and DuckDB has read one replica of
+each table there. That finds a missing or a cut-off object, not one damaged at its full size:
+with `full=True` it downloads every object and checks its sha256. It queues every stub in the same transaction, then rewrites them with the new
+address; one it did not reach, `gc` does. A read asks `index.db` for the address, never the stub.
+
+**If `index.db` is lost,** `rebuild_index` registers a stub as a sealed, offloaded chunk with
+the bounds, rows, version and record it carries, raises the stamp to 2, and records the newest
+stub's address. It asks nothing of the target. The marks of the table's maps are lost with
+`index.db`, so a read through a map always reads that chunk, until it is brought back and marked.
+
+**If `index.db` is put back from a copy older than a drop,** it records as local a chunk whose
+file is a stub. A read of that chunk raises, `check` lists it under `stubs`, and a backup is refused,
+since it would store the stub as the chunk. `rebuild_index` sets it right: it registers the chunk
+from its stub.
+
+**`0.1.0a1` and `0.1.0a2`** know no stub. On a store with an offloaded chunk, a read or a write
+that reaches it raises: `get`, a keyed read, an aggregate on either engine, `set`, a delete. So does
+the read of a table through the DuckDB hatch, with `live=False` as without. Their `check` raises
+too, with the chunk in its message, and says nothing of the chunks after it. Their `maintain`
+passes over the chunk, and their `drop_before` drops an offloaded chunk that is wholly older than
+the cutoff, and raises `IntegrityError` on one that straddles it. A read that
+prunes the chunk is right. A backup `0.1.0a2` makes of such a store holds the stub in the
+chunk's place: this release trusts nothing in it (its manifest has no `release`), and does not
+offload on its word. Every process on the store must run a release that knows format 2.
 
 ## A map
 
@@ -216,7 +317,8 @@ version and the registration.
    recorded as fresh.
 6. **Files are deleted only after grace.** Dropped chunks and superseded replicas go to
    `_deferred` with a time, and `gc` deletes them after that time, so a reader that planned just
-   before the change can finish.
+   before the change can finish. An offloaded chunk's file is replaced, never deleted, after the
+   same wait.
 7. **Keys in commit order, within `id_tolerance` of now.** A writer mints keys inside its write
    transaction on the active chunk, under the chunk's write lock, each above the newest of the
    chunk's newest key, its `floor` and its id. With rotation in two steps (invariant 1), a key
@@ -247,6 +349,11 @@ version and the registration.
     pairs once. A map folder whose name another table's folder could also have made (table `a`,
     column `b_c`; table `a_b`, column `c`) is left alone, since no file says whose it is: that
     table reads as without its map.
+12. **A chunk is dropped only when the target is proven to hold it.** Every step of the proof
+    ([above](#an-offloaded-chunk)) holds before the drop's transaction, which checks again that
+    the chunk has not been written since.
+13. **An offloaded chunk is never left out of an answer.** A plan that keeps one reads it from the
+    target or raises `OffloadError`; there is no result without it.
 
 ## Concurrency
 
@@ -267,6 +374,7 @@ version and the registration.
 - Automatic maintenance: an insert that finds a pass due takes the `maintain` lease and starts
   one. A pass records `due` on the lease row as it ends, and every process reads it before it
   tries for the lease, so at most one pass runs per interval, whatever the number of processes.
+  A pass offloads nothing: `offload` runs when it is called.
   It relies on SQLite's file locking, so a process that finds the store on a network filesystem
   starts no pass, and one maintainer runs there.
 
@@ -313,8 +421,9 @@ target/
   no file yet (no row has reached it) has no object.
 - **`manifest.json`** lists every object the backup needs: for each, its key, its size in the
   target, and the sha256 and length of its content (decompressed, for a `.zst`). It names the
-  index copy, each table's chunks with their state, version and objects, and its parent. A backup
-  exists once its manifest does.
+  index copy, each table's chunks with their state, version and objects, its parent, and the
+  `release` that made it. An offloaded chunk's entry has `offloaded`: true. A backup exists once
+  its manifest does.
 
 The rules a backup keeps:
 
@@ -339,6 +448,12 @@ The rules a backup keeps:
    before a backup began holds only files unregistered before that backup's index copy.
 6. **No transaction across the network.** A copy holds a read transaction on one file while it
    copies; nothing holds an `index.db` transaction while it talks to the target.
+7. **An offloaded chunk is named, never copied.** Its objects are in the target already, so a
+   backup names the two its record gives, and confirms them by listing like every other. A store
+   with offloaded chunks is therefore backed up only to the target that holds them; any other
+   is refused, since that backup would lack their rows. The parent of such a store must be a
+   backup whose manifest has a `release`: one without was made by `0.1.0a2`, which may have
+   stored a stub as a chunk.
 
 On an S3-compatible store each key lives under the target's prefix, and each object is one
 `PUT` (no multipart), so one object is at most 5 GiB. Every `PUT` carries the content's sha256
@@ -348,7 +463,10 @@ listing (`ListObjectsV2`) is what confirms each object at its size before the ma
 A restore downloads every object into a hidden folder inside the target folder and checks each
 one against the manifest before using it. Then it makes the site the engine's own:
 
-- It deletes every `_claim`, `_lease` and `_deferred` row, whatever host wrote it, so the first
+- An offloaded chunk stays offloaded: its two objects are confirmed in the target at their
+  sizes (not read: `verify(full=True)` does that), its stub and marker are written, and the site records the target it was restored from as the address.
+  With `bring_back=True` both are downloaded, and the chunk is local.
+- It deletes every `_claim`, `_lease`, `_deferred` and `_stub` row, whatever host wrote it, so the first
   insert finds a pass due. It keeps `_setting`.
 - Every chunk from `live/` gets `dirty = 0`. A sealed one gets its bounds recomputed from its
   rows, a new version, and no replica. An active or closing one whose file was sealed after the

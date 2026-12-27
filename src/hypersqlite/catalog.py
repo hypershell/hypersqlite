@@ -41,6 +41,8 @@ __all__ = [
     'SCHEMA_VERSION',
     'FORMAT',
     'READS',
+    'KNOWN',
+    'OFFLOADED',
     'Stamp',
     'read_stamp',
     'write_refusal',
@@ -52,12 +54,18 @@ SCHEMA_VERSION = 1
 STATES = ('active', 'closing', 'sealed')
 
 # The store's format (docs/layout.md, "The format stamp"). FORMAT is the format this release
-# writes and the highest it knows; READS is the lowest format a reader must know to read what
-# it writes. A store with no stamp, as 0.1.0a1 and 0.1.0a2 leave it, is format 1. A change
-# that an older release would read or write wrongly raises FORMAT; one it would also misread
-# raises READS with it. A change an older release passes over safely raises neither.
+# gives every store it writes; READS is the lowest format a reader must know to read that.
+# KNOWN is the highest format this release knows. A store with no stamp, as 0.1.0a1 and
+# 0.1.0a2 leave it, is format 1. A change that an older release would read or write wrongly
+# raises the format; one it would also misread raises `reads` with it. A change an older
+# release passes over safely raises neither.
 FORMAT = 1
 READS = 1
+# Format 2, `reads` 2: a sealed chunk may be offloaded, its rows only in a backup target and a
+# stub in its file's place. A store takes it with its first offloaded chunk, never before, so
+# a store that never offloads stays at format 1.
+OFFLOADED = 2
+KNOWN = OFFLOADED
 
 LIBRARY_TABLES = (
     """CREATE TABLE IF NOT EXISTS "_hyper" (
@@ -70,10 +78,19 @@ LIBRARY_TABLES = (
         id_tolerance REAL NOT NULL DEFAULT 300,
         schema_version INTEGER NOT NULL,
         ddl TEXT NOT NULL,
-        created TEXT NOT NULL)""",
+        created TEXT NOT NULL,
+        offload_after TEXT)""",
     """CREATE TABLE IF NOT EXISTS "_deferred" (
         path TEXT PRIMARY KEY,
         after TEXT NOT NULL)""",
+    # Offloaded chunks whose file is still the chunk: gc puts the stub in its place at `after`.
+    # They are never in `_deferred`, which an older release's gc would clear by deleting the
+    # file, and it takes a chunk with no file for an empty one.
+    """CREATE TABLE IF NOT EXISTS "_stub" (
+        path TEXT PRIMARY KEY,
+        tbl TEXT NOT NULL,
+        chunk BLOB NOT NULL,
+        after TEXT NOT NULL) STRICT""",
     # A lease, held while `expires` is ahead and given back by emptying `owner`. The row stays:
     # on `maintain`, `due` is when the next automatic pass may start and `error` what the last
     # pass could not do (NULL: nothing). Older releases replace or delete the row, which
@@ -99,7 +116,8 @@ LIBRARY_TABLES = (
         pid INTEGER NOT NULL,
         started TEXT NOT NULL)""",
     # Backup bookkeeping (hypersqlite.backup): 'parent', the backup this site made, or was
-    # restored from, last, by name and manifest id.
+    # restored from, last, by name and manifest id; 'offload', the address of the target that
+    # holds the offloaded chunks, once there is one.
     """CREATE TABLE IF NOT EXISTS "_backup" (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL) STRICT""",
@@ -259,22 +277,22 @@ def _release() -> str:
 
 def _refuse_open(path: Path | str, stamp: Stamp) -> None:
     """Raise if this release cannot read a store with this stamp."""
-    if stamp.reads > FORMAT:
+    if stamp.reads > KNOWN:
         raise FormatError(
             f'{path} is store format {stamp.format}, which a reader must know format '
             f'{stamp.reads} to read (stamped by hypersqlite {stamp.release}); hypersqlite '
-            f'{_release()} knows store format {FORMAT} at most, and so does not open it: '
+            f'{_release()} knows store format {KNOWN} at most, and so does not open it: '
             f'use hypersqlite {stamp.release} or later'
         )
 
 
 def write_refusal(path: Path | str, stamp: Stamp | None) -> str | None:
     """Why this release may not write a store with this stamp, or None if it may."""
-    if stamp is None or stamp.format <= FORMAT:
+    if stamp is None or stamp.format <= KNOWN:
         return None
     return (
         f'{path} is store format {stamp.format} (stamped by hypersqlite {stamp.release}); '
-        f'hypersqlite {_release()} writes store format {FORMAT}, and so only reads this '
+        f'hypersqlite {_release()} writes store format {KNOWN} at most, and so only reads this '
         f'store: write it with hypersqlite {stamp.release} or later'
     )
 
@@ -321,7 +339,7 @@ def open_index(path: Path, *, busy_timeout: float = 30.0, write: bool = True) ->
                 return conn
         with immediate(conn):
             stamp = read_stamp(conn)  # a newer release may have stamped it since the read
-            if stamp is not None and (stamp.reads > FORMAT or stamp.format > FORMAT):
+            if stamp is not None and (stamp.reads > KNOWN or stamp.format > KNOWN):
                 conn.execute('ROLLBACK')
                 _refuse_open(path, stamp)
                 if write:
@@ -330,6 +348,9 @@ def open_index(path: Path, *, busy_timeout: float = 30.0, write: bool = True) ->
             for statement in LIBRARY_TABLES:
                 conn.execute(statement)
             _add_columns(conn, '_lease', (('due', 'TEXT'), ('error', 'TEXT')))
+            _add_columns(conn, '_hyper', (('offload_after', 'TEXT'),))
+            for (table,) in conn.execute('SELECT name FROM "_hyper"').fetchall():
+                add_offloaded(conn, table)
             raise_stamp(conn, FORMAT, READS, _now())
     except BaseException:
         conn.close()
@@ -365,6 +386,28 @@ def _add_columns(conn: sqlite3.Connection, table: str, columns: Sequence[tuple[s
     for name, kind in columns:
         if name not in have:
             conn.execute(f'ALTER TABLE {quote(table)} ADD COLUMN {quote(name)} {kind}')
+
+
+def add_offloaded(conn: sqlite3.Connection, table: str) -> None:
+    """Give a tracking table made by an older release its `offloaded` column."""
+    _add_columns(conn, table, (('offloaded', 'TEXT'),))
+
+
+def guard_offloaded(conn: sqlite3.Connection, table: str) -> None:
+    """Refuse, in index.db itself, a claim on an offloaded chunk and a change to its version.
+
+    This library asks before it writes; an older release does not, and one with the chunk's
+    file still open would write into a file that has lost its name, and be told it worked.
+    Made with a table's first offloaded chunk (inside a transaction).
+    """
+    conn.execute(
+        f'CREATE TRIGGER IF NOT EXISTS {quote(table + "_offloaded")} '
+        f'BEFORE UPDATE OF dirty, version ON {quote(table)} '
+        'WHEN OLD.offloaded IS NOT NULL AND NEW.offloaded IS NOT NULL '
+        'AND (NEW.dirty > OLD.dirty OR NEW.version != OLD.version)\n'
+        "BEGIN\n    SELECT RAISE(ABORT, 'the chunk is offloaded: it takes no write until it is "
+        "restored (hypersqlite with offload, restore_chunk)');\nEND"
+    )
 
 
 def _now() -> str:
@@ -404,13 +447,14 @@ class HyperInfo:
     ddl: tuple[str, ...]  # CREATE TABLE first, then CREATE INDEX
     created: str
     types: dict[str, str]  # declared type of each stats column
+    offload_after: str | None = None  # which sealed chunks db.offload() takes (offload.Keep)
 
 
 def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
     """Read one hyper table's registration."""
     row = conn.execute(
         'SELECT name, key, rotation, stats, grace, columnar_after, schema_version, '
-        'ddl, created, id_tolerance FROM "_hyper" WHERE name = ?',
+        'ddl, created, id_tolerance, offload_after FROM "_hyper" WHERE name = ?',
         (name,),
     ).fetchone()
     if row is None:
@@ -429,6 +473,7 @@ def load_hyper(conn: sqlite3.Connection, name: str) -> HyperInfo:
         ddl=ddl,
         created=row[8],
         types=declared_types(ddl[0], stats),
+        offload_after=row[10],
     )
 
 
@@ -540,6 +585,7 @@ def tracking_ddl(name: str, key: str, stats: Sequence[str], types: dict[str, str
         'closing TEXT',
         'sealed TEXT',
         'replicated TEXT',
+        'offloaded TEXT',  # JSON: the objects that hold the chunk's rows, once they are only there
     ]
     for column in stats:
         low, high, nulls = bound_columns(column)
@@ -578,17 +624,18 @@ DIRTY_WHERE = 'WHERE dirty > 0'
 
 def registration(info: HyperInfo) -> str:
     """A hyper table's registration as JSON, kept in every chunk's _meta for rebuild_index."""
-    return json.dumps(
-        {
-            'name': info.name,
-            'key': info.key,
-            'rotation': str(info.rotation),
-            'stats': list(info.stats),
-            'grace': info.grace,
-            'columnar_after': info.columnar_after,
-            'id_tolerance': info.id_tolerance,
-            'schema_version': info.schema_version,
-            'ddl': list(info.ddl),
-            'created': info.created,
-        }
-    )
+    recorded = {
+        'name': info.name,
+        'key': info.key,
+        'rotation': str(info.rotation),
+        'stats': list(info.stats),
+        'grace': info.grace,
+        'columnar_after': info.columnar_after,
+        'id_tolerance': info.id_tolerance,
+        'schema_version': info.schema_version,
+        'ddl': list(info.ddl),
+        'created': info.created,
+    }
+    if info.offload_after is not None:
+        recorded['offload_after'] = info.offload_after
+    return json.dumps(recorded)

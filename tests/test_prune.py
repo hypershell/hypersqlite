@@ -75,6 +75,8 @@ def test_duckdb_filter_is_exact_or_refuses() -> None:
     assert render(Col('x') < 5) == '"x" < 5'
     assert render(Col('z') >= 2) == '"z" >= 2.0'
     assert render(Col('y') == "it's") == "\"y\" = 'it''s'"
+    assert render(Col('x') == True) == '"x" = 1'  # noqa: E712  # as SQLite binds it
+    assert render(Col('z') < float('inf')) == '"z" < \'inf\'::DOUBLE'
     assert render(Col('y').is_null()) == '"y" IS NULL'
     assert render(~(Col('x') == 5) | Col('y').isin(['a'])) == '("x" != 5 OR "y" IN (\'a\'))'
     for refused in (
@@ -82,7 +84,6 @@ def test_duckdb_filter_is_exact_or_refuses() -> None:
         Col('id') == str(key),  # text never equals a BLOB key
         Col('x') < 5.5,  # DuckDB would round large integers
         Col('x') == '5',  # SQLite affinity, not DuckDB casting
-        Col('x') == True,  # noqa: E712
         Col('z') == float('nan'),
         Col('a') == 1,
         Col('missing') == 1,

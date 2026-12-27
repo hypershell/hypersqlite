@@ -116,8 +116,8 @@ def test_an_empty_plan_is_an_empty_view(site: Site, three_states) -> None:
 
 @pytest.mark.parametrize(
     'pred',
-    [Col('y') == 5, Col('x') == 2.5, Col('x') == True, Col('w') == 1],  # noqa: E712
-    ids=['int-on-text', 'float-on-int', 'bool', 'undeclared'],
+    [Col('y') == 5, Col('x') == 2.5, Col('y') == True, Col('w') == 1],  # noqa: E712
+    ids=['int-on-text', 'float-on-int', 'bool-on-text', 'undeclared'],
 )
 def test_inexact_predicate_is_refused(site: Site, three_states, pred: Pred) -> None:
     plan = site.plan('events', pred, prune=False)

@@ -242,6 +242,26 @@ class S3:
         prefix = f', prefix={self.prefix!r}' if self.prefix else ''
         return f'S3({self.bucket!r}{prefix}, endpoint={self.endpoint!r})'
 
+    def address(self) -> dict[str, str | None]:
+        """Where this target is: what a store records of the target that holds its offloaded
+        chunks (hypersqlite.offload). Never a key."""
+        if '@' in urlsplit(self.endpoint).netloc:
+            raise ValueError('an endpoint with a user or password in it is not recorded')
+        if self._base:
+            raise ValueError(f'an endpoint with a path ({self._base}) is not read by DuckDB')
+        return {
+            'bucket': self.bucket,
+            'prefix': self.prefix,
+            'endpoint': self.endpoint,
+            'region': self.region,
+            'addressing': self.addressing,
+            'ca_file': None if self.ca_file is None else str(self.ca_file.resolve()),
+        }
+
+    def keys(self) -> tuple[str, str]:
+        """The keys it signs with, for the library's own DuckDB. Never written, never shown."""
+        return self.access_key, self._secret
+
     def __reduce__(self) -> tuple[object, ...]:
         raise TypeError('an S3 target holds a secret and is not pickled')
 

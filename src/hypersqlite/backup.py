@@ -23,10 +23,12 @@ again; the only index of a backup is its own manifest, and a backup exists once 
 does. A run copies index.db first, with SQLite's backup API, and that copy decides what the
 backup holds: each chunk it records sealed and clean, at version v, is stored once under
 `chunks/` if the chunk still says exactly that after its own copy, and every other chunk goes
-under the backup's `live/`. Chunks the parent backup (the one this site made, or was restored
-from, before) already holds at that version are named again and not copied. Restore downloads
-into a private folder, checks every object against the manifest, repairs what a running site
-leaves behind, checks every table, and only then moves the site into place, index.db last.
+under the backup's `live/`. A chunk whose rows are only in the target already
+(hypersqlite.offload) is named by its record and never copied, so such a store is backed up to
+that one target. Chunks the parent backup (the one this site made, or was restored from, before)
+already holds at that version are named again and not copied. Restore downloads into a private
+folder, checks every object against the manifest, repairs what a running site leaves behind,
+checks every table, and only then moves the site into place, index.db last.
 
 `Target` is all that backup and restore talk to: `Directory` and `S3` implement it, and an
 application may pass its own.
@@ -45,13 +47,22 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from compression import zstd
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from hypersqlite.catalog import HyperInfo, connect, immediate, load_hyper, open_index, quote
+from hypersqlite.catalog import (
+    OFFLOADED,
+    HyperInfo,
+    connect,
+    immediate,
+    load_hyper,
+    open_index,
+    quote,
+    read_stamp,
+)
 from hypersqlite.chunk import (
     chunk_path,
     chunk_uri,
@@ -66,8 +77,10 @@ from hypersqlite.chunk import (
 )
 from hypersqlite.errors import HyperError
 from hypersqlite.ids import format_time
+from hypersqlite.remote import Offloaded, address_of_site, describe
 from hypersqlite.s3 import S3
 from hypersqlite.site import BACKUP_LEASE, _bounds_update
+from hypersqlite.stub import is_stub, stub_of, write_marker, write_stub
 
 if TYPE_CHECKING:
     from hypersqlite.site import Site
@@ -207,6 +220,23 @@ def as_target(target: Target | str | os.PathLike[str]) -> Target:
     return target
 
 
+def address_of(target: Target) -> dict[str, Any] | None:
+    """A target's address, as index.db records it for offloaded chunks: where it is, and never a
+    key. None for a target of the application's own, which DuckDB has no way to read."""
+    if isinstance(target, Directory):
+        return {'kind': 'directory', 'path': str(target.path.resolve())}
+    if isinstance(target, S3):
+        return {'kind': 's3', **target.address()}
+    return None
+
+
+def same_place(one: dict[str, Any] | None, other: dict[str, Any] | None) -> bool:
+    """Whether two addresses are one place (the file that checks its certificate aside)."""
+    if one is None or other is None:
+        return False
+    return {**one, 'ca_file': None} == {**other, 'ca_file': None}
+
+
 # ---------------------------------------------------------------- files
 
 
@@ -302,9 +332,11 @@ class _Chunk:
     shared: bool = False  # under chunks/: sealed, clean, and unchanged by its own copy
     object: _Object | None = None  # None: the chunk had no file yet (an empty live chunk)
     replica: _Object | None = None
+    offloaded: Offloaded | None = None  # its rows are only in the target, under these objects
 
     def entry(self) -> dict[str, Any]:
         return {
+            **({'offloaded': True} if self.offloaded is not None else {}),
             'id': str(self.id),
             'state': self.state,
             'version': self.version,
@@ -381,6 +413,7 @@ class BackupReport:
     uploaded: int = 0  # objects put
     live: int = 0  # chunks under this backup's live/
     replicas: int = 0
+    offloaded: int = 0  # of the shared, chunks whose rows are only in the target
     written: int = 0  # bytes put
     index_bytes: int = 0  # bytes put for this backup's index.db copy
     requests: int = 0  # calls to the target; for S3, HTTP requests
@@ -426,6 +459,7 @@ class RestoreReport:
     chunks: int = 0
     live: int = 0
     replicas: int = 0
+    offloaded: int = 0  # chunks left in the target, their stubs written
     bytes: int = 0  # bytes downloaded
     seconds: float = 0.0
 
@@ -498,10 +532,16 @@ def _tracking(index: sqlite3.Connection) -> dict[str, list[_Chunk]]:
     found: dict[str, list[_Chunk]] = {}
     for (table,) in index.execute('SELECT name FROM "_hyper" ORDER BY name').fetchall():
         rows = index.execute(
-            f'SELECT id, state, dirty, version, replica FROM {quote(table)} ORDER BY id'
+            f'SELECT id, state, dirty, version, replica, offloaded FROM {quote(table)} ORDER BY id'
         ).fetchall()
         found[table] = [
-            _Chunk(table, uuid.UUID(bytes=row[0]), row[1], row[2], row[3], row[4]) for row in rows
+            _Chunk(
+                table,
+                uuid.UUID(bytes=row[0]),
+                *row[1:5],
+                offloaded=None if row[5] is None else Offloaded.parse(row[5]),
+            )
+            for row in rows
         ]
     return found
 
@@ -537,7 +577,9 @@ class _Run:
         """The parent's name, its chunks by (table, chunk, version), and its record here.
 
         A parent whose manifest is gone, or is not the one recorded (another site's backup by
-        the same name), is no parent: the run then copies every chunk, and is still right.
+        the same name), is no parent: the run then copies every chunk, and is still right. Nor
+        does one made of a store with offloaded chunks by a release that does not know them
+        vouch for its chunks: it may have stored a stub under a chunk's name.
         """
         recorded = _parent(self.site)
         if recorded is None:
@@ -548,6 +590,9 @@ class _Run:
             return None, {}, None
         if manifest.get('id') != recorded['id']:
             return None, {}, None
+        stamp = read_stamp(self.site.index)
+        if stamp is not None and stamp.format >= OFFLOADED and 'release' not in manifest:
+            return recorded['name'], {}, recorded
         chunks = {
             (table, chunk['id'], chunk['version']): chunk
             for table, entries in manifest['tables'].items()
@@ -612,8 +657,9 @@ class _Run:
 
     def run(self) -> BackupReport:
         started = time.monotonic()
-        for left in self.site.path.glob('.backup-*'):  # a run that died; this run holds the lease
-            shutil.rmtree(left, ignore_errors=True)
+        for kind in ('.backup-*', '.offload-*'):  # a run that died; this run holds the lease
+            for left in self.site.path.glob(kind):
+                shutil.rmtree(left, ignore_errors=True)
         self.staging.mkdir()
         try:
             return self._run(started)
@@ -633,6 +679,7 @@ class _Run:
         copied_at = time.monotonic()
         with closing(sqlite3.connect(chunk_uri(index_copy, 'ro'), uri=True)) as conn:
             tables = _tracking(conn)
+        self.same_target(tables)
         live: list[tuple[_Chunk, Path | None]] = []
 
         # 2. Every chunk the copy records live or dirty, straight away (the restore gap).
@@ -654,6 +701,15 @@ class _Run:
             for chunk in chunks:
                 if chunk.state != 'sealed' or chunk.dirty:
                     continue
+                if chunk.offloaded is not None:  # confirmed below, by listing, as the rest are
+                    chunk.shared = True
+                    chunk.object = _Object.of(chunk.offloaded.object)
+                    chunk.replica = _Object.of(chunk.offloaded.replica)
+                    report.shared += 1
+                    report.reused += 1
+                    report.replicas += 1
+                    report.offloaded += 1
+                    continue
                 self.renew()
                 known = parent_chunks.get((chunk.table, str(chunk.id), chunk.version))
                 if known is not None and self.held(known['object']):
@@ -664,6 +720,7 @@ class _Run:
                     copy = self.staging / f'{chunk.table}.{chunk.id}.db'
                     path = chunk_path(site.path, chunk.table, chunk.id)
                     copy_database(path, copy, busy_timeout=site.busy_timeout)
+                    _refuse_stub(chunk, copy)
                     try:
                         now = site._chunk_row(chunk.table, chunk.id)
                     except KeyError:  # unregistered since the index copy: keep it as copied
@@ -706,6 +763,7 @@ class _Run:
         # 5. Every object confirmed in the target at its size, then the manifest, last.
         manifest = {
             'format': FORMAT,
+            'release': _release(),
             'id': str(uuid.uuid4()),
             'name': name,
             'started': begun.astimezone(UTC).isoformat(),
@@ -731,6 +789,21 @@ class _Run:
         report.seconds = time.monotonic() - started
         return report
 
+    def same_target(self, tables: dict[str, list[_Chunk]]) -> None:
+        """Refuse a backup that could not name every row: one to another target than the one
+        that holds the store's offloaded chunks."""
+        away = sum(1 for chunks in tables.values() for c in chunks if c.offloaded is not None)
+        if not away:
+            return
+        recorded = address_of_site(self.site)
+        if not same_place(recorded, address_of(self.target.target)):
+            raise BackupError(
+                f'{away} chunks of this store have their rows only in '
+                f'{describe(recorded) if recorded else "a target it does not record"}: a backup '
+                f'to {self.target.target!r} would not hold them. Back up there, bring them back '
+                'first (restore_chunk), or, if that target was moved, record where (retarget)'
+            )
+
     def copy_live(self, chunk: _Chunk) -> Path | None:
         """Copy a live or dirty chunk now; None if it has no file yet (an empty chunk)."""
         path = chunk_path(self.site.path, chunk.table, chunk.id)
@@ -742,6 +815,7 @@ class _Run:
                 raise
             _remove_database(copy)
             return None
+        _refuse_stub(chunk, copy)
         return copy
 
     def confirm(self, manifest: dict[str, Any]) -> None:
@@ -764,21 +838,11 @@ def run_backup(
 ) -> BackupReport | None:
     """One backup of a site to a target, under the site's backup lease (None: another holds it)."""
     counted = _Counting(as_target(target))
-    where = site.path.resolve()
-    with _running_lock:  # the lease is this site object's; two threads would share it
-        if where in _running:
+    with alone(site) as beat:
+        if beat is None:
             return None
-        _running.add(where)
-    try:
-        with site.lease(LEASE, ttl=LEASE_TTL) as held:
-            if not held:
-                return None
-            with _Heartbeat(site) as beat:
-                before = getattr(counted.target, 'requests', None)
-                report = _Run(site, counted, replicas=replicas, beat=beat).run()
-    finally:
-        with _running_lock:
-            _running.discard(where)
+        before = getattr(counted.target, 'requests', None)
+        report = _Run(site, counted, replicas=replicas, beat=beat).run()
     if isinstance(before, int):  # a target that counts its own requests (S3: list pages)
         report.requests = counted.target.requests - before  # type: ignore[attr-defined]
     return report
@@ -786,6 +850,47 @@ def run_backup(
 
 _running: set[Path] = set()
 _running_lock = threading.Lock()
+
+
+@contextmanager
+def alone(site: Site) -> Iterator[_Heartbeat | None]:
+    """The site's backup lease, held and renewed for the body, or None if another holds it: for
+    a backup, and for every call that must not run beside one."""
+    where = site.path.resolve()
+    with _running_lock:  # the lease is this site object's; two threads would share it
+        mine = where not in _running
+        if mine:
+            _running.add(where)
+    if not mine:
+        yield None
+        return
+    try:
+        with site.lease(LEASE, ttl=LEASE_TTL) as held:
+            if not held:
+                yield None
+                return
+            with _Heartbeat(site) as beat:
+                yield beat
+    finally:
+        with _running_lock:
+            _running.discard(where)
+
+
+def _refuse_stub(chunk: _Chunk, copy: Path) -> None:
+    """A stub where index.db records a chunk's own file: it holds none of the chunk's rows."""
+    if is_stub(copy):
+        raise BackupError(
+            f'index.db records chunk {chunk.id} of {chunk.table!r} as local, and its file is a '
+            'stub: its rows are in the backup target it was offloaded to, and this backup would '
+            'not hold them. index.db is older than the files here (put back from a copy?): run '
+            f'rebuild_index({chunk.table!r}), or `db rebuild {chunk.table}`, first'
+        )
+
+
+def _release() -> str:
+    from hypersqlite import __version__
+
+    return __version__
 
 
 class _Heartbeat:
@@ -976,6 +1081,8 @@ def restore(
     target: Target | str | os.PathLike[str],
     path: str | os.PathLike[str],
     name: str | None = None,
+    *,
+    bring_back: bool = False,
 ) -> RestoreReport:
     """Restore a backup (default: the newest) into `path`, which must hold no site.
 
@@ -985,6 +1092,11 @@ def restore(
     replica; each replica column agreeing with the files restored. Every table is checked.
     Only then do the table folders move into place, and index.db last: until it appears
     there is no site at `path`.
+
+    A chunk the backup holds as offloaded stays so: its objects are confirmed in the target at
+    their sizes, its stub is written, and the restored site records this target's address for
+    it. With `bring_back` it is downloaded as every other is, and the site needs the target no
+    more. A target of the application's own, which DuckDB cannot read, needs `bring_back`.
     """
     from hypersqlite.site import Site
 
@@ -1008,8 +1120,8 @@ def restore(
     try:
         manifest = _read_manifest(target, name, staging)
         report = RestoreReport(name, site_path)
-        report.bytes = _download(target, manifest, staging, report)
-        _repair(staging, manifest)
+        report.bytes, away = _download(target, manifest, staging, report, bring_back)
+        _repair(staging, manifest, address_of(target), away)
         with Site.open(staging, create=False) as site:
             for table in site.hyper_tables():
                 found = site.check(table)
@@ -1047,10 +1159,30 @@ def restore(
     return report
 
 
+def _records(index: Path) -> dict[tuple[str, str], Offloaded]:
+    """The offloaded chunks an index copy records, by table and chunk id."""
+    found: dict[tuple[str, str], Offloaded] = {}
+    with closing(sqlite3.connect(chunk_uri(index, 'ro'), uri=True)) as conn:
+        for (table,) in conn.execute('SELECT name FROM "_hyper"').fetchall():
+            columns = {row[1] for row in conn.execute(f'PRAGMA table_info({quote(table)})')}
+            if 'offloaded' not in columns:  # a backup an older release made
+                continue
+            for chunk, record in conn.execute(
+                f'SELECT id, offloaded FROM {quote(table)} WHERE offloaded IS NOT NULL'
+            ):
+                found[table, str(uuid.UUID(bytes=chunk))] = Offloaded.parse(record)
+    return found
+
+
 def _download(
-    target: Target, manifest: dict[str, Any], staging: Path, report: RestoreReport
-) -> int:
-    """Every object, into the staging folder, each checked against the manifest."""
+    target: Target,
+    manifest: dict[str, Any],
+    staging: Path,
+    report: RestoreReport,
+    bring_back: bool,
+) -> tuple[int, set[tuple[str, str]]]:
+    """Every object, into the staging folder, each checked against the manifest; and the chunks
+    left in the target, as (table, id), their objects confirmed there."""
     got = staging / '.object'
     total = 0
 
@@ -1071,28 +1203,62 @@ def _download(
             raise BackupError(f'{item.key} does not match its checksum in the manifest')
 
     fetch(_Object.of(manifest['index']), staging / INDEX)
+    records = _records(staging / INDEX)
+    if records and not bring_back and address_of(target) is None:
+        raise BackupError(
+            f'the backup holds {len(records)} offloaded chunks, and DuckDB cannot read '
+            f'{type(target).__name__}: restore with bring_back=True, which downloads them'
+        )
+    away: set[tuple[str, str]] = set()
     for table, chunks in manifest['tables'].items():
         folder = staging / table
         folder.mkdir()
         for chunk in chunks:
             report.chunks += 1
             report.live += not chunk['shared']
+            record = records.get((table, chunk['id']))
+            if record is not None and not bring_back:
+                for item in (_Object.of(record.object), _Object.of(record.replica)):
+                    if (found := target.head(item.key)) != item.size:
+                        raise BackupError(
+                            f'{item.key} holds the rows of an offloaded chunk, and is not in the '
+                            f'target at {item.size} bytes (found {found})'
+                        )
+                away.add((table, chunk['id']))
+                report.offloaded += 1
+                continue
+            if record is not None:  # the record's objects, whatever release made this backup
+                fetch(_Object.of(record.object), folder / f'{chunk["id"]}.db')
+                fetch(_Object.of(record.replica), folder / f'{chunk["id"]}.v{record.version}.pq')
+                report.replicas += 1
+                continue
             if chunk['object'] is not None:
                 fetch(_Object.of(chunk['object']), folder / f'{chunk["id"]}.db')
             if chunk['replica'] is not None:
                 into = folder / f'{chunk["id"]}.v{chunk["version"]}.pq'
                 fetch(_Object.of(chunk['replica']), into)
                 report.replicas += 1
-    return total
+    return total, away
 
 
-def _repair(staging: Path, manifest: dict[str, Any]) -> None:
+def _repair(
+    staging: Path,
+    manifest: dict[str, Any],
+    address: dict[str, Any] | None,
+    away: set[tuple[str, str]],
+) -> None:
     """Make a downloaded site the engine's own, with no past owners (in the staging folder)."""
     index = open_index(staging / INDEX)
     try:
         with immediate(index):
-            for table in ('_claim', '_lease', '_deferred'):
+            for table in ('_claim', '_lease', '_deferred', '_stub'):
                 index.execute(f'DELETE FROM {quote(table)}')
+            index.execute('DELETE FROM "_backup" WHERE key = \'offload\'')
+            if away:  # this target holds them, whatever the backed-up site called it
+                index.execute(
+                    'INSERT INTO "_backup" (key, value) VALUES (\'offload\', ?)',
+                    (json.dumps(address, sort_keys=True),),
+                )
         hyper = [row[0] for row in index.execute('SELECT name FROM "_hyper" ORDER BY name')]
         if sorted(hyper) != sorted(manifest['tables']):
             raise BackupError('the manifest and its index copy name different hyper tables')
@@ -1108,10 +1274,35 @@ def _repair(staging: Path, manifest: dict[str, Any]) -> None:
                 chunk_id = uuid.UUID(bytes=chunk_bytes)
                 entry = entries[str(chunk_id)]
                 path = chunk_path(staging, table, chunk_id)
+                if (table, str(chunk_id)) in away:
+                    assert address is not None
+                    stub = stub_of(index, info, chunk_id, address)
+                    assert stub is not None
+                    write_stub(path, info, stub)
+                    write_marker(replica_path(staging, table, chunk_id, version), chunk_id)
+                    index.execute(
+                        f'UPDATE {quote(table)} SET replica = version WHERE id = ?', (chunk_bytes,)
+                    )
+                    continue
+                if _bring_back(index, table, chunk_id):
+                    entry = {**entry, 'shared': True, 'replica': True}
                 _repair_chunk(index, info, chunk_id, state, version, entry, path)
         _set_parent(index, manifest['name'], manifest['id'])
     finally:
         index.close()
+
+
+def _bring_back(index: sqlite3.Connection, table: str, chunk_id: uuid.UUID) -> bool:
+    """Record a chunk whose file was downloaded as local; whether it had been offloaded."""
+    with immediate(index):
+        return (
+            index.execute(
+                f'UPDATE {quote(table)} SET offloaded = NULL '
+                'WHERE id = ? AND offloaded IS NOT NULL',
+                (chunk_id.bytes,),
+            ).rowcount
+            == 1
+        )
 
 
 def _repair_chunk(

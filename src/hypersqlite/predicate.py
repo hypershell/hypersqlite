@@ -463,8 +463,8 @@ EXACT_FLOAT_INT = 1 << 53
 
 def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: bool) -> Any:
     """A value DuckDB compares on a Parquet column exactly as SQLite does, or _UNSAFE."""
-    if isinstance(value, bool):
-        return _UNSAFE  # SQLite binds 1/0, DuckDB a BOOLEAN
+    if isinstance(value, bool):  # SQLite binds 1 or 0, and so is it written here
+        value = int(value)
     if is_key:  # UUID in Parquet: 16-byte values compare as unsigned bytes (E3)
         if isinstance(value, uuid.UUID):
             return value
@@ -474,8 +474,8 @@ def _parquet_value(value: Any, declared: str | None, is_key: bool, collated: boo
     match declared:
         case 'INT' | 'INTEGER' if isinstance(value, int):
             return value
-        case 'REAL' if isinstance(value, float) and math.isfinite(value):
-            return value  # inf would print as a bare word DuckDB reads as a column
+        case 'REAL' if isinstance(value, float) and not math.isnan(value):
+            return value  # NaN binds as NULL in SQLite, and is a value in DuckDB
         case 'REAL' if isinstance(value, int) and abs(value) <= EXACT_FLOAT_INT:
             return float(value)
         case 'TEXT' if isinstance(value, str) and not collated:
@@ -495,6 +495,8 @@ def _duck_literal(value: Any) -> str:
         return f"'{value}'::UUID"
     if isinstance(value, bytes):
         return f"from_hex('{value.hex()}')"
+    if isinstance(value, float) and math.isinf(value):
+        return f"'{value}'::DOUBLE"  # bare, it reads as a column's name
     if isinstance(value, int | float):
         return repr(value)
     return "'" + str(value).replace("'", "''") + "'"
@@ -507,7 +509,7 @@ def duckdb_filter(
 
     Literals are inlined, so the filter can go into a view. Every value must be one DuckDB
     compares exactly as SQLite would on that column (`types`: declared type by column): same
-    storage class, no collation, no booleans. Anything else raises NotExactError rather than
+    storage class, no collation. Anything else raises NotExactError rather than
     widening or narrowing the result, so a view built on it holds exactly the plan's rows.
     """
     if pred is None:

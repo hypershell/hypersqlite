@@ -175,8 +175,9 @@ How a session is built:
 4. **The view carries the plan's predicate**, written in DuckDB SQL, so it holds exactly the plan's
    rows. A predicate DuckDB would not evaluate exactly as SQLite does is refused with
    `NotExactError` before anything is built. This happens, for example, when you compare a TEXT
-   column with a number, an INTEGER column with a fraction, or use a bool. Such a predicate still
-   works in `plan.query`.
+   column with a number, or an INTEGER column with a fraction. Such a predicate still works in
+   `plan.query`, except on [offloaded](guide.md#offload-old-chunks-only-in-the-backup-target)
+   chunks, which DuckDB alone reads.
 
 `live=False` builds nothing. Existing replicas are used as they are, stale ones included, and
 chunks without one are left out. Use it for dashboards that can lag. `duck.explain()` says, chunk
@@ -241,7 +242,8 @@ time (its end plus the interval), gives the lease back and exits.
   wrong row meanwhile.
 - A pass never raises into an insert. What it could not do is on the lease row's `error`, which
   `store.auto_maintain()` and `db auto` show, and on the `hypersqlite.maintain` logger.
-- A pass started by an insert stays local: it never makes a backup or touches the network.
+- A pass started by an insert stays local: it never makes a backup, offloads a chunk or touches
+  the network.
 
 **Turning it off.** `store.set_auto_maintain(False)`, or `db auto off`, turns it off for every
 process that opens the store. Then `db maintain` from cron or a Kubernetes CronJob, or
@@ -274,13 +276,16 @@ $ pipeline db backup                        # one backup to backup.target
 The site directory is the application's `database.path` setting, by default `db` in the program's
 lib directory. `db backup`, `db backups`, `db verify`, `db restore` and `db probe` back the site up
 to `backup.target` and restore it from there ([guide](guide.md#backup-and-restore),
-[layout](layout.md#a-backup-target)).
+[layout](layout.md#a-backup-target)). `db offload`, `db restore-chunk` and `db retarget` leave old
+chunks only in that target and bring them back
+([guide](guide.md#offload-old-chunks-only-in-the-backup-target)).
 
 ### Retention
 
 `table.drop_before(when)` removes every row whose id is older than `when`. Sealed chunks wholly
 before it are unregistered in one transaction, and their files are deleted after grace. Rows are
-deleted from the chunks that straddle the cutoff.
+deleted from the chunks that straddle the cutoff. An offloaded chunk wholly before it is
+unregistered too, and its objects stay in the target; one that straddles it is kept whole.
 
 ### Checking and repair
 

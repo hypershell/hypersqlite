@@ -37,6 +37,7 @@ their values the same way. A `bool` is stored as INTEGER 0 or 1 and read back as
 | `rotate='@hourly'` or `rotate='64M'` | a schedule or a size (required on a `Hyper`) |
 | `grace='60s'` | how long a closing chunk waits before it seals |
 | `columnar_after='2h'` | build a Parquet replica once a chunk's newest row is this old |
+| `offload_after='90d'` or `'24 chunks'` | which sealed chunks `db.offload` may leave only in the backup target: those whose newest row is this old, or all but the newest 24. Needs `columnar_after`, and an age must be longer than it |
 | `id_tolerance='5m'` | how far from now an id given to the engine's `table.insert` or `table.batch()` may lie; the typed `insert` always mints a hyper row's id |
 | `map_rotate='64M'` | the rotation of the maps of the model's `Mapped` columns (a `Hyper` only; default `64M`) |
 
@@ -176,6 +177,9 @@ Store(
     test_mode=None,
     maps=True,
     exclusive=False,
+    credentials=None,
+    max_remote_chunks=None,
+    extension_directory=None,
 )
 ```
 
@@ -200,7 +204,12 @@ keeps: the same rows, in the same order. `db.maps` is the same switch on an open
 that opens it, either way, gets a `HyperError` at once that names the holder, and one that holds
 it refuses to open a store another process has open. Threads, the awaitable store,
 maintenance, replicas and backups work as before. A process opens a store in one mode only
-([guide](guide.md#a-store-one-process-holds)).
+([guide](guide.md#a-store-one-process-holds)). `credentials` is a function that returns the
+`(access key, secret key)` offloaded chunks in an S3 target are read with, called when one is
+first read (default: `HYPERSQLITE_S3_ACCESS_KEY` and `HYPERSQLITE_S3_SECRET_KEY`); a key that can
+only read is enough, and best. `max_remote_chunks` refuses, with `OffloadError`, a query that would
+read more offloaded chunks than that (None: no limit). `extension_directory` is where DuckDB finds
+its `sqlite` and `httpfs` extensions (default: `HYPERSQLITE_DUCKDB_EXTENSIONS`).
 
 | Call | Returns |
 |---|---|
@@ -228,6 +237,9 @@ maintenance, replicas and backups work as before. A process opens a store in one
 | `db.set_auto_maintain(on, *, every=None)` | the store's automatic maintenance on (the default) or off, for every process that opens it, and the least time between passes (default 60 s); a scoped store raises ScopeError ([engine guide](engine-guide.md#maintenance)) |
 | `db.auto_maintain()` | a dict: `on`, `every`, `due` (the next pass), `error` (the last pass's), `off_here` (why this process starts none) and `running` |
 | `db.backup(target, *, replicas=True)` | one backup to a directory (by its path) or a `hypersqlite.backup.Target`: a `BackupReport`, or None while another backup runs; a scoped store raises ScopeError ([guide](guide.md#backup-and-restore), [engine reference](engine-reference.md#backup-hypersqlitebackup)) |
+| `db.offload(target, model=None)` | leaves the sealed chunks past their `offload_after` (of one model, or all) only in `target`, each once the store's last backup there is proven to hold it: an `OffloadReport` (`backup`, `offloaded` as `(table, chunk)`, `skipped` as `Skipped(table, chunk, why)`, `queued`, `bytes` to be freed here), or None while a backup runs. `OffloadError` if the store's offloaded chunks are in another target, or this one cannot be read; `ValueError` for a model with no `offload_after`; a scoped store raises ScopeError ([guide](guide.md#offload-old-chunks-only-in-the-backup-target)) |
+| `db.restore_chunk(model, chunk, target=None)` | brings one offloaded chunk's file back, checked, to be read and written here: True once it is local (also if it was), None while a backup runs. `target` reads it with that target's keys, not the store's own. `KeyError` for no such chunk, `OffloadError` if the target cannot give it whole; a scoped store raises ScopeError |
+| `db.retarget(target, *, full=False)` | records where the target that holds the offloaded chunks is now, once every one's objects are found there at their sizes, or with `full=True` downloaded and their content checked: a `RetargetReport` (`target` in words, `chunks`, `full`, `backup`: whether the last backup is there too), or None while a backup runs. Copies and deletes nothing; `OffloadError`, and nothing changed, if any object is not there or not whole; a scoped store raises ScopeError |
 | `db.create(Model)` | create a model's table if missing |
 | `db.close()` | close the pool, every read connection and the engine; also `with Store(...) as db` |
 
@@ -389,4 +401,5 @@ the handler markers. All of it is in [server.md](server.md).
 | `TransactionError` | a hyper write, a DuckDB read or a nested block inside `transaction()`; through the store, from the thread or task holding a block, anything that would wait on its lock; a call on a block that has ended or that SQLite ended (a `HyperError`) |
 | `BudgetError` | a query that keeps more chunks, rows or bytes than its role's budget, refused before it runs (a `ScopeError`); for a role with a row scope on the model it names the budget and its limit, not the count |
 | `FormatError` | a write to a store whose format is newer than this release writes (it still reads it); an open of one a reader must know a newer format to read. The message names both formats and the release that wrote the store: upgrade to it (a `HyperError`) |
+| `OffloadError` | a read that needs an offloaded chunk and cannot reach it (the target, its keys or DuckDB's `httpfs`, which the message names), a write to a row in one, a query past `max_remote_chunks`, or an `offload`, `restore_chunk` or `retarget` that cannot go on (a `HyperError`) |
 | `HyperError`, `IdRangeError`, `NotExactError`, `PlanMismatchError` | from the engine: see its [reference](engine-reference.md) |

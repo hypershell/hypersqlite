@@ -314,13 +314,13 @@ def test_a_split_plan_without_an_exact_duckdb_filter_reads_all_on_sqlite(
     assert planned.route == 'split' and _rows(planned.run()) == _rows(want)
 
 
-def test_an_infinite_condition_keeps_a_split_plan_on_sqlite(split_world: World) -> None:
+def test_an_infinite_condition_reads_the_same_split_or_not(split_world: World) -> None:
     db = split_world.db
     for bound in (float('inf'), float('-inf')):
         query = SPLIT.where(Task.duration < bound)
-        planned = db.plan(query)  # no exact DuckDB form for an infinite bound
-        assert planned.route == 'sqlite' and 'split' not in planned.explain()
-        assert _rows(planned.run()) == _oracle(split_world, 'duration < ?', (bound,))
+        want = _oracle(split_world, 'duration < ?', (bound,))
+        assert _rows(db.plan(query).run()) == want
+        assert _rows(db.all(query, engine='sqlite')) == want
 
 
 def test_a_chunk_dropped_after_the_plan_reads_the_rest_on_sqlite(split_world: World) -> None:

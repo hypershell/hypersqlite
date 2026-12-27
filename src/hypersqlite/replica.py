@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from hypersqlite.errors import HyperError
 
 __all__ = [
     'duckdb_connect',
+    'install_extensions',
     'duck_type',
     'snapshot',
     'convert',
@@ -75,6 +77,31 @@ def duckdb_connect(
     if temp_directory is not None:
         config['temp_directory'] = str(temp_directory)
     return duckdb.connect(config=config)
+
+
+EXTENSIONS = ('sqlite', 'httpfs')  # builds replicas; reads offloaded chunks in an S3 target
+
+
+def install_extensions(
+    directory: str | os.PathLike[str], repository: str | None = None
+) -> list[str]:
+    """Install the DuckDB extensions this library uses into a directory, for a store to load
+    from (`extension_directory`). The one place anything is installed, and only when called: it
+    needs the network, or `repository`, another address or folder of DuckDB's own layout.
+    Each is loaded once from there. They are for this platform and this version of DuckDB."""
+    folder = Path(directory).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    with closing(duckdb_connect(folder)) as conn:
+        for name in EXTENSIONS:
+            try:
+                if repository is None:
+                    conn.install_extension(name)
+                else:
+                    conn.install_extension(name, repository_url=repository)
+                conn.execute(f'LOAD {name}')
+            except duckdb.Error as error:
+                raise HyperError(f'DuckDB could not put {name} into {folder}: {error}') from None
+    return list(EXTENSIONS)
 
 
 def _literal(text: str | Path) -> str:

@@ -66,6 +66,7 @@ Paths under the scratch directory appear as `$SCRATCH` in the results.
 | `e37_offload_probes.py` | Can DuckDB read a sealed chunk's replica from the backup target it rests in, what does `httpfs` take, what does a remote read cost and ask for, and can DuckDB be held to the target under a scope? | `E37_ROWS`, `E37_REPS`, `E37_S3_ENDPOINT`, `E37_S3_BUCKET`, `E37_S3_ACCESS_KEY`, `E37_S3_SECRET_KEY`, `E37_EXTENSIONS` |
 | `e38_key_walk.py` | Does a read after a key with an equality on an indexed column, the idle poll of a reader that follows a table, cost what it costs without the equality, and does a read the column's index serves better keep it? | `E38_ROWS`, `E38_REPS` |
 | `e39_read_guard.py` | Under a scope, does a value a caller controls read back exactly through the guarded view, and what does the guard cost a held connection, a chunk open and a change of scope? | `E39_ROWS`, `E39_REPS` |
+| `e40_offloaded_reads.py` | Through the library, what does each kind of read cost and ask of the target with half of a store's chunks offloaded, to a directory and to an S3-compatible server, beside every chunk local, and are the rows the same? | `E40_ROWS`, `E40_CHUNKS`, `E40_REPS`, `E40_S3_ENDPOINT`, `E40_S3_BUCKET`, `E40_S3_ACCESS_KEY`, `E40_S3_SECRET_KEY` |
 
 `exclusive_check.py` is not an experiment but a check to run on a filesystem before the
 one-process mode (`exclusive=True`) is used there: writes, a kill, a reopen and `check()`, in

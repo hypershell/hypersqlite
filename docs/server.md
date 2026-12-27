@@ -254,6 +254,11 @@ JSON, or MessagePack on request.
   names only columns the role reads, and on POST those it may give: any other column, a hyper
   model's key included, is an unknown field, as a column that does not exist is.
 
+- **503:** the request needs rows of an [offloaded](guide.md#offload-old-chunks-only-in-the-backup-target)
+  chunk and the backup target cannot be read now, or would change one. A condition DuckDB cannot
+  read there exactly is a 400. Both say only that the rows are archived; the
+  `hypersqlite.server` log says which chunks and why.
+
 **The active role** is named by the `X-Role` header. Without it, the caller gets the roles'
 default if they hold it, else the one role they hold; holding several and no default, they
 must name one (400).

@@ -28,7 +28,7 @@ from hypersqlite.catalog import (
     registration,
     table_columns,
 )
-from hypersqlite.errors import HyperError
+from hypersqlite.errors import HyperError, OffloadError
 from hypersqlite.ids import register_functions
 
 __all__ = [
@@ -159,6 +159,15 @@ def second_names(folder: Path, names: Iterable[str]) -> list[Path]:
     return found
 
 
+def inode(path: Path) -> tuple[int, int] | None:
+    """Which file a name stands for now (None: no file)."""
+    try:
+        found = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return found.st_dev, found.st_ino
+
+
 def creating(path: Path) -> bool:
     """Whether a file in a table's folder is a chunk being made (see _create)."""
     return path.name.startswith('.') and path.name.endswith(CREATING)
@@ -217,6 +226,7 @@ class ChunkConnection(sqlite3.Connection):
     Inside a writer's transaction, `mint` gives keys above every key the table holds."""
 
     table = ''
+    file: tuple[int, int] | None = None  # the file it was opened on (ChunkCache.use)
     mint: Callable[[], uuid.UUID]
 
     def _refused(self, error: sqlite3.IntegrityError) -> HyperError | None:
@@ -291,7 +301,7 @@ class ChunkCursor(sqlite3.Cursor):
 
 def open_chunk(
     path: Path, info: HyperInfo, chunk_id: uuid.UUID, *, busy_timeout: float = 30.0
-) -> sqlite3.Connection:
+) -> ChunkConnection:
     """Open a chunk for writing, creating the file and its schema if absent.
 
     A new chunk is made whole before it appears under its name (see _create), unless the
@@ -334,9 +344,15 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 
 
 def ensure_schema(conn: sqlite3.Connection, info: HyperInfo, chunk_id: uuid.UUID) -> None:
-    """Create the table, its indexes, and _meta from the stored DDL, if absent."""
+    """Create the table, its indexes, and _meta from the stored DDL, if absent. A file that is
+    an offloaded chunk's stub (hypersqlite.stub) is refused."""
     if _has_table(conn, info.name) and _has_table(conn, '_meta'):
         return
+    if _has_table(conn, '_meta') and meta_state(conn) == 'offloaded':
+        raise OffloadError(
+            f'{info.name!r}: chunk {chunk_id} is offloaded, and its file is a stub: it takes no '
+            f'write until it is brought back (restore_chunk)'
+        )
     with immediate(conn):  # two processes may race to create the same chunk
         if not _has_table(conn, info.name):
             for statement in info.ddl:
@@ -473,7 +489,7 @@ def read_bounds(conn: sqlite3.Connection) -> Bounds | None:
     }
 
 
-def _close_all(entries: OrderedDict[Path, sqlite3.Connection]) -> None:
+def _close_all(entries: OrderedDict[Path, ChunkConnection]) -> None:
     while entries:
         entries.popitem()[1].close()
 
@@ -484,7 +500,7 @@ class _Entries:
     __slots__ = ('__weakref__', '_finalizer', 'entries')
 
     def __init__(self) -> None:
-        self.entries: OrderedDict[Path, sqlite3.Connection] = OrderedDict()
+        self.entries: OrderedDict[Path, ChunkConnection] = OrderedDict()
         self._finalizer = weakref.finalize(self, _close_all, self.entries)
 
     def close(self) -> None:
@@ -509,7 +525,7 @@ class ChunkCache:
         self._lock = threading.Lock()
         self._caches: weakref.WeakSet[_Entries] = weakref.WeakSet()
 
-    def _entries(self) -> tuple[OrderedDict[Path, sqlite3.Connection], Counter[Path]]:
+    def _entries(self) -> tuple[OrderedDict[Path, ChunkConnection], Counter[Path]]:
         held = getattr(self._local, 'entries', None)
         if held is None:
             held = self._local.entries = _Entries()
@@ -519,16 +535,27 @@ class ChunkCache:
         return held.entries, self._local.busy
 
     @contextmanager
-    def use(self, path: Path, info: HyperInfo, chunk_id: uuid.UUID) -> Iterator[sqlite3.Connection]:
+    def use(
+        self, path: Path, info: HyperInfo, chunk_id: uuid.UUID, *, check: bool = False
+    ) -> Iterator[sqlite3.Connection]:
         """Borrow this thread's connection to a chunk, opening (and creating) it if needed.
+
+        With `check`, a kept connection whose file is no longer the one under its name is closed
+        and opened again: a sealed chunk's file is replaced when it is offloaded, and again when
+        it is brought back, and a write through the old connection would reach neither.
 
         If the body raises, the connection is closed once no one else in this thread holds it,
         so a connection left in an unknown state is never handed out again.
         """
         entries, busy = self._entries()
         conn = entries.get(path)
+        if check and conn is not None and path not in busy and conn.file != inode(path):
+            self.discard(path)
+            conn = None
         if conn is None:
+            found = inode(path)  # before the open: a file replaced since is opened again, later
             conn = open_chunk(path, info, chunk_id, busy_timeout=self.busy_timeout)
+            conn.file = found
             entries[path] = conn
         else:
             entries.move_to_end(path)
@@ -547,7 +574,7 @@ class ChunkCache:
                     self.discard(path)
             self._trim(entries, busy)
 
-    def _trim(self, entries: OrderedDict[Path, sqlite3.Connection], busy: Counter[Path]) -> None:
+    def _trim(self, entries: OrderedDict[Path, ChunkConnection], busy: Counter[Path]) -> None:
         for path in list(entries):
             if len(entries) <= self.size:
                 break

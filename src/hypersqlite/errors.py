@@ -13,6 +13,7 @@ __all__ = [
     'ScopeError',
     'TransactionError',
     'FormatError',
+    'OffloadError',
 ]
 
 
@@ -47,3 +48,11 @@ class FormatError(HyperError):
     """A store whose format is newer than this release knows: a write to it is refused, and
     so is an open if this release cannot read it either. Upgrade the library to the release
     the message names, or later."""
+
+
+class OffloadError(HyperError):
+    """A chunk whose rows are only in the backup target cannot serve a call: a write to it, a
+    read that only SQLite can do, no keys or no `httpfs` to read it with, a target out of
+    reach, or an object there that is gone or that DuckDB cannot read. The message says which,
+    and names the call that brings a chunk back: `db.restore_chunk`. An object damaged so that it
+    still reads raises nothing here: `verify(target, full=True)` finds it."""

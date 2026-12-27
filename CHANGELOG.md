@@ -41,9 +41,36 @@ All notable changes to HyperSQLite are listed here, newest first. The format fol
   `hypersqlite.maintain` logger, never to the insert. Write rates with it on and off are in E35.
   `_lease` gains `due` and `error`, and `_setting` is new: `0.1.0a2` passes over them, and its
   lease writes drop the due time, which costs one early pass.
+- **Offload: old chunks only in the backup target.** `db.offload(target)`, or `db offload`, takes
+  the sealed chunks past the table's new `offload_after` (an age, or `'24 chunks'` to keep the
+  newest 24), once the store's last backup is proven to hold each, and frees their files here.
+  Queries read them where they rest, a directory or an S3 bucket, through DuckDB, with the same
+  rows in the same order on every route. From then on the target holds the only copy of those
+  rows. A write to one, or a read when the target cannot be reached, raises the new `OffloadError`:
+  nothing is answered without them.
+  `db.restore_chunk` brings one back, and `db.retarget` records where a moved target is, checking
+  the content of every object there with `full=True`. The
+  [guide](docs/guide.md#offload-old-chunks-only-in-the-backup-target) says what to protect,
+  which key each call needs, and which calls start to raise.
+- **`Store(credentials=, max_remote_chunks=, extension_directory=)`**: the keys S3 is read with
+  (or `HYPERSQLITE_S3_ACCESS_KEY` and `HYPERSQLITE_S3_SECRET_KEY`), a limit on the offloaded chunks
+  one query reads, and where DuckDB finds its extensions.
+- **Commands:** `db offload`, `db restore-chunk`, `db retarget`, `db restore --bring-back`, and
+  `db extensions DIR`, which installs DuckDB's `sqlite` and `httpfs` extensions into a directory.
+  The library installs neither on its own; only an S3 target needs `httpfs`.
+- **Store format 2.** A store takes it with its first offloaded chunk, and not before.
+  `0.1.0a1` and `0.1.0a2` raise on every read that needs an offloaded chunk, and read the rest.
+  **Every process on such a store must run this release or later.** A store that never offloads
+  stays at format 1, and they use it as before.
+- **E40:** what a read of offloaded chunks costs and asks for, through the library.
 
 ### Changed
 
+- **Infinite floats and booleans in a condition have an exact DuckDB form**, so such a query may
+  go to DuckDB, and the engine's `.duckdb()` no longer refuses it with `NotExactError`.
+- **A sealed chunk whose file is gone raises `HyperError`** when it is read, naming the chunk and
+  its rows, where it read as empty.
+- **A backup's manifest names the release that made it.**
 - **A read after a key with another condition walks the key.** A read ordered by the key, with a
   limit, a bound on the key where it starts and a condition on another column, read every row of
   that column's value in a chunk and sorted them, even when no row lay past the bound: a

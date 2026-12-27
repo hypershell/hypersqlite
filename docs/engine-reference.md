@@ -28,6 +28,7 @@ Store(
     busy_timeout=30.0,
     extension_directory=None,
     exclusive=False,
+    credentials=None,
 )
 ```
 
@@ -38,8 +39,12 @@ Opens the site directory `path`, creating it if needed.
 - `test_mode`: when true, plans never prune. The default is true if `HYPERSQLITE_TEST_MODE` is set
   to anything but empty or `0`.
 - `busy_timeout`: seconds to wait for a lock held by another connection.
-- `extension_directory`: where DuckDB finds its `sqlite` extension, which builds replicas. The
-  default is `HYPERSQLITE_DUCKDB_EXTENSIONS`. Without it, rows stream through Python.
+- `extension_directory`: where DuckDB finds its `sqlite` extension, which builds replicas, and
+  `httpfs`, which reads offloaded chunks in an S3 target. The default is
+  `HYPERSQLITE_DUCKDB_EXTENSIONS`. Without `sqlite`, rows stream through Python; without `httpfs`,
+  a read of such a chunk raises `OffloadError`.
+- `credentials`: a function that returns the `(access key, secret key)` an S3 target's offloaded
+  chunks are read with. The default is `HYPERSQLITE_S3_ACCESS_KEY` and `HYPERSQLITE_S3_SECRET_KEY`.
 - `exclusive`: hold the site for this process alone until `close()`. Every database of the site
   is opened with SQLite's `unix-excl` VFS: locks stay in the process and no `-shm` file is made.
   `index.db`'s write lock is taken at open and a file `.held` records the holder (host, pid,
@@ -62,8 +67,11 @@ A `Store` is a context manager. `close()` closes its connections.
 | `store.auto_maintain() -> dict` | `on` (the switch), `every` (seconds), `due` (when the next pass may start, or None), `error` (what the last pass could not do, or None), `off_here` (why this process starts no pass: the environment, a network filesystem or a newer format; None if it starts them) and `running` (a pass this process started is running). |
 | `store.lease(name='maintain', *, keep=False)` | Context manager yielding whether this store now holds the named lease. The lease is taken if it is free, has lapsed, or is already ours, and it is given back on exit unless `keep`. A lease held elsewhere is reported without taking `index.db`'s write lock. |
 | `store.check(*, repair=False) -> dict[str, CheckReport]` | `Table.check` for every hyper table, maps included, each named by its table and column (`'task (map of thing)'`), as `maintain` names it. |
-| `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. Deletes nothing while a backup of the site runs. |
+| `store.gc() -> list[Path]` | Deletes deferred files whose grace has passed: superseded replicas and dropped chunks. Puts an offloaded chunk's stub in its file's place, after the same wait. Does nothing while a backup of the site runs. |
 | `store.backup(target, *, replicas=True) -> BackupReport \| None` | One backup of the site to `target`: a directory by its path, or a `hypersqlite.backup.Target`. Runs under the `backup` lease; `None` while another backup holds it. `replicas=False` leaves the Parquet replicas out. See [Backup](#backup-hypersqlitebackup). |
+| `store.offload(target, table=None) -> OffloadReport \| None` | Leaves the sealed chunks past their table's `offload_after` only in `target`, once the site's last backup there is proven to hold each. Under the `backup` lease; `None` while another holds it. See the [guide](guide.md#offload-old-chunks-only-in-the-backup-target) and [layout](layout.md#an-offloaded-chunk). |
+| `store.restore_chunk(table, chunk, target=None) -> bool \| None` | Brings one offloaded chunk's file back. `True` once it is local; `None` while the `backup` lease is held elsewhere. |
+| `store.retarget(target, *, full=False) -> RetargetReport \| None` | Records the new address of the target that holds the offloaded chunks, once their objects are found there at their sizes, or with `full=True` downloaded and checked. Copies nothing. |
 | `store.duckdb(*sources, live=True, tables=()) -> DuckSession` | One DuckDB session over several plans or tables, a view each. Ordinary tables in `sources` or `tables` are copied in. |
 | `store.info() -> list[dict]` | `Table.info()` for every table. `describe(info)` renders it as text. |
 | `store.test_mode` | Whether plans prune. |
@@ -81,12 +89,12 @@ A handle on one table in `index.db`. It works the same before and after the tabl
 | `table.is_hyper` | Whether the table is hyper. |
 | `table.c` | The columns, for predicates: `tasks.c.status`, or `tasks.c['status']`. An unknown name raises at once. |
 | `table.key` | A hyper table's key column, or an ordinary table's single-column primary key. |
-| `table.policy -> Policy \| None` | `rotation` (a CmdKit `Rotation`), `stats` (the key first), `grace`, `columnar_after` (may be `None`) and `id_tolerance` (both in seconds). `None` for an ordinary table. |
+| `table.policy -> Policy \| None` | `rotation` (a CmdKit `Rotation`), `stats` (the key first), `grace`, `columnar_after` (may be `None`), `id_tolerance` (both in seconds) and `offload_after` (`None`, or as text: seconds, or `N chunks`). `None` for an ordinary table. |
 
 ### Making a table hyper
 
 ```python
-table.make_hyper(rotation, *, stats=(), columnar_after=None, id_tolerance='5m', grace='60s', maps=None) -> Policy
+table.make_hyper(rotation, *, stats=(), columnar_after=None, offload_after=None, id_tolerance='5m', grace='60s', maps=None) -> Policy
 ```
 
 Moves the table's rows into its first chunk in one transaction. From then on, `index.db` holds the
@@ -99,6 +107,9 @@ table's tracking rows under the same name.
   always has stats.
 - `columnar_after`: warm a sealed chunk's replica once its newest row is this old. `None` means
   replicas are built only on demand.
+- `offload_after`: the sealed chunks `store.offload` may take: those whose newest row is this old,
+  or with `'24 chunks'` all but the newest 24. It needs `columnar_after`, and an age must be longer
+  than it. `None` means none.
 - `id_tolerance`: how far from now an inserted id may lie.
 - `grace`: how long a closing chunk waits before it is sealed, and how long a superseded file waits
   before it is deleted.
@@ -119,10 +130,11 @@ Raises `HyperError` if a map's name is another map's: the map of table `a`, colu
 table `a_b`, column `c`, are both `_map_a_b_c`, and the second is refused.
 
 ```python
-table.set_policy(*, rotation=None, columnar_after=False, id_tolerance=None) -> Policy
+table.set_policy(*, rotation=None, columnar_after=False, offload_after=False, id_tolerance=None) -> Policy
 ```
 
-Changes policies. Each one governs only what happens next. `columnar_after=None` turns warming off.
+Changes policies. Each one governs only what happens next. `columnar_after=None` turns warming off,
+and `offload_after=None` offloading: neither changes a chunk already offloaded.
 Leaving an argument out changes nothing. Which columns carry stats cannot change.
 
 ### Writing
@@ -169,7 +181,7 @@ ordinary table, the plan has one chunk: `index.db`. Raises `ValueError` for an u
 | `table.refresh(chunk_id) -> Path \| None` | Builds a sealed, clean chunk's replica if it has no fresh one. Returns `None` if the chunk is not eligible, or if it was written while the replica was being built. |
 | `table.warm_due() -> list[UUID]` | Builds the replicas `columnar_after` makes due. |
 | `table.check(*, repair=False) -> CheckReport` | See below. |
-| `table.drop_before(when) -> DropReport` | Removes every row whose id is older than `when`. Returns `report.dropped` (chunks unregistered whole) and `report.trimmed` (rows deleted, by chunk). |
+| `table.drop_before(when) -> DropReport` | Removes every row whose id is older than `when`. Returns `report.dropped` (chunks unregistered whole) `report.trimmed` (rows deleted, by chunk) and `report.kept` (offloaded chunks that straddle `when`, kept whole). |
 | `table.rebuild_index() -> list[UUID]` | Registers chunk files the tracking rows have lost, restoring the table's registration from a chunk if needed. It rebuilds the table's maps with it, and makes afresh a map whose folder is on disk but which `index.db` does not register (`index.db` was lost, with every mark: [layout](layout.md#invariants)). |
 | `table.info() -> dict` | For a hyper table: policies, chunk counts by state, fresh replicas, rows and bytes recorded for closed chunks, and dirty chunks. For an ordinary table: its row count. |
 
@@ -180,10 +192,17 @@ ordinary table, the plan has one chunk: `index.db`. Raises `ValueError` for an u
 - `dirty`: chunks dirty after any repair;
 - `stale_claims`: claims whose process on this host has exited;
 - `unclaimed`: chunks whose dirty count exceeds their claims;
+- `offloaded`: how many chunks have their rows only in the target (`verify` checks those there);
+  `unswapped`: of them, those whose file waits for `gc` to replace it, which is no fault;
+- `unstubbed`: offloaded chunks that lack their stub or their marker, with no place in `gc`'s queue
+  (repair queues them);
+- `stubs`: chunks recorded as local whose file is a stub (`index.db` is older than the files:
+  `rebuild_index` registers them);
 - `repaired`: what repair fixed;
 - `ok`: true if nothing above is wrong.
 
-With `repair=True`, only stale claims and unclaimed dirty counts are cleared. In the same
+With `repair=True`, stale claims and unclaimed dirty counts are cleared, and files left half made by
+a process that died are removed. In the same
 transaction each such chunk gets the bounds its file records and a new version. A sealed chunk whose
 bounds are still wrong is then recomputed exactly.
 
@@ -247,6 +266,7 @@ SQL. Nothing is built in that case.
 | `IdRangeError` | An inserted id lay further from now than the table's `id_tolerance`. The transaction is rolled back. |
 | `PlanMismatchError` | `Plan.verify` found different rows with pruning on and off. |
 | `NotExactError` | `.duckdb()` was given a predicate DuckDB would not evaluate exactly as SQLite does. |
+| `OffloadError` | An offloaded chunk was needed as a file (a write, `plan.query`, `map`, `with chunk as conn`), or could not be read in the target: no `httpfs`, no keys, or no answer. The message says which. |
 | `FormatError` | The store's format stamp is newer than this release writes, and something tried to write it; or a reader must know a newer format, and the store was opened (see [layout](layout.md), "The format stamp"). |
 | `KeyError` | An unknown table, or a row id no chunk holds. |
 | `ValueError` | An unknown column, a bad template, rows out of the order a helper needs, or a bad policy. |
@@ -263,20 +283,24 @@ status 75 if another process holds it.
 | Command | Behaviour | Exit status |
 |---|---|---|
 | `db info` | Each table: hyper or ordinary, its policies, chunk counts and fresh replicas. | 0 |
-| `db chunks TABLE` | Each chunk, oldest first: id, state, rows (or `live`), the time its keys span, its replica (fresh, stale or none). | 0 |
+| `db chunks TABLE` | Each chunk, oldest first: id, state, rows (or `live`), the time its keys span, its replica (fresh, stale or none) or `offloaded`. | 0 |
 | `db check [TABLE ...] [--repair]` | `Table.check`, one line per problem, or `ok`; each table's maps too, as `TABLE (map of COLUMN)`. | 65 if anything is left wrong |
 | `db maintain [--loop] [--interval 60s]` | One pass, or a pass every interval until interrupted. | 75 if the lease is held elsewhere |
 | `db auto [on\|off] [--every 60s]` | Show the store's automatic maintenance (on or off, the interval, when the next pass is due, the last pass's error, and why this process would start none), or set it for every process. `--every` goes with `on`. | 2 for anything but on or off |
 | `db rotate TABLE` | Rotate now. | 0 |
 | `db seal [TABLE ...]` | Seal what is due. | 75 without the lease |
 | `db warm [TABLE ...] [--chunk ID]` | Build the replicas that are due, or one chunk's (for one table). | 75 without the lease, 1 if the chunk is not sealed and clean |
-| `db gc` | Collect deferred files. | 0 |
+| `db gc` | Collect deferred files, and put stubs in the place of offloaded chunks' files. | 0 |
 | `db drop TABLE --before TIME [--yes]` | Without `--yes`, say how many chunks may hold older rows. With it, run `drop_before`. | 0 |
 | `db rebuild TABLE` | `rebuild_index`. | 0 |
 | `db backup` | One backup to `backup.target`. | 75 if another backup holds the lease, 65 if the run fails |
 | `db backups` | The backups in `backup.target`, newest first. | 0 |
 | `db verify [NAME] [--full]` | `verify`: one line per object missing or wrong, or `ok`. | 65 if anything is missing or wrong |
-| `db restore [NAME]` | `restore` into `database.path`, which must hold no site; the site is not opened first. | 65 if it cannot |
+| `db restore [NAME] [--bring-back]` | `restore` into `database.path`, which must hold no site; the site is not opened first. `--bring-back` downloads offloaded chunks too. | 65 if it cannot |
+| `db offload [TABLE ...]` | `offload` to `backup.target`: one line per chunk left, and why. | 75 while a backup runs, 65 if it cannot, 2 for a table with no `offload_after` |
+| `db restore-chunk TABLE CHUNK` | `restore_chunk`, with the `backup` settings' keys if `backup.target` is set, else the reader's. | 75 while a backup runs, 65 if it cannot |
+| `db retarget [--full]` | `retarget` to `backup.target`. `--full` downloads every object and checks its content. | 75 while a backup runs, 65 if an object is not there or not whole |
+| `db extensions DIR [--repository ADDRESS]` | Install DuckDB's `sqlite` and `httpfs` extensions into `DIR`. The one command that installs anything. | 69 if it cannot |
 | `db probe` | `probe`: one line per call. | 69 if put, head, list or get fails |
 
 Unknown or non-hyper table names exit with status 2. When the application's class declares
@@ -313,7 +337,7 @@ Backup and restore to a second target. The layout and its rules are in [layout.m
 |---|---|
 | `backups(target) -> list[Backup]` | The backups with a manifest, newest first. `Backup.name` is the stamp; `Backup.time` its UTC time. |
 | `verify(target, name=None, *, full=False) -> VerifyReport` | Checks one backup (default: the newest) against its manifest: every object present at its size, and with `full` every object read and its content's sha256 compared. `VerifyReport` has `name`, `objects`, `missing`, `wrong_size`, `wrong_checksum` and `ok`. |
-| `restore(target, path, name=None) -> RestoreReport` | Restores the newest backup, or the named one, into `path`, which must not exist, be empty, or hold only `lost+found`. Raises `BackupError` for a path holding a site or anything else, a missing backup, or an object missing or failing its checksum; the path is then left as it was. `RestoreReport` has `name`, `path`, `chunks`, `live`, `replicas`, `bytes` (read) and `seconds`. |
+| `restore(target, path, name=None, *, bring_back=False) -> RestoreReport` | Restores the newest backup, or the named one, into `path`, which must not exist, be empty, or hold only `lost+found`. Raises `BackupError` for a path holding a site or anything else, a missing backup, or an object missing or failing its checksum; the path is then left as it was. `RestoreReport` has `name`, `path`, `chunks`, `live`, `replicas`, `bytes` (read) and `seconds`. |
 | `probe(target) -> ProbeReport` | Puts one small object under `probe/`, then heads, lists and gets it, and deletes it if it may. `ProbeReport` has `put`, `head`, `list`, `get`, `delete`, `errors` (by call) and `ok` (all but delete worked). |
 | `Target` | The protocol backup and restore talk to: `put(key, source)`, `get(key, into)`, `head(key) -> int \| None`, `list(prefix)` (keys and sizes) and `delete(key)`. `put` is all or nothing; `get` of a missing key raises `FileNotFoundError`. |
 | `Directory(path)` | A target in a directory: one file per key, put through a hidden file that is flushed and renamed into place. |

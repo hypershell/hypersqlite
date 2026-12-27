@@ -21,6 +21,7 @@ import asyncio
 import contextvars
 import functools
 import os
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -39,6 +40,7 @@ from hypersqlite.store import WriteReport
 
 if TYPE_CHECKING:
     from hypersqlite.backup import BackupReport, Target
+    from hypersqlite.offload import OffloadReport, RetargetReport
 
 __all__ = ['Store']
 
@@ -202,6 +204,24 @@ class Store:
         self, target: Target | str | os.PathLike[str], *, replicas: bool = True
     ) -> BackupReport | None:
         return await self._run(self.sync.backup, target, replicas=replicas)
+
+    async def offload(
+        self, target: Target | str | os.PathLike[str], model: type | None = None
+    ) -> OffloadReport | None:
+        return await self._run(self.sync.offload, target, model)
+
+    async def restore_chunk(
+        self,
+        model: type,
+        chunk: uuid.UUID | str,
+        target: Target | str | os.PathLike[str] | None = None,
+    ) -> bool | None:
+        return await self._run(self.sync.restore_chunk, model, chunk, target)
+
+    async def retarget(
+        self, target: Target | str | os.PathLike[str], *, full: bool = False
+    ) -> RetargetReport | None:
+        return await self._run(self.sync.retarget, target, full=full)
 
     async def close(self) -> None:
         await self._run(self.sync.close)

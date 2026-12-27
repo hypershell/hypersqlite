@@ -26,6 +26,12 @@
    (hypersqlite.maps): the chunks the map names and the ones it cannot vouch for, in the same
    order as without it. Every other query, and every write by condition, plans as above.
 
+   A chunk that is offloaded has no SQLite file here: its part of any of these is one DuckDB
+   statement on its replica in the backup target (hypersqlite.remote), which gives the rows, or
+   the partials, that SQLite would. An aggregate reads all its offloaded chunks in one
+   statement; rows read them chunk by chunk, in the same order as local ones. A condition with no
+   exact DuckDB form is refused where the plan keeps such a chunk, and names it.
+
 4. Route: SQLite fragments on the chunk files, or the whole query in DuckDB over the chunks'
    Parquet replicas (`engine='duckdb'` forces it, for the oracle). Median, count_distinct and
    quantile always run in DuckDB. A distributive aggregate splits: the sealed chunks it keeps
@@ -56,13 +62,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hypersqlite import maps
-from hypersqlite.catalog import key_index, quote
+from hypersqlite.catalog import COLLATE, Column, HyperInfo, key_index, quote, table_columns
 from hypersqlite.chunk import chunk_path
 from hypersqlite.duck import DuckSession, exact_filter
-from hypersqlite.errors import NotExactError, ScopeError, TransactionError
+from hypersqlite.errors import NotExactError, OffloadError, ScopeError, TransactionError
 from hypersqlite.execute import WALK_ROWS, Executor, Fragment, StandIn
 from hypersqlite.expr import Agg, Order, resolve
 from hypersqlite.guard import WALK_VIEW, private, view_of
+from hypersqlite.ids import as_blob
 from hypersqlite.model import ColumnInfo, ModelInfo, info_of
 from hypersqlite.predicate import (
     And,
@@ -80,6 +87,8 @@ from hypersqlite.predicate import (
     window,
 )
 from hypersqlite.query import Query
+from hypersqlite.remote import RemoteRead, address_of_site, as_sqlite, exact, names
+from hypersqlite.site import offloaded_error
 
 if TYPE_CHECKING:
     from hypersqlite.site import Plan as SitePlan
@@ -142,6 +151,22 @@ class Planned:
     routed: str = ''  # why a distributive aggregate went to DuckDB (whole, or split)
     duck_chunks: int = 0  # on a split plan: the fresh replicas its DuckDB part reads
     run: Callable[[], list[Any]] = field(default=lambda: [], repr=False)
+    # the offloaded chunks the plan keeps, asked for by explain(), and whether it may name them
+    away: Callable[[], list[Any]] = field(default=list, repr=False)
+    named: bool = True
+    # under a scope, asks the target whether it can be read (`veil`), before the calls that read
+    # the fragments themselves
+    touch: Callable[[], None] = field(default=lambda: None, repr=False)
+
+    def _away(self) -> list[str]:
+        refs = self.away()
+        if not refs:
+            return []
+        if not self.named:
+            return ['offloaded: some of the rows are read from the backup target']
+        size = sum(ref.offloaded.bytes for ref in refs)
+        line = f'offloaded: {len(refs)} chunks read from the backup target, {size:,} bytes in all'
+        return [line, *(f'  {ref.id}' for ref in refs)]
 
     def explain(self) -> str:
         lines = [
@@ -153,22 +178,118 @@ class Planned:
             if self.routed:
                 lines.append(f'routed: {self.routed}')
             lines.append(f'duckdb: {self.duck_sql}')
+            lines += self._away()
         else:
             total = self.considered() if callable(self.considered) else self.considered
             if self.operator == 'newest':
                 lines.append(f'chunks: walked newest first until the rows are found, of {total}')
             elif self.route == 'split':
+                here = sum(1 for f in self.fragments if f.remote is None)
                 lines.append(f'routed: {self.routed}')
                 lines.append(
-                    f'chunks: {self.duck_chunks + len(self.fragments)} kept of {total}: '
-                    f'{self.duck_chunks} fresh replicas in DuckDB, {len(self.fragments)} on SQLite'
+                    f'chunks: {self.duck_chunks + _chunks_in(self.fragments)} kept of {total}: '
+                    f'{self.duck_chunks} fresh replicas in DuckDB, {here} on SQLite'
                 )
                 lines.append(f'duckdb partials: {self.duck_sql}')
             else:
-                lines.append(f'chunks: {len(self.fragments)} kept of {total}')
-            if self.fragments:
-                lines.append(f'per chunk: {self.fragments[0].sql}')
+                lines.append(f'chunks: {_chunks_in(self.fragments)} kept of {total}')
+            if any(f.remote is None for f in self.fragments):
+                lines.append(
+                    f'per chunk: {next(f.sql for f in self.fragments if f.remote is None)}'
+                )
+            lines += self._away()
         return '\n'.join(lines)
+
+
+def _chunks_in(fragments: Sequence[Fragment]) -> int:
+    return sum(1 if f.remote is None else len(f.remote.refs) for f in fragments)
+
+
+def _refuse_collated(
+    query: Query[Any], info: HyperInfo, chunks: Sequence[uuid.UUID], named: bool
+) -> None:
+    """Refuse, on offloaded chunks, to group, order, join or take a minimum by TEXT that has a
+    collation: DuckDB compares it by its bytes, as SQLite would not."""
+    if not COLLATE.search(info.ddl[0]):
+        return
+    compared = [*query.groups, *(o.info for o in query.orders)]
+    compared += [a.info for _, a in query.aggs if a.kind in ('min', 'max') and a.info is not None]
+    if query.joined is not None:
+        compared.append(query.ref_to(query.joined))
+    types = {c.name: c.type for c in table_columns(info.ddl[0])}
+    for column in compared:
+        if column.model is query.model and types.get(column.name) == 'TEXT':
+            away = f'offloaded chunks {names(chunks)}' if named else 'rows in the backup target'
+            raise NotExactError(
+                f'{column.qualname} is compared with a collation, which DuckDB would not do as '
+                f'SQLite does, and {info.name!r} has {away}, which DuckDB alone reads '
+                '(restore_chunk brings a chunk back)'
+            )
+
+
+def _limit_remote(store: Store, count: int) -> None:
+    """Refuse a read of more offloaded chunks than the store's `max_remote_chunks`."""
+    most = store.max_remote_chunks
+    if most is not None and count > most:
+        raise OffloadError(
+            f'the query keeps more than {most:,} offloaded chunks (max_remote_chunks): narrow it, '
+            'or raise the limit'
+        )
+
+
+def _within(store: Store, minfo: ModelInfo, pred: Pred | None, scope: Pred) -> Pred:
+    """What decides whether a scoped query may need the target: its scope, and its bounds on the
+    key widened to whole milliseconds (as `counted_refs` widens them). A chunk's recorded bounds
+    are of every row in it. If a value the caller chose decided it, an error where the target
+    is out of reach, or past `max_remote_chunks`, would say on which side of a bound the value
+    lies, and a search would find another's key or value."""
+    bounds = window(pred, minfo.key)
+    return scope if bounds is None else And((scope, bounds))
+
+
+def veil(
+    store: Store,
+    model: type,
+    pred: Pred | None,
+    *,
+    force: bool = False,
+    contacted: Callable[[], bool] = lambda: False,
+) -> list[Any]:
+    """Under a scope: the offloaded chunks a query on `pred` (the scope's included) may need by
+    what the caller may know (`_within`). If there are any, refuse the query past the store's
+    limit; and where its plan keeps none of them, so that it would ask the target nothing
+    (`contacted`), ask it for one footer, so that a target out of reach raises alike. `force`:
+    ask in any case."""
+    minfo, scope = info_of(model), store._scope_of(model)
+    if scope is None or not minfo.hyper or address_of_site(store.engine.site) is None:
+        return []
+    within = _within(store, minfo, pred, resolve(scope, store.engine.clock()))
+    refs = [ref for ref in _engine_plan(store, minfo, within).chunks if ref.remote]
+    if refs:
+        _limit_remote(store, len(refs))
+        if force or not contacted():
+            _touch(store, minfo, refs[-1])
+    return refs
+
+
+def _touch(store: Store, minfo: ModelInfo, ref: Any) -> None:
+    site = store.engine.site
+    RemoteRead(site.remote, site.info(minfo.table), [ref], [], named=False).touch()
+
+
+def _veiled(store: Store, query: Query[Any], minfo: ModelInfo, planned: Planned) -> Planned:
+    """A scoped query's plan, answering for the target as `veil` says. (Newest first with a limit
+    answers for itself, as it stops at the chunks that fill it: `_plan_sqlite`.)"""
+    run = planned.run
+
+    def touch() -> None:
+        veil(store, query.model, planned.predicate, force=True)
+
+    def veiled() -> list[Any]:
+        veil(store, query.model, planned.predicate, contacted=lambda: bool(planned.away()))
+        return run()
+
+    return replace(planned, touch=touch, run=run if planned.operator == 'newest' else veiled)
 
 
 def _scoped(store: Store, query: Query[Any]) -> Pred | None:
@@ -367,20 +488,62 @@ def _sort_key(positions: list[tuple[int, bool]]) -> Callable[[tuple], tuple]:
 
 
 def plan(
-    store: Store, query: Query[Any], *, engine: str | None = None, maps: bool = True
+    store: Store,
+    query: Query[Any],
+    *,
+    engine: str | None = None,
+    maps: bool = True,
+    block: bool = False,
 ) -> Planned:
     """Plan a query on a store (its scope and clock), without running it. `maps=False`: never
-    through a map (a write by condition)."""
+    through a map (a write by condition). `engine='sqlite'` is SQLite alone, which refuses an
+    offloaded chunk; with `block`, it is SQLite because a transaction is open, and a read of
+    the backup target, which writes nothing here, is still made."""
     minfo = info_of(query.model)
     pred, scope = _scoped_parts(store, query)
     whole = query.is_aggregate and not query.distributive
     route = 'duckdb' if (engine == 'duckdb' or whole) else 'sqlite'
     if engine == 'sqlite' and whole:
         raise ValueError('median, count_distinct and quantile run in DuckDB only')
+    alone = engine == 'sqlite' and not block
+    veils = scope is not None and minfo.hyper and address_of_site(store.engine.site) is not None
+    if veils:
+        _refuse_veiled(store, query, minfo, pred, scope, alone)
     if route == 'duckdb':
-        return _plan_duck(store, query, minfo, pred)
-    mapped = _mapped(store, query, minfo, pred) if maps else None
-    return _plan_sqlite(store, query, minfo, pred, route=engine is None, mapped=mapped, scope=scope)
+        planned = _plan_duck(store, query, minfo, pred)
+    else:
+        mapped = _mapped(store, query, minfo, pred) if maps else None
+        planned = _plan_sqlite(
+            store, query, minfo, pred, route=engine is None, mapped=mapped, scope=scope,
+            alone=alone, veils=veils,
+        )  # fmt: skip
+    return _veiled(store, query, minfo, planned) if veils else planned
+
+
+def _refuse_veiled(
+    store: Store,
+    query: Query[Any],
+    minfo: ModelInfo,
+    pred: Pred | None,
+    scope: Pred | None,
+    alone: bool,
+) -> None:
+    """Refuse a scoped query that offloaded chunks cannot serve wherever the caller could know
+    of any (`_within`), and not only where this one's values lead to one."""
+    assert scope is not None
+    site = store.engine.site
+    info = site.info(minfo.table)
+    if not alone and not COLLATE.search(info.ddl[0]) and exact_filter(site, minfo.table, pred):
+        return
+    within = _within(store, minfo, pred, scope)
+    if not any(ref.remote for ref in _engine_plan(store, minfo, within).chunks):
+        return
+    if alone:
+        raise OffloadError(
+            f"{minfo.table!r} has rows only in the backup target, and engine='sqlite' reads files"
+        )
+    _refuse_collated(query, info, [], False)
+    exact(info, pred, [], named=False)
 
 
 def _mapped(
@@ -585,16 +748,6 @@ def _duck_partials(agg: Agg[Any], col: Callable[[ColumnInfo], str]) -> list[str]
     raise ValueError(f'{agg.kind} has no per-chunk part')
 
 
-def _as_sqlite(value: Any) -> Any:
-    """A DuckDB value as SQLite returns it for the same column: UUIDs as their 16 bytes, NaN
-    as NULL."""
-    if isinstance(value, uuid.UUID):
-        return value.bytes
-    if isinstance(value, float) and math.isnan(value):
-        return None
-    return value
-
-
 def _nan_null(value: Any) -> Any:
     """NaN as NULL, as SQLite stores and sums it."""
     return None if isinstance(value, float) and math.isnan(value) else value
@@ -681,6 +834,8 @@ def _plan_sqlite(
     route: bool = True,
     mapped: tuple[maps.MapInfo, tuple[Any, ...]] | None = None,
     scope: Pred | None = None,
+    alone: bool = False,
+    veils: bool = False,
 ) -> Planned:
     """The plan on SQLite. Under a scope every fragment carries the scope's view, and its SQL
     names the table without a schema, so it reads the view, under the view's guard."""
@@ -719,6 +874,43 @@ def _plan_sqlite(
     b = _Sql(query, 'sqlite', base, joined)
     from_clause = b.from_clause(pred)
     row_type = query.row or query.model
+    named = scope is None  # under a scope no error or plan says which chunks are offloaded
+
+    def remote(refs: list[Any], columns: list[str], **shape: Any) -> Fragment:
+        """The part of the query offloaded chunks answer: one DuckDB statement on the target."""
+        ids = [ref.id for ref in refs]
+        if alone:
+            raise offloaded_error(minfo.table, ids, "engine='sqlite' reads files")
+        engine_info = store.engine.site.info(minfo.table)
+        _refuse_collated(query, engine_info, ids, named)
+        read = RemoteRead(
+            store.engine.site.remote, engine_info, refs, columns,
+            exact(engine_info, pred, ids, named=named), pred=pred, named=named, **shape,
+        )  # fmt: skip
+        one = refs[0] if len(refs) == 1 else None
+        return Fragment(
+            ids[0],
+            chunk_path(store.engine.path, minfo.table, ids[0]),
+            '',
+            upper=None if one is None else one.key_max,
+            reach=None if one is None else one.reach,
+            remote=read,
+        )
+
+    def remote_join(ref: Any, used: Sequence[ColumnInfo], select: str, tail: str) -> Fragment:
+        """A join's part for one offloaded chunk: its rows that pass the condition, fetched into
+        memory, joined there to index.db's table by the SQL every other chunk runs."""
+        assert query.joined is not None
+        ddl = {c.name: c for c in table_columns(store.engine.site.info(minfo.table).ddl[0])}
+        needed = dict.fromkeys([query.ref_to(query.joined).name])
+        needed.update(dict.fromkeys(c.name for c in used if c.model is query.model))
+        columns: list[Column] = [ddl[name] for name in needed]
+        j = _Sql(query, 'sqlite', f'main.{quote(minfo.table)}', joined)
+        sql = f'SELECT {select} FROM {j.from_clause(None)}{tail}'
+        return remote([ref], [], join=(columns, sql, tuple(j.params)))
+
+    def away() -> list[Any]:
+        return [ref for ref in chunk_refs() if ref is not None and ref.remote]
 
     def fragment(ref: Any, sql: str, params: list[Any], walk: Any = None) -> Fragment:
         if ref is None:
@@ -738,9 +930,6 @@ def _plan_sqlite(
             view=view,
         )
 
-    def fragments(sql: str, params: list[Any]) -> list[Fragment]:
-        return [fragment(ref, sql, params) for ref in chunk_refs()]
-
     ex: Executor = store.executor
     if query.is_aggregate:
         decide = _route_refs(store, query, minfo, pred, chunk_refs()) if route else []
@@ -758,15 +947,30 @@ def _plan_sqlite(
         select = ', '.join(groups + partial_cols)
         group_by = f' GROUP BY {", ".join(groups)}' if groups else ''
         sql = f'SELECT {select} FROM {from_clause}{group_by}'
+
+        def fragments(refs: Sequence[Any]) -> list[Fragment]:
+            """SQLite's part for each chunk here, and one read of all the offloaded ones."""
+            here = [fragment(ref, sql, b.params) for ref in refs if ref is None or not ref.remote]
+            gone = [ref for ref in refs if ref is not None and ref.remote]
+            if not gone:
+                return here
+            _limit_remote(store, len(gone))
+            if query.joined is not None:
+                used = [*query.groups, *(a.info for _, a in query.aggs if a.info is not None)]
+                return here + [remote_join(ref, used, select, group_by) for ref in gone]
+            r = _Sql(query, 'duckdb', '', None)
+            rgroups = [r.col(g) for g in query.groups]
+            rcols = [p for _, agg in query.aggs for p in _duck_partials(agg, r.col)]
+            tail = f' GROUP BY {", ".join(rgroups)}' if rgroups else ''
+            return [*here, remote(gone, rgroups + rcols, tail=tail)]
+
         fresh, rest, why = _split(store, query, decide) if route else ([], [], '')
         if fresh and decide is not chunk_refs():  # the window decided: the plan's chunks run
             fresh = [r for r in chunk_refs() if r.fresh and r.rows is not None]
             rest = [r for r in chunk_refs() if not (r.fresh and r.rows is not None)]
         if fresh and pred is not None and not exact_filter(store.engine.site, minfo.table, pred):
             fresh, rest, why = [], [], ''  # no exact DuckDB form: every chunk on SQLite
-        frags = (
-            [fragment(ref, sql, b.params) for ref in rest] if fresh else fragments(sql, b.params)
-        )
+        frags = fragments(rest if fresh else chunk_refs())
         ng = len(groups)
         threads = ex.workers
         duck_sql = ''
@@ -790,10 +994,10 @@ def _plan_sqlite(
                 return []
             site = store.engine.site
             with DuckSession(
-                site, [replace(engine_plan, chunks=fresh)], threads=threads
+                site, [replace(engine_plan, chunks=fresh)], threads=threads, runs='library'
             ) as session:
                 found = session.execute(duck_sql, d.params or None).fetchall()
-            return [[_as_sqlite(v) for v in row] for row in found]
+            return [[as_sqlite(v) for v in row] for row in found]
 
         converters = _agg_converters(query)
 
@@ -806,7 +1010,7 @@ def _plan_sqlite(
                 # no exact DuckDB form after all, or a chunk dropped since the plan (the
                 # replica is gone): every chunk the index now keeps runs on SQLite
                 planned.pop('refs', None)
-                return ex.partials(fragments(sql, b.params))
+                return ex.partials(fragments(chunk_refs()))
             return parts + ex.partials(frags)
 
         def run_agg() -> list[Any]:
@@ -846,16 +1050,18 @@ def _plan_sqlite(
             return [query.row(**{n: v[n] for n in names}) for v in out_rows]
 
         schedule = f'pool of {ex.workers}' if ex.parallel(frags) else 'in order'
+        remotes = sum(1 for f in frags if f.remote is not None)
         if fresh:
             return Planned(
                 query, 'group' if groups else 'aggregate', 'split',
                 f'one DuckDB statement over {len(fresh)} fresh replicas ({threads} threads), '
-                f'then {len(frags)} chunks on SQLite, {schedule}', frags, considered,
+                f'then {len(frags) - remotes} chunks on SQLite, {schedule}', frags, considered,
                 duck_sql=duck_sql, predicate=pred, routed=why, duck_chunks=len(fresh), run=run_agg,
+                away=away, named=named,
             )  # fmt: skip
         return Planned(
             query, 'group' if groups else 'aggregate', 'sqlite', schedule, frags,
-            considered, predicate=pred, run=run_agg,
+            considered, predicate=pred, run=run_agg, away=away, named=named,
         )  # fmt: skip
 
     sources = _row_sources(query)
@@ -866,6 +1072,20 @@ def _plan_sqlite(
     walk = _key_walk(store, query, minfo, pred, base, sql, view is not None) if hyper else None
     walks = f', the key walked where under {WALK_ROWS:,} rows pass its bound' if walk else ''
     decode = decoder(row_type, sources)
+    keyed = bool(orders) and orders[0].info.key and orders[0].info.model is query.model
+
+    def part(ref: Any) -> Fragment:
+        """One chunk's rows: SQLite's statement, or the same of its replica in the target."""
+        if ref is None or not ref.remote:
+            return fragment(ref, sql, b.params, walk)
+        if query.joined is not None:
+            used = [*sources, *(o.info for o in orders)]
+            return remote_join(ref, used, select, f'{b.order_by(orders)}{limit}')
+        r = _Sql(query, 'duckdb', '', None)
+        columns = [r.col(s) for s in sources]
+        window = (orders[0].desc, query.limit_) if keyed and query.limit_ is not None else None
+        return remote([ref], columns, tail=f'{r.order_by(orders)}{limit}', walk=window)
+
     key_pos = next((i for i, s in enumerate(sources) if s.key and s.model is query.model), None)
     newest = (
         hyper
@@ -882,25 +1102,54 @@ def _plan_sqlite(
         def run_newest() -> list[Any]:
             from operator import itemgetter
 
+            wanted, at = query.limit_ or 0, itemgetter(key_pos)
+            reached: list[Any] = []
+
+            def reach(ref: Any) -> Fragment:
+                if ref.remote:  # counted as the walk reaches them: most are never read
+                    reached.append(ref)
+                    _limit_remote(store, len(reached))
+                return part(ref)
+
+            def answer_for_target(found: list[Any]) -> None:
+                """`veil`, for a walk that stops once full: of the chunks a caller could know
+                of, those that may hold a key as new as the last one found, to the
+                millisecond."""
+                assert scope is not None
+                last = as_blob(at(found[-1]))[:6] if len(found) >= wanted else b''
+                kept = []
+                for ref in site.walk(minfo.table, _within(store, minfo, pred, scope), prune=prune):
+                    if ref.reach is not None and ref.reach[:6] < last:
+                        break
+                    if ref.remote:
+                        kept.append(ref)
+                        _limit_remote(store, len(kept))
+                        if store.max_remote_chunks is None:
+                            break
+                if kept and not reached:
+                    _touch(store, minfo, kept[0])
+
             if mapped is not None:
                 walked: Any = (
-                    item if isinstance(item, StandIn) else fragment(item, sql, b.params, walk)
+                    item if isinstance(item, StandIn) else reach(item)
                     for item in maps.walk(site, ex, *mapped)
                 )
             else:
-                walked = (
-                    fragment(ref, sql, b.params, walk)
-                    for ref in site.walk(minfo.table, pred, prune=prune)
-                )
-            return decode(ex.newest(walked, query.limit_ or 0, key=itemgetter(key_pos)))
+                walked = (reach(ref) for ref in site.walk(minfo.table, pred, prune=prune))
+            found = ex.newest(walked, wanted, key=at)
+            if veils and wanted:
+                answer_for_target(found)
+            return decode(found)
 
         schedule = 'newest chunk first, stop early' + walks
         if mapped is not None:
             schedule += f', through the map of {mapped[0].column}'
         return Planned(
             query, 'newest', 'sqlite', schedule, [], considered, predicate=pred, run=run_newest,
+            away=away, named=named,
         )  # fmt: skip
-    frags = [fragment(ref, sql, b.params, walk) for ref in chunk_refs()]
+    _limit_remote(store, len(away()))
+    frags = [part(ref) for ref in chunk_refs()]
     through = ('' if mapped is None else f', through the map of {mapped[0].column}') + walks
     if orders:
         positions = []
@@ -919,7 +1168,7 @@ def _plan_sqlite(
 
         return Planned(
             query, 'rows, ordered', 'sqlite', f'in order, k-way merge{through}', frags,
-            considered, predicate=pred, run=run_merge,
+            considered, predicate=pred, run=run_merge, away=away, named=named,
         )  # fmt: skip
 
     def run_rows() -> list[Any]:
@@ -929,7 +1178,7 @@ def _plan_sqlite(
 
     return Planned(
         query, 'join' if query.joined else 'rows', 'sqlite', f'in order{through}', frags,
-        considered, predicate=pred, run=run_rows,
+        considered, predicate=pred, run=run_rows, away=away, named=named,
     )  # fmt: skip
 
 
@@ -970,6 +1219,13 @@ def _plan_duck(
         names = [s.name for s in sources]
 
     converters = _agg_converters(query) if query.is_aggregate else []
+    named = store._scope_of(query.model) is None
+
+    def away() -> list[Any]:
+        if not minfo.hyper:
+            return []
+        found = engine_plan if engine_plan is not None else _engine_plan(store, minfo, pred)
+        return [ref for ref in found.chunks if ref.remote]
 
     def run_duck() -> list[Any]:
         chunks = engine_plan
@@ -978,9 +1234,14 @@ def _plan_duck(
         tables = [info_of(query.joined).table] if query.joined is not None else []
         site = store.engine.site
         if chunks is None:
-            session = DuckSession(site, [], tables=[minfo.table, *tables], threads=threads)
+            session = DuckSession(
+                site, [], tables=[minfo.table, *tables], threads=threads, runs='library'
+            )
         else:
-            session = DuckSession(site, [chunks], tables=tables, threads=threads)
+            _limit_remote(store, sum(1 for ref in chunks.chunks if ref.remote))
+            session = DuckSession(
+                site, [chunks], tables=tables, threads=threads, runs='library', named=named
+            )
         with session:
             rows = session.execute(sql, b.params or None).fetchall()
         if query.is_aggregate:
@@ -998,5 +1259,5 @@ def _plan_duck(
     return Planned(
         query, 'whole query' if query.is_aggregate else 'rows', 'duckdb',
         f'one statement, {threads} threads', duck_sql=sql, duck_params=b.params, predicate=pred,
-        routed=routed, run=run_duck,
+        routed=routed, run=run_duck, away=away, named=named,
     )  # fmt: skip

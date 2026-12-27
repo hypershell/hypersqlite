@@ -41,7 +41,7 @@ import msgspec
 from hypersqlite import tables
 from hypersqlite.block import Block, BlockExecutor, held, hold
 from hypersqlite.catalog import immediate, quote
-from hypersqlite.errors import ScopeError, TransactionError
+from hypersqlite.errors import OffloadError, ScopeError, TransactionError
 from hypersqlite.execute import CONNECTIONS, PARALLEL_ROWS, WORKERS, Executor, Fragment
 from hypersqlite.expr import Assign, Column, Where, resolve
 from hypersqlite.ids import datetime_text
@@ -51,12 +51,14 @@ from hypersqlite.planner import Planned, decoder, plan
 from hypersqlite.predicate import And, Pred, row_sql
 from hypersqlite.query import Query
 from hypersqlite.scope import columns, equalities, holds
-from hypersqlite.site import INDEX, unregistered, unregistered_error
+from hypersqlite.site import INDEX, offloaded_error, unregistered, unregistered_error
 
 if TYPE_CHECKING:
     from hypersqlite.aio import Store as AsyncStore
     from hypersqlite.backup import BackupReport, Target
+    from hypersqlite.offload import OffloadReport, RetargetReport
     from hypersqlite.roles import Members, Roles, RoleStore, Who
+    from hypersqlite.site import Credentials
 
 __all__ = ['Store', 'WriteReport', 'DUCK_ROWS', 'DUCK_ROWS_PER_CHUNK']
 
@@ -112,6 +114,7 @@ class Store:
     edged: frozenset[type]  # models whose role scope is on the key alone (roles)
     roles: Roles | None
     maps: bool  # whether a read of rows by a mapped column reads through its map
+    max_remote_chunks: int | None  # the most offloaded chunks a query may read
 
     def __init__(
         self,
@@ -129,6 +132,9 @@ class Store:
         test_mode: bool | None = None,
         maps: bool = True,
         exclusive: bool = False,
+        credentials: Credentials | None = None,
+        max_remote_chunks: int | None = None,
+        extension_directory: str | os.PathLike[str] | None = None,
     ) -> None:
         """Open (or create) the site at `path`, and create each model's table if missing.
 
@@ -158,6 +164,12 @@ class Store:
         memory. Threads, the awaitable store, maintenance, replicas and backup work as always.
         Another process that opens the store, either way, raises HyperError at once, naming the
         process that holds it; it never waits.
+        `credentials` returns the (access key, secret key) that offloaded chunks in an S3 target
+        are read with, asked for when one is first read (default: `HYPERSQLITE_S3_ACCESS_KEY` and
+        `HYPERSQLITE_S3_SECRET_KEY`); a key that can only read is enough, and best.
+        `max_remote_chunks` refuses, with OffloadError, a query that would read more offloaded
+        chunks than that (None: no limit). `extension_directory` is where DuckDB finds its
+        `sqlite` and `httpfs` extensions (default: `HYPERSQLITE_DUCKDB_EXTENSIONS`).
         """
         site = Path(path)
         if not (site / INDEX).exists():
@@ -170,9 +182,18 @@ class Store:
                     raise unregistered_error(info.table, found)
         if scoped_duck_rows is not None and scoped_duck_rows < 0:
             raise ValueError(f'scoped_duck_rows must be 0 or more, not {scoped_duck_rows}')
+        if max_remote_chunks is not None and max_remote_chunks < 0:
+            raise ValueError(f'max_remote_chunks must be 0 or more, not {max_remote_chunks}')
         self.engine = tables.Store(
-            path, clock=clock, busy_timeout=busy_timeout, test_mode=test_mode, exclusive=exclusive
+            path,
+            clock=clock,
+            busy_timeout=busy_timeout,
+            test_mode=test_mode,
+            exclusive=exclusive,
+            credentials=credentials,
+            extension_directory=extension_directory,
         )
+        self.max_remote_chunks = max_remote_chunks
         try:
             self.executor = Executor(workers, parallel_rows=parallel_rows, connections=connections)
         except BaseException:  # the engine holds the site (alone, with exclusive=True)
@@ -219,7 +240,9 @@ class Store:
             if info.hyper:
                 policy = info.policy
                 extra = {
-                    k: policy[k] for k in ('grace', 'columnar_after', 'id_tolerance') if k in policy
+                    k: policy[k]
+                    for k in ('grace', 'columnar_after', 'offload_after', 'id_tolerance')
+                    if k in policy
                 }
                 rotation: str | int = policy.get('map_rotate', MAP_ROTATE)
                 self.engine.table(info.table).make_hyper(
@@ -309,7 +332,7 @@ class Store:
                 f'{where}reads run on SQLite only: run DuckDB queries (median, '
                 "count_distinct, quantile, engine='duckdb') after the block closes"
             )
-        return plan(self, query, engine='sqlite', maps=maps)
+        return plan(self, query, engine='sqlite', maps=maps, block=engine is None)
 
     def _plan_in_block(self, query: Query[Any], engine: str | None, maps: bool = True) -> Planned:
         """Inside a block every read runs on SQLite (see _sqlite_only). A hyper query joined
@@ -323,7 +346,7 @@ class Store:
                 'a join from a hyper table reads its ordinary side outside the transaction, '
                 "without the block's writes: run it outside the block"
             )
-        return plan(self, query, engine='sqlite', maps=maps)
+        return plan(self, query, engine='sqlite', maps=maps, block=engine is None)
 
     def _map_for(self, table: str, column: str) -> MapInfo | None:
         """The map of a column a read of rows may use: the store's maps on, and pruning."""
@@ -351,10 +374,15 @@ class Store:
         planned = self.plan(Query(model).where(key_col == key).limit(1))
         if planned.route != 'sqlite':
             return (planned.run() or [None])[0]
-        frags: Sequence[Fragment] = sorted(
+        frags: Sequence[Fragment] = sorted(  # newest first
             planned.fragments, key=lambda f: f.chunk or uuid.UUID(int=0), reverse=True
         )
-        row = self.executor.first(frags)
+        row = self.executor.first([f for f in frags if f.remote is None])
+        if row is None:  # the backup target last of all
+            if away := [f for f in frags if f.remote is not None]:
+                row = self.executor.first(away)
+            else:
+                planned.touch()
         if row is None:
             return None
         return decoder(model, list(info.columns.values()))([row])[0]
@@ -647,6 +675,10 @@ class Store:
                 self._check_set(model, dict(zip(info.columns, row, strict=True)))
         except KeyError:
             return None
+        except OffloadError:
+            if self.scope:  # which chunk holds it is not the caller's to learn
+                raise self._away(info.table, []) from None
+            raise
         return decoder(model, cols)([row])[0]
 
     def _may_set(self, model: type, key: Any) -> bool:
@@ -687,7 +719,7 @@ class Store:
         sql = f'UPDATE {name} SET {sets} WHERE {where}'
         params = [*[encode(a.info, a.value) for a in changes], *wparams]
         report = WriteReport()
-        for fragment in planned.fragments:
+        for fragment in self._writable(info.table, planned):
             chunk = fragment.chunk
             if chunk is not None:
                 probe = replace(
@@ -803,7 +835,7 @@ class Store:
         where, wparams = row_sql(planned.predicate, key=info.key)
         name = quote(info.table)
         report = WriteReport()
-        for fragment in planned.fragments:
+        for fragment in self._writable(info.table, planned):
             chunk = fragment.chunk
             if chunk is not None:
                 probe = replace(
@@ -829,6 +861,26 @@ class Store:
             report.rows += gone
             report.chunks.append(chunk)
         return report
+
+    def _writable(self, table: str, planned: Planned) -> list[Fragment]:
+        """A write by condition, over chunks here: refused before it writes anything where a
+        row it would change is in an offloaded chunk (the target is asked)."""
+        planned.touch()
+        fragments = planned.fragments
+        away = [f.remote for f in fragments if f.remote is not None]
+        if held := [chunk for read in away if read.any() for chunk in read.chunks]:
+            raise self._away(table, held)
+        return [f for f in fragments if f.remote is None]
+
+    def _away(self, table: str, chunks: list[uuid.UUID]) -> OffloadError:
+        if self.scope:
+            return OffloadError(
+                f'{table!r}: some of these rows are only in the backup target, and cannot be '
+                'changed there; nothing was written'
+            )
+        return offloaded_error(
+            table, chunks, 'its rows cannot be changed there; nothing was written'
+        )
 
     def _deleter(
         self, model: type
@@ -964,10 +1016,24 @@ class Store:
                 f'SELECT {quote(info.key)} FROM {quote(info.table)} '
                 f'WHERE {quote(info.key)} IN ({marks}) AND ({where})'
             )
+            away = [f.remote for f in planned.fragments if f.remote is not None]
+            left = set(encoded)
             for fragment in planned.fragments:
+                if fragment.remote is not None:
+                    continue
                 probe = replace(fragment, sql=sql, params=(*encoded, *params), decode=None)
                 for (stored,) in self.executor.fetch(probe):
                     located.setdefault(fragment.chunk, []).append(by_encoded[stored])
+                    left.discard(stored)
+            if left:
+                planned.touch()
+            if left and away:  # a key found nowhere here: ask the target, before any write
+                engine_info = self.engine.site.info(info.table)
+                refs = [ref for read in away for ref in read.refs]
+                if held := self.engine.site.remote.holding(
+                    engine_info, refs, sorted(left), also=away[0].where, named=not self.scope
+                ):
+                    raise self._away(info.table, held)
         order = {k: i for i, k in enumerate(keys)}
         return {
             chunk: sorted(here, key=order.__getitem__)
@@ -1075,6 +1141,46 @@ class Store:
         if self.scope:
             raise ScopeError('a scoped store does not back up: a backup holds every row')
         return self.engine.backup(target, replicas=replicas)
+
+    def offload(
+        self, target: Target | str | os.PathLike[str], model: type | None = None
+    ) -> OffloadReport | None:
+        """Offload every sealed chunk past its table's `offload_after` (of one model, or all)
+        that the target is proven to hold: its rows are then only there, read through DuckDB,
+        and take no write until `restore_chunk`. Back up first. None while a backup of this site
+        runs. A scoped store refuses it."""
+        self._whole('offload()')
+        table = None if model is None else info_of(model).table
+        return self.engine.offload(target, table)
+
+    def restore_chunk(
+        self,
+        model: type,
+        chunk: uuid.UUID | str,
+        target: Target | str | os.PathLike[str] | None = None,
+    ) -> bool | None:
+        """Bring one offloaded chunk's file back from the target, to be read and written here.
+        True once it is local, None while a backup of this site runs. A scoped store refuses
+        it."""
+        self._whole('restore_chunk()')
+        return self.engine.restore_chunk(info_of(model).table, chunk, target)
+
+    def retarget(
+        self, target: Target | str | os.PathLike[str], *, full: bool = False
+    ) -> RetargetReport | None:
+        """Record where the target that holds the offloaded chunks is now, after the operator
+        moved it: only once every offloaded chunk's objects are listed there at their sizes, and
+        with `full` read whole and checked too, as they should be before the old ones go. Copies
+        nothing. None while a backup of this site runs. A scoped store refuses it."""
+        self._whole('retarget()')
+        return self.engine.retarget(target, full=full)
+
+    def _whole(self, call: str) -> None:
+        """Refuse a call on the whole store inside a block, or from a scoped store."""
+        self._not_a_block(call)
+        self._not_holding(call)
+        if self.scope:
+            raise ScopeError(f'{call} on a scoped store: it is a call on the whole store')
 
     # -- lifetime
 

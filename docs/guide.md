@@ -58,8 +58,10 @@ refuses `= None` or `= ''` on a marked field, which is why the three helpers exi
 
 Class keywords carry the hyper policy in CmdKit's string forms: `rotate=` (a schedule or a
 size), `grace=` (how long a closing chunk waits before it seals), `columnar_after=` (build a
-replica once a chunk's newest row is this old) and `id_tolerance=` (how far from now an id
-given to the engine's `table.insert` or `table.batch()` may be). `table=` names the table
+replica once a chunk's newest row is this old), `offload_after=` (which sealed chunks
+`db.offload` may leave [only in the backup target](#offload-old-chunks-only-in-the-backup-target))
+and `id_tolerance=` (how far from now an id given to the engine's `table.insert` or
+`table.batch()` may be). `table=` names the table
 (default: the class name, lower case).
 
 A hyper table's `id` is always minted. `insert` and `insert_many` refuse a row that gives one,
@@ -661,7 +663,7 @@ that writes a newer one, and never lowered ([layout](layout.md), "The format sta
 that finds a newer format than it writes opens the store read only: every read works, and every
 write raises `FormatError`, naming the store's format, the one this release writes, and the
 release that wrote the store. Upgrade the library to that release or later; nothing on disk
-needs changing. If the newer format also changed how rows are read, the open itself raises
+needs changing. A store takes format 2 with its first offloaded chunk, and stays at 1 until then. If the newer format also changed how rows are read, the open itself raises
 `FormatError`. `0.1.0a1` and `0.1.0a2` read no format, so the refusal binds only the releases
 after them.
 
@@ -797,7 +799,8 @@ host. Each object goes up in one request, so an object over 5 GiB is refused, na
   target that refuses deletes is fine; `db probe` says which calls work. On S3 that is
   `s3:PutObject`, `s3:GetObject` and `s3:ListBucket` on the bucket and prefix; leave
   `s3:DeleteObject` out.
-- Objects under `chunks/` are shared by many backups. Never give them an expiry by age.
+- Objects under `chunks/` are shared by many backups, and may be the only copy of offloaded
+  rows ([below](#offload-old-chunks-only-in-the-backup-target)). Never give them an expiry by age.
 - Nothing prunes old backups yet. A backup's own folder, `backups/NAME/`, is used by that backup
   alone; an object under `chunks/` may be named by any backup.
 - A run that fails leaves objects under its own `backups/NAME/` with no `manifest.json`. That
@@ -807,3 +810,144 @@ host. Each object goes up in one request, so an object over 5 GiB is refused, na
   give each its own prefix.
 
 The layout of a target, and the rules a backup keeps, are in [layout.md](layout.md).
+
+## Offload: old chunks only in the backup target
+
+A backup already holds every sealed chunk, with its Parquet replica. **Offloading** a chunk
+deletes the copy here and reads it there: the disk holds the recent chunks, the target holds
+them all, and a query still answers from both.
+
+> **From then on the target holds the only copy of those rows.** Deleting an object under
+> `chunks/`, or giving that prefix an expiry rule, deletes rows of the live store. Protect the
+> target as you would the store: versioning or a second copy of the bucket, and no delete
+> permission for the application.
+
+```python
+class Task(Hyper, rotate='@daily', columnar_after='2d', offload_after='90d'): ...
+
+
+with Store('data/site', Task, credentials=reader_keys) as db:
+    db.backup(bucket)  # first: a chunk is offloaded only if the last backup holds it
+    report = db.offload(bucket)
+    for left in report.skipped:
+        print(left.table, left.chunk, left.why)
+```
+
+```console
+$ tasks db backup && tasks db offload    # from cron
+$ tasks db chunks task                   # which chunks are offloaded
+$ tasks db restore-chunk task CHUNK      # bring one back
+```
+
+**What is offloaded, and when.** `offload_after` says which sealed chunks may go: an age
+(`'90d'`, of the chunk's newest row) or a count (`'24 chunks'`: all but the newest 24). It moves
+nothing by itself, and neither does maintenance: only `db.offload(target)` or `db offload` does. It
+needs `columnar_after`, since a chunk is read there from its replica. A store has one target
+for offloaded chunks, the one it is backed up to: a directory or an S3 bucket.
+
+**A chunk goes only on proof.** `offload` takes no chunk on trust. For each it checks that the
+store's own last backup names it at the version it has now, downloads both of its objects and
+checks their content, compares the rows in them with the rows here, and has DuckDB read the
+replica there. So an offload downloads about what the backup of those chunks uploaded. A
+chunk that fails any of it stays, and `report.skipped` says why. The commonest reason is a row
+changed since the backup: back up again, and the next run takes it. The files here are freed
+after the table's `grace`, at the next maintenance pass or `db gc`.
+
+**Reading.** `get`, `first`, `all`, `newest`, pages, aggregates, joins, exports and `db.duck` answer
+as before, with the same rows in the same order; DuckDB reads the offloaded chunks a query keeps
+where they rest. Bounds and maps are here still, so a query that prunes a chunk makes no request
+for it. `explain()` says how many offloaded chunks a query reads, and their size.
+A read of the target takes network round trips, not disk reads, so:
+
+- `Store(max_remote_chunks=20)` refuses a query that would read more offloaded chunks than that.
+- A role's `budget` counts an offloaded chunk at its replica's size.
+- Inside `db.transaction()` a read of the target holds the store's write lock until it is done, so
+  other writers wait for the network. Read old rows before the block.
+- A condition with no bound on the key or a `Stat` column reads every offloaded chunk.
+- Newest first with a limit stops at the first chunks that fill it. Oldest first with a limit
+  asks every offloaded chunk the condition keeps, so bound it by the key.
+- A chunk's first read makes about two requests to an S3 target and may fetch its whole replica;
+  while the store stays open, a later one makes one, to see that the object is unchanged (E40).
+
+**What starts to raise.** Nothing is ever answered without the offloaded rows. These raise where
+they worked before:
+
+| Call | On a chunk that is offloaded |
+|---|---|
+| `set`, `set_where`, `set_many`, `delete`, `delete_where` | `OffloadError` if a row they would change is in it; nothing is written. `restore_chunk` first. |
+| `insert_many(rows, unless=column)` | `OffloadError` if the column's bounds say the values may be in it. |
+| Any read, while the target is out of reach, the keys are missing or refused, or DuckDB has no `httpfs` | `OffloadError`, saying which. |
+| A query past `max_remote_chunks` | `OffloadError`. |
+| `engine='sqlite'`, and the engine's own SQL on a chunk (`plan.query`, `map`, `with chunk as conn`) | `OffloadError`: there is no SQLite file. |
+| Grouping, ordering or taking the minimum of a `TEXT` column with a collation, or a condition on one | `NotExactError`: DuckDB compares it otherwise. |
+
+A condition the typed store builds always has an exact form in DuckDB, except on a column with a
+collation. `drop_before` drops an offloaded chunk that is wholly older than the cutoff, and
+leaves its objects in the target. One that straddles the cutoff is kept whole, and named in the
+report's `kept`. Over HTTP, the Server answers 503 (or 400 for a condition DuckDB cannot read
+exactly) and says only that the rows are archived; its log says which chunks.
+
+**Keys for an S3 target.** The store records the target's address, never a key. Keys are asked
+for when a chunk is first read there, held in memory for that connection, and put in no file,
+log, error or plan. Each call needs its own:
+
+| Call | Key | Needs |
+|---|---|---|
+| Queries, `restore_chunk` | the reader's: `Store(credentials=function)`, which returns `(access key, secret key)`, or `HYPERSQLITE_S3_ACCESS_KEY` and `HYPERSQLITE_S3_SECRET_KEY` | `s3:GetObject` on the prefix |
+| `offload`, `retarget` | the target's own, as for `backup`; and the reader's if it is set, which the proof reads with | `s3:GetObject`, `s3:ListBucket` |
+| `backup` | the target's own | `s3:PutObject`, `s3:GetObject`, `s3:ListBucket` |
+
+**Give the store a key that can only read.** Every process that queries holds it. A key that can
+write or delete there puts the only copy of the rows at the mercy of any of them. The library
+holds application SQL (`db.duck`) away from the target in any case: it runs on rows copied
+in, with the keys gone and DuckDB's access to files and the network shut off. If its relations
+hold offloaded rows, it can read no file of its own either, scoped or not, and it is held to
+queries and to statements on tables of its own: `COPY`, `ATTACH`, `EXPORT`, `SET`, `PREPARE` and the
+like raise `OffloadError`.
+
+**What a scoped caller can tell.** On a scoped store, or for a role, an error says only that
+some rows are in the backup target and could not be read. The bucket, the address and the
+chunks go to the `hypersqlite.remote` log. Whether such a read asks the target at all depends on
+the caller's scope and on the times it asks about, to the millisecond, never on the exact key or
+value it gave, so a refusal does not say that a row it may not see is there. Two things still
+differ for such a caller: how long a read takes, and a read that fails because one single
+object is damaged or missing.
+
+**DuckDB's `httpfs` extension** reads an S3 target; a directory needs none. The library never
+installs it. On a host with network, once, `tasks db extensions DIR` installs `sqlite` and `httpfs`
+into a directory. Give that to the store, `Store(extension_directory=DIR)` or
+`HYPERSQLITE_DUCKDB_EXTENSIONS=DIR`, and copy it to hosts with no network (one directory per
+platform and DuckDB version).
+
+**Bringing a chunk back.** `db.restore_chunk(Task, chunk)` downloads the chunk's file, checks it
+and puts it in place: it is then read and written here. It is offloaded again by a later
+`offload` once it is backed up as it is, if `offload_after` still lets it go; for one to
+keep, raise `offload_after` or turn it off.
+
+**If the target moves.** Copy the objects to the new place yourself, under the same keys, then
+call `db.retarget(new, full=True)` or `db retarget --full`. It downloads every offloaded chunk's
+objects there and checks their content, then changes the recorded address, or changes nothing.
+Without `full` it checks only that they are there at their sizes, which does not show a bad copy.
+It copies and deletes nothing. Keep the old objects until a full one has succeeded.
+
+**Backups and restores.** Back up as before, to the same target: a backup names the offloaded
+objects and copies none. Another target is refused, since that backup would not hold every
+row. A restore leaves offloaded chunks offloaded, read from the target it restored from, and
+checks that their objects are there at their sizes, not what is in them;
+`restore(..., bring_back=True)`, or `db restore --bring-back`, downloads and checks them too. Two stores then
+read the same objects, which is safe, as neither deletes any. `verify(target, full=True)` reads
+every object and checks its content; run it on a schedule. It alone finds an object damaged after
+its chunk was offloaded: a query may read such a one with no error and give wrong values, since
+DuckDB does not notice every damaged byte in a Parquet file.
+
+**After a lost `index.db`,** `db rebuild` finds offloaded chunks too: each left a small file in
+its place that records its bounds and its objects. Do the same after putting `index.db` back
+from a copy older than an offload: until then a read of those chunks raises, and a backup is
+refused.
+
+**Every process on the store must run this release or later.** `0.1.0a1` and `0.1.0a2` do not
+know offloaded chunks. They read the other chunks rightly, and raise on every call that needs an
+offloaded one (`no such table: main.chunk … is offloaded`, or from DuckDB `No magic bytes
+found`); they never answer without it. A
+backup `0.1.0a2` makes of such a store does not hold the offloaded rows: do not let one run.
+A store that has never offloaded a chunk stays in the older format, and they use it as before.

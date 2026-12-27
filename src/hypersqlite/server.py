@@ -32,6 +32,7 @@ same narrowed store from the markers here (`Scoped`, `Filter`, `Page`, `Claims`)
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 import types
@@ -63,7 +64,7 @@ from litestar.params import PathParameter, QueryParameter
 from litestar.plugins import InitPluginProtocol
 from litestar.response import Stream
 
-from hypersqlite.errors import ScopeError
+from hypersqlite.errors import HyperError, NotExactError, OffloadError, ScopeError
 from hypersqlite.expr import Where
 from hypersqlite.ids import id_floor
 from hypersqlite.model import ColumnInfo, info_of
@@ -99,6 +100,9 @@ PAGE = 500  # rows read at a time while a search streams
 MAX_SIZE = 10_000  # the most rows one search returns
 MSGPACK = ('application/msgpack', 'application/x-msgpack', 'application/vnd.msgpack')
 ROLE_HEADER = 'x-role'
+
+
+log = logging.getLogger('hypersqlite.server')
 
 
 class FilterError(ValueError):
@@ -600,8 +604,21 @@ def _bad_request(request: Request[Any, Any, Any], error: Exception) -> Response[
     return Response({'status_code': 400, 'detail': str(error)}, status_code=400)
 
 
+def _away(request: Request[Any, Any, Any], error: HyperError) -> Response[Any]:
+    """A read or a write that offloaded chunks stopped. The error names chunks and the target,
+    which are the operator's to know: the log has it, the caller a general answer."""
+    log.warning('%s %s: %s', request.method, request.url.path, error)
+    if isinstance(error, NotExactError):
+        detail = 'some of these rows are archived, and cannot be read with this condition'
+        return Response({'status_code': 400, 'detail': detail}, status_code=400)
+    detail = 'some of these rows are archived: they cannot be read now, or cannot be changed'
+    return Response({'status_code': 503, 'detail': detail}, status_code=503)
+
+
 EXCEPTION_HANDLERS: dict[Any, Any] = {
     ScopeError: _scope_error,
+    OffloadError: _away,
+    NotExactError: _away,
     FilterError: _bad_request,
 }
 

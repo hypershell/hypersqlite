@@ -401,7 +401,8 @@ class RoleStore:
         and nothing else (a chunk's recorded bounds cover the rows the scope hides). Every other
         role counts the chunks the scope and condition keep. Either way whatever the route: a
         newest-first search counts every chunk it may walk. Rows are the recorded rows of sealed
-        chunks and a count of live ones; bytes are the chunk files' sizes. An ordinary table is
+        chunks and a count of live ones; bytes are the chunk files' sizes, and for an offloaded
+        chunk what reading its replica from the target would fetch. An ordinary table is
         one chunk and its rows, and no bytes: index.db holds every ordinary table, and its size
         would show writes to the others. A chunk under a write is counted by its recorded bounds
         on the key (`planner.counted_refs`).
@@ -418,7 +419,14 @@ class RoleStore:
         return Counted(
             len(refs),
             rows=lambda: sum(r.rows if r.rows is not None else _live_rows(r.path) for r in refs),
-            bytes=lambda: sum(r.path.stat().st_size for r in refs if r.path.exists()),
+            bytes=lambda: sum(
+                r.offloaded.bytes
+                if r.offloaded is not None
+                else r.path.stat().st_size
+                if r.path.exists()
+                else 0
+                for r in refs
+            ),
         )
 
     def _budget(self, query: Query[Any]) -> None:

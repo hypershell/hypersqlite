@@ -57,9 +57,10 @@ from hypersqlite.backup import (
     restore,
     verify,
 )
-from hypersqlite.errors import HyperError
+from hypersqlite.errors import HyperError, OffloadError
 from hypersqlite.ids import datetime_text, id_floor, id_time
 from hypersqlite.model import info_of
+from hypersqlite.replica import install_extensions
 from hypersqlite.tables import Store, describe
 
 if TYPE_CHECKING:
@@ -262,13 +263,20 @@ class DbCheck(Application, Database):
                 *(f'chunk {c} dirty beyond its claims' for c in report.unclaimed),
                 *(f'missing file for chunk {c}' for c in report.missing),
                 *(f'orphan file {path.name}' for path in report.orphans),
+                *(f'chunk {c} offloaded, with no stub and none queued' for c in report.unstubbed),
+                *(f'chunk {c} recorded here, and its file is a stub' for c in report.stubs),
             ]
             if report.repaired:
                 print(f'{name}: repaired {len(report.repaired)} chunks')
             for path in report.removed:
-                print(f'{name}: removed {path.name}, a second name of a chunk')
+                print(f'{name}: removed {path.name}, left by a process that died')
             for line in problems:
                 print(f'{name}: {line}')
+            if report.offloaded:
+                print(
+                    f'{name}: {report.offloaded} chunks offloaded, '
+                    f'{len(report.unswapped)} of them with their file here until gc'
+                )
             if not problems:
                 print(f'{name}: ok')
             bad += bool(problems)
@@ -476,6 +484,8 @@ class DbDrop(Application, Database):
             f'{name}: dropped {len(report.dropped)} chunks, trimmed '
             f'{sum(report.trimmed.values())} rows from {len(report.trimmed)}'
         )
+        for chunk in report.kept:
+            print(f'{name}: chunk {chunk} is offloaded and holds newer rows too: kept whole')
 
 
 class DbRebuild(Application, Database):
@@ -524,7 +534,8 @@ class DbChunks(Application, Database):
     """
     List a hyper table's chunks: state, rows, the time its keys span, and its replica.
 
-    One line a chunk, oldest first. A live chunk has no rows or span recorded yet.
+    One line a chunk, oldest first. A live chunk has no rows or span recorded yet; an offloaded
+    one's rows are only in the backup target.
     """
 
     name = 'chunks'
@@ -547,7 +558,8 @@ class DbChunks(Application, Database):
                 span = '-'
             replica = 'fresh' if ref.fresh else ('stale' if ref.replica is not None else 'none')
             dirty = ', dirty' if ref.dirty else ''
-            print(f'{ref.id}  {ref.state:<7}{dirty}  {rows} rows  {span}  replica {replica}')
+            held = 'offloaded' if ref.remote else f'replica {replica}'
+            print(f'{ref.id}  {ref.state:<7}{dirty}  {rows} rows  {span}  {held}')
         print(f'{name}: {len(refs)} chunks')
 
 
@@ -638,9 +650,9 @@ class BackupSettings(Options, section='backup'):
             raise Failure(f'backup settings: {error}', ExitStatus.CONFIG) from error
 
 
-def _failed(error: BackupError | OSError) -> Failure:
+def _failed(error: HyperError | OSError) -> Failure:
     return Failure(
-        str(error), ExitStatus.DATA if isinstance(error, BackupError) else ExitStatus.IO_ERROR
+        str(error), ExitStatus.IO_ERROR if isinstance(error, OSError) else ExitStatus.DATA
     )
 
 
@@ -743,7 +755,8 @@ class DbRestore(Application, Database, BackupSettings):
     Restore a backup from backup.target (default: the newest) into database.path.
 
     database.path must hold no site: a missing folder, or an empty one. The site appears only
-    when it is whole and every table checks clean. The site is not opened first.
+    when it is whole and every table checks clean. The site is not opened first. Offloaded chunks
+    stay in the target, which the site then reads them from; --bring-back downloads them too.
     """
 
     name = 'restore'
@@ -753,15 +766,22 @@ class DbRestore(Application, Database, BackupSettings):
         """The backup to restore (default: the newest)."""
         ...
 
+    @option
+    def bring_back(self, chosen: bool = False) -> bool:
+        """Download the offloaded chunks too, so the site needs the target no more."""
+        ...
+
     def run(self) -> None:
         try:
-            report = restore(self.backup_to(), self.database_path, self.backup)
+            report = restore(
+                self.backup_to(), self.database_path, self.backup, bring_back=self.bring_back
+            )
         except (BackupError, OSError) as error:
             raise _failed(error) from error
         print(
             f'restored {report.name} into {report.path}: {report.chunks} chunks ({report.live} '
-            f'live), {report.replicas} replicas, {_size(report.bytes)} read in '
-            f'{report.seconds:.1f}s'
+            f'live, {report.offloaded} left in the target), {report.replicas} replicas, '
+            f'{_size(report.bytes)} read in {report.seconds:.1f}s'
         )
 
 
@@ -788,6 +808,147 @@ class DbProbe(Application, BackupSettings):
         return ExitStatus.SUCCESS if report.ok else ExitStatus.UNAVAILABLE
 
 
+class DbOffload(Application, Database, BackupSettings):
+    """
+    Offload old sealed chunks to backup.target: their rows are then only there.
+
+    Takes the chunks past their table's offload_after that the last backup is proven to hold,
+    and says why of any it leaves. Run it after db backup. The files here go once the table's
+    grace has passed (db maintain, or db gc). Status 75 while a backup of this site is running.
+    """
+
+    name = 'offload'
+
+    @argument
+    def tables(self, *names: str) -> tuple[str, ...]:
+        """Hyper tables to offload from (default: every one with offload_after)."""
+        ...
+
+    def run(self) -> int:
+        chosen = self.hyper_tables(self.tables) if self.tables else [None]
+        target = self.backup_to()
+        for table in chosen:
+            try:
+                report = self.store.offload(target, table)
+            except ValueError as error:
+                raise Failure(str(error), ExitStatus.USAGE) from error
+            except (HyperError, OSError) as error:
+                raise _failed(error) from error
+            if report is None:
+                print('a backup of this site is running')
+                return ExitStatus.TEMPORARY
+            for item in report.skipped:
+                print(f'{item.table}: left chunk {item.chunk}: {item.why}')
+            print(
+                f'offloaded {len(report.offloaded)} chunks to {target!r} (backup '
+                f'{report.backup}), {_size(report.bytes)} to free here'
+            )
+        return ExitStatus.SUCCESS
+
+
+class DbRestoreChunk(Application, Database, BackupSettings):
+    """
+    Bring one offloaded chunk's file back from the target.
+
+    It is read with backup.target's settings if they are set, or else from the address the store
+    records, with HYPERSQLITE_S3_ACCESS_KEY and HYPERSQLITE_S3_SECRET_KEY. The chunk then
+    takes writes again, and is offloaded again only if offload_after lets it go. Status 75 while
+    a backup of this site is running.
+    """
+
+    name = 'restore-chunk'
+
+    @argument
+    def table(self, name: str) -> str:
+        """Hyper table, or its model's name."""
+        ...
+
+    @argument
+    def chunk(self, chunk_id: str) -> str:
+        """The chunk's id, as db chunks lists it."""
+        ...
+
+    def run(self) -> int:
+        (name,) = self.hyper_tables((self.table,))
+        try:
+            target = self.backup_to() if self.backup_target else None
+            done = self.store.restore_chunk(name, self.chunk, target)
+        except (KeyError, ValueError) as error:
+            raise Failure(str(error.args[0]), ExitStatus.USAGE) from error
+        except (OffloadError, OSError) as error:
+            raise _failed(error) from error
+        if done is None:
+            print('a backup of this site is running')
+            return ExitStatus.TEMPORARY
+        print(f'{name}: chunk {self.chunk} is here')
+        return ExitStatus.SUCCESS
+
+
+class DbRetarget(Application, Database, BackupSettings):
+    """
+    Record that the target that holds the offloaded chunks is now backup.target.
+
+    For a bucket or folder the operator moved or renamed. Copy the objects first: this copies
+    and deletes nothing, and refuses unless every offloaded chunk's objects are there at their
+    sizes. --full reads each one and checks its content: do so before the old objects go.
+    """
+
+    name = 'retarget'
+
+    @option
+    def full(self, chosen: bool = False) -> bool:
+        """Download every offloaded chunk's objects, and check their checksums."""
+        ...
+
+    def run(self) -> int:
+        try:
+            report = self.store.retarget(self.backup_to(), full=self.full)
+        except (OffloadError, OSError) as error:
+            raise _failed(error) from error
+        if report is None:
+            print('a backup of this site is running')
+            return ExitStatus.TEMPORARY
+        if not report.chunks:
+            print('no chunk is offloaded: there is no address to change')
+            return ExitStatus.SUCCESS
+        print(f'{report.chunks} offloaded chunks are read from {report.target} now')
+        if not report.full:
+            print('their objects are there at their sizes; --full reads and checks each one')
+        if not report.backup:
+            print('the last backup is not there: back up again')
+        return ExitStatus.SUCCESS
+
+
+class DbExtensions(Application):
+    """
+    Install DuckDB's sqlite and httpfs extensions into a directory, on a host with network.
+
+    The library never installs one on its own. sqlite builds replicas faster; httpfs reads
+    offloaded chunks in an S3 target. Name the directory to a store as extension_directory, or
+    in HYPERSQLITE_DUCKDB_EXTENSIONS. A host without network takes a copy of the directory,
+    from the same platform and version of DuckDB.
+    """
+
+    name = 'extensions'
+
+    @argument
+    def directory(self, path: str) -> str:
+        """Where to put them."""
+        ...
+
+    @option
+    def repository(self, address: str | None = None) -> str | None:
+        """Where to get them (default: DuckDB's own repository)."""
+        ...
+
+    def run(self) -> None:
+        try:
+            done = install_extensions(self.directory, self.repository)
+        except (HyperError, OSError) as error:
+            raise Failure(str(error), ExitStatus.UNAVAILABLE) from error
+        print(f'installed {", ".join(done)} into {self.directory}')
+
+
 class DatabaseCommand(ApplicationGroup):
     """
     Look after the application's database.
@@ -797,8 +958,9 @@ class DatabaseCommand(ApplicationGroup):
     ``maintain``, ``seal`` and ``warm`` take the site's maintenance lease, so no two of them
     run at once, nor with a pass an insert started (``auto`` shows or sets those); ``rotate``,
     ``gc``, ``drop``, ``rebuild`` and ``check --repair`` do not.
-    ``backup``, ``backups``, ``verify``, ``restore`` and ``probe`` use ``backup.target``;
-    ``backup`` takes the site's backup lease, and ``restore`` goes only into an empty
+    ``backup``, ``backups``, ``verify``, ``restore``, ``probe``, ``offload``, ``restore-chunk``
+    and ``retarget`` use ``backup.target``; ``backup``, ``offload``, ``restore-chunk`` and
+    ``retarget`` take the site's backup lease, and ``restore`` goes only into an empty
     ``database.path``.
     """
 
@@ -820,6 +982,10 @@ class DatabaseCommand(ApplicationGroup):
         DbVerify,
         DbRestore,
         DbProbe,
+        DbOffload,
+        DbRestoreChunk,
+        DbRetarget,
+        DbExtensions,
     )
 
 
